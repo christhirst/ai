@@ -1,12 +1,18 @@
-# AI SurrealDB Table Populator & gRPC Service
+# AI SurrealDB Table Populator & Research Agent Microservice
 
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange.svg)](https://www.rust-lang.org/)
 [![Tonic](https://img.shields.io/badge/gRPC-Tonic_0.14-blue.svg)](https://github.com/hyperium/tonic)
 [![SurrealDB](https://img.shields.io/badge/SurrealDB-v3.2.4-ff0055.svg)](https://surrealdb.com/)
 [![Google Gemini](https://img.shields.io/badge/Google_Gemini-3.7--flash-4285F4.svg)](https://ai.google.dev/)
+[![Alibaba Qwen](https://img.shields.io/badge/Alibaba_Qwen-DashScope-6C5CE7.svg)](https://dashscope.aliyun.com/)
+[![Exa.ai](https://img.shields.io/badge/Exa.ai-Web_Research-00C49F.svg)](https://exa.ai/)
+[![Octen.ai](https://img.shields.io/badge/Octen.ai-Web_Research-FF6B35.svg)](https://octen.ai/)
+[![S3 Storage](https://img.shields.io/badge/AWS_S3-MinIO_Compatible-563D7C.svg)](https://aws.amazon.com/s3/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-An intelligent, production-ready ETL and agent microservice that translates natural language prompts into validated, typed datasets and populates [SurrealDB](https://surrealdb.com/) tables. Powered by [Google Gemini 3+ models](https://ai.google.dev/) (with native Google Search grounding and reasoning capabilities), [Rig](https://github.com/0xPlaygrounds/rig), and [Tonic gRPC](https://github.com/hyperium/tonic), the service features full authentication (OAuth 2.0 & Basic Auth), time-series interval stepping, and dynamic secret management via OpenBao / HashiCorp Vault.
+An intelligent, production-ready ETL and autonomous research agent microservice that extracts factual, structured datasets from natural language prompts, web search engines, or document archives, and populates [SurrealDB](https://surrealdb.com/) tables.
+
+Powered by **Rig**, **Tonic gRPC**, and multi-provider LLM backends ([Google Gemini 3+](https://ai.google.dev/), [Alibaba DashScope / Qwen](https://dashscope.aliyun.com/), and OpenAI-compatible local models), the service supports configurable external search tools via `tool_search` (`exa`, `octen`, `both`, or `none`) — equipping **Exa.ai** (`exa_search`, `exa_get_contents`) and/or **Octen.ai** (`octen_search`, `octen_extract`) — alongside native Google Search / Qwen search grounding, **S3 document attachments** (CSV, JSON, PDF), **automated fact-checking**, **time-series interval stepping**, strict gRPC security middleware (OAuth 2.0 & Basic Auth), and dynamic secret resolution via **OpenBao / HashiCorp Vault**.
 
 ---
 
@@ -26,15 +32,29 @@ flowchart TD
         OAuth["OAuth 2.0 Bearer Validator<br/>(JWKS / PEM / HMAC)"]
     end
 
-    subgraph CoreService["Tonic gRPC Server"]
-        PopService["TablePopulatorService<br/>(PopulateTable, Intervals, SurrealQL)"]
-        Reflection["gRPC Server Reflection (v1)"]
+    subgraph CoreService["Tonic gRPC Server (TablePopulatorService)"]
+        PopService["TablePopulatorService<br/>- PopulateTable / Exa / Octen<br/>- Intervals (Batch & Stream)<br/>- Fact-Checking (Batch & Stream)<br/>- Schema Introspection & SurrealQL"]
+        Reflection["gRPC Server Reflection (v1 & v1alpha)"]
     end
 
-    subgraph ExternalServices["External Infrastructure"]
-        Gemini["Google Gemini 3+ API<br/>(Search Grounding + Reasoning)"]
-        Vault["OpenBao / HashiCorp Vault<br/>(Secret Resolution & Lease Auto-Renew)"]
+    subgraph LLMProviders["Multi-Model LLM Providers"]
+        Gemini["Google Gemini 3+<br/>(gemini-3.7-flash, gemini-3.5-flash-lite)"]
+        Qwen["Alibaba Qwen / DashScope<br/>(qwen-plus, qwen-turbo, qwen-max)"]
+        LocalLLM["Company-Hosted Local LLMs<br/>(vLLM, Ollama, LiteLLM via local1/local2)"]
+    end
+
+    subgraph ResearchTools["Web Research (tool_search) & Document Grounding"]
+        ExaSearch["Exa.ai Search (/search)<br/>(Date filters, domains, text & highlights)"]
+        ExaContents["Exa.ai Contents (/contents)<br/>(Full document text retrieval)"]
+        OctenSearch["Octen.ai Search (/search)<br/>(Time/domain filters, highlights & content)"]
+        OctenExtract["Octen.ai Extract (/extract)<br/>(Structured page extraction & markdown)"]
+        GoogleGround["Native Provider Search<br/>(Gemini google_search / Qwen enable_search)"]
+        S3Storage["S3 Storage (AWS S3, MinIO, Ceph)<br/>(PDF, CSV, text attachments)"]
+    end
+
+    subgraph StorageSecrets["Data & Secret Infrastructure"]
         SurrealDB[("SurrealDB<br/>(Embedded mem:// or Remote ws://)")]
+        Vault["OpenBao / HashiCorp Vault<br/>(Secret Resolution & Lease Auto-Renew)"]
     end
 
     CLI -->|Authorization Metadata| MW
@@ -49,34 +69,75 @@ flowchart TD
     BasicAuth -->|Authenticated Identity| Reflection
     OAuth -->|Authenticated Identity| Reflection
 
-    PopService -->|Structured Extraction| Gemini
-    PopService -->|Schema & Dynamic Insertion| SurrealDB
-    PopService -.->|Fetch & Refresh Secrets| Vault
+    PopService -->|Agent Dispatch| Gemini
+    PopService -->|Agent Dispatch| Qwen
+    PopService -->|Agent Dispatch| LocalLLM
+
+    Gemini & Qwen -.->|tool_search=none| GoogleGround
+    Gemini & Qwen & LocalLLM <-->|tool_search: exa / both| ExaSearch
+    Gemini & Qwen & LocalLLM <-->|tool_search: exa / both| ExaContents
+    Gemini & Qwen & LocalLLM <-->|tool_search: octen / both| OctenSearch
+    Gemini & Qwen & LocalLLM <-->|tool_search: octen / both| OctenExtract
+    PopService <-->|Fetch Documents| S3Storage
+
+    PopService -->|Introspect & Insert Records| SurrealDB
+    PopService -.->|Fetch & Renew Secrets| Vault
 ```
 
 ---
 
 ## Core Features
 
-- **Gemini 3+ Model Enforcement & Grounding**: Generates strictly structured JSON schemas from open-ended prompts using Gemini 3+ models (`gemini-3.7-flash`, `gemini-3.5-flash-lite`), with Google Search grounding enabled for real-time web retrieval.
-- **Interval Stepping (Batch & Streaming)**: Incrementally populates time-series tables across customizable date ranges with `daily`, `weekly`, `monthly`, or `yearly` granularity via `PopulateTableInterval` or server-streaming `PopulateTableIntervalStream`.
-- **gRPC Security Middleware**: Built on `tonic-middleware` to protect **all** endpoints uniformly (both application RPCs and gRPC reflection). Supports:
+- **Multi-Model LLM Provider Abstraction**:
+  - **Google Gemini**: Full support for Gemini 3+ models (`gemini-3.7-flash`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) with configurable reasoning/thinking levels (`minimal`, `low`, `medium`, `high`) and native Google Search grounding.
+  - **Alibaba Qwen / DashScope**: OpenAI-compatible integration with `qwen-plus`, `qwen-turbo`, `qwen-max`, regional/coding endpoints (`qwen_base_url`), and native `enable_search` grounding when external search tools are disabled.
+  - **Company-Hosted Local LLMs**: Direct routing to internal OpenAI-compatible endpoints (`local1`, `local2`) supporting vLLM, Ollama, TGI, or LiteLLM.
+- **External Web Research Tools (`tool_search`: Exa.ai & Octen.ai)**:
+  - Unified `tool_search` selection across `config.toml`, `TOOL_SEARCH` / `APP_TOOL_SEARCH` env vars, `grpc_client` CLI, and gRPC requests:
+    - `"exa"` (aliases: `"exa.ai"`, `"exa_ai"`, `"exa-ai"`): equips `exa_search` and `exa_get_contents`.
+    - `"octen"` (aliases: `"octen.ai"`, `"octen_ai"`, `"octen-ai"`): equips `octen_search` and `octen_extract`.
+    - `"both"` (aliases: `"all"`, `"exa,octen"`, `"octen,exa"`, `"exa+octen"`, `"octen+exa"`): equips all four research tools simultaneously.
+    - `"none"` (default; aliases: `""`, `"off"`, `"false"`, `"disabled"`): disables external search tools and falls back to native provider search (`google_search` / `enable_search`) when `enable_grounding` is enabled.
+  - **Exa.ai Tools**: `exa_search` (`POST /search` with date/domain filtering, category filter, text excerpts, and highlights) and `exa_get_contents` (`POST /contents` for full article text retrieval). Convenience RPCs: `PopulateTableExa`, `PopulateTableIntervalExa`, and `PopulateTableIntervalExaStream`.
+  - **Octen.ai Tools**: `octen_search` (`POST /search` with `count` 1–25, `start_time`, `end_time`, `time_range`, `include_domains`, `exclude_domains`, highlights, and full content) and `octen_extract` (`POST /extract` with `urls`, `mode`, `format`, and optional `query`). Convenience RPCs: `PopulateTableOcten`, `PopulateTableIntervalOcten`, and `PopulateTableIntervalOctenStream`.
+  - Multi-turn agent budget (`default_max_turns = 10`) across Gemini, Qwen, `local1`, and `local2`; whenever Exa or Octen tools are enabled, native `google_search` / `enable_search` is automatically disabled to avoid provider tool conflicts.
+  - Flexible API key & base URL resolution: `config.toml` (`exa_api_key` / `[exa]`, `octen_api_key` / `[octen]`), environment variables (`EXA_API_KEY`, `OCTEN_API_KEY`, `OCTEN_BASE_URL`), OpenBao/Vault (`exa_api_key`, `octen_api_key`), or per-request gRPC overrides (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`).
+- **Automated Investigative Fact-Checking**:
+  - `FactCheckEntries` and server-streaming `FactCheckEntriesStream` audit existing database records (filtered by `record_ids`, `start_date`/`end_date` on `incident_date` or `fetched_at` via `date_field`, `status_filter`, and `limit`) against real-time web sources.
+  - Supports native grounding as well as `tool_search` (`exa`, `octen`, `both`, `none`), `tool_search_api_key`, `exa_api_key`/`enable_exa`, and `octen_api_key`/`enable_octen`.
+  - Generates verdicts (`confirmed`, `disputed`, `unverifiable`), explanations, and source links, automatically updating SurrealDB record statuses (`Checked` or `Discarded_Irrelevant`) unless `update_db_status = false`.
+- **S3 Document Attachments & Multimodal Extraction**:
+  - Ingests documents by S3 URI (e.g. `s3://my-bucket/reports/2026.csv`) or bare object keys using named connection profiles (`[s3.<name>]`, e.g. AWS S3, MinIO, Ceph, Wasabi).
+  - Handles multimodal PDFs (base64 document blocks) and UTF-8 text documents without hallucinating external facts.
+- **Time-Series Interval Stepping (Batch & Streaming)**:
+  - Iteratively executes extraction queries over date ranges with `daily`, `weekly`, `monthly`, or `yearly` granularity via `PopulateTableInterval` or real-time `PopulateTableIntervalStream`.
+- **SurrealDB Schema Introspection & Strict Field Conformance**:
+  - Introspects table column definitions (`SCHEMAFULL` / `SCHEMALESS`) to sanitize and map LLM JSON outputs directly to database fields, storing the initiating prompt as the table's `COMMENT` for data provenance.
+- **Omit Fields Support**:
+  - Exclude autogenerated or foreign key fields (e.g. `status DEFAULT 'Pending'`, `fetched_at DEFAULT time::now()`, `crime_id`) from prompt schemas so SurrealDB applies defaults without model interference.
+- **gRPC Security Middleware (`tonic-middleware`)**:
+  - Uniform authentication across all application RPCs and gRPC reflection endpoints.
   - **OAuth 2.0 Bearer Tokens**: Validates JWTs via remote OIDC/OAuth2 JWKS endpoints (Keycloak, Auth0, Google), PEM public keys (RSA/EC), or HMAC shared secrets.
-  - **Admin Basic Auth**: Authenticates administrative callers using `Basic <base64>` credentials with passwords loaded from configuration, environment variables, or OpenBao/Vault.
-- **Schema Reflection & Comment Provenance**: Reads table column definitions to sanitize and map LLM JSON outputs directly to SurrealDB fields, while storing the initiating prompt as the table's `COMMENT` for data provenance.
-- **Omit Fields Support**: Allows excluding autogenerated or foreign key fields (e.g. `status DEFAULT 'Pending'`, `crime_id`) from the prompt schema so the database manages defaults without LLM hallucination.
-- **OpenBao / HashiCorp Vault Integration**: Resolves secrets at startup with a background token renewer that automatically extends lease durations before expiration.
-- **Dual Storage Modes**: Operates on an embedded in-memory database (`mem://`) for unit tests and local experimentation, or remote SurrealDB clusters (`ws://`, `wss://`, `http://`, `https://`).
+  - **Admin Basic Auth**: Authenticates administrative callers using `Basic <base64>` credentials.
+- **OpenBao / HashiCorp Vault Secret Management**:
+  - Resolves secrets at startup with a background token renewer that automatically extends lease durations before expiration.
+- **Dual Storage Modes**:
+  - Operates on an embedded in-memory database (`mem://`) for testing, or remote SurrealDB clusters (`ws://`, `wss://`, `http://`, `https://`).
 
 ---
 
 ## Prerequisites
 
-- **Rust**: Rust toolchain (2024 edition compatible, Rust 1.85+)
+- **Rust**: Toolchain 1.85+ (Rust 2024 edition compatible)
 - **Protobuf Compiler**: Handled automatically via `protoc-bin-vendored` in `build.rs`
-- **Gemini API Key**: Obtainable from [Google AI Studio](https://aistudio.google.com/)
+- **LLM API Keys**:
+  - [Google AI Studio API Key](https://aistudio.google.com/) (for Gemini)
+  - [Alibaba DashScope API Key](https://dashscope.aliyun.com/) (for Qwen)
+- *(Optional)* **Exa.ai API Key**: Obtainable from [Exa.ai](https://exa.ai/) for Exa web research tools
+- *(Optional)* **Octen.ai API Key**: Obtainable from [Octen.ai](https://octen.ai/) for Octen web search & extraction tools
 - *(Optional)* **SurrealDB**: Version 3.2+ if connecting to an external database instance
 - *(Optional)* **OpenBao / Vault**: Version 2.0+ if dynamic secret fetching is enabled
+- *(Optional)* **S3-Compatible Storage**: AWS S3, MinIO, or Ceph for document extraction
 
 ---
 
@@ -96,6 +157,11 @@ Edit `config/config.toml` or export environment variables:
 
 ```bash
 export GEMINI_API_KEY="your_gemini_api_key"
+export QWEN_API_KEY="your_qwen_api_key"
+export EXA_API_KEY="your_exa_api_key"
+export OCTEN_API_KEY="your_octen_api_key"
+# Optional default external search tool provider ("exa", "octen", "both", or "none"):
+# export TOOL_SEARCH="both"
 export ADMIN_PASSWORD="your_secure_admin_password"
 ```
 
@@ -105,11 +171,11 @@ export ADMIN_PASSWORD="your_secure_admin_password"
 cargo run --bin grpc_server
 ```
 
-Output:
+Example startup log:
 ```text
 === Tonic gRPC SurrealDB Table Populator Server ===
 SurrealDB Target: mem:// (ns: data, db: ai)
-Gemini Model: gemini-3.7-flash
+Provider: gemini (Gemini Model: gemini-3.7-flash, Qwen Model: qwen-plus)
 Listening on: 127.0.0.1:50051
 Database authentication check: passed.
 Database connected successfully.
@@ -118,28 +184,141 @@ gRPC Authentication: ACTIVE
  - Basic Auth: ENABLED (admin user: 'admin')
 ```
 
-### 3. Interact via `grpc_client`
+---
 
-#### Listing Tables with Admin Basic Auth:
+## Using the CLI (`grpc_client`)
+
+The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
+
+### 1. Basic Operations & Schema Inspection
+
 ```bash
-cargo run --bin grpc_client -- -p "$ADMIN_PASSWORD" --list-tables
+# List all defined tables
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --list-tables
+
+# Inspect schema and prompt comment for a specific table
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" -i "incident_source"
+
+# Execute arbitrary SurrealQL query
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" -q "SELECT count() FROM incident_source GROUP ALL;"
 ```
 
-#### Populating a Table from a Prompt:
+### 2. Standard Table Population (Gemini, Qwen, or Local LLMs)
+
 ```bash
-cargo run --bin grpc_client -- -p "$ADMIN_PASSWORD" \
+# Populate table using default provider (Gemini) with native Google Search grounding
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --table "german_gdp" \
   --prompt "Provide Germany GDP in billions USD from 2020 to 2024"
+
+# Populate table using Qwen provider
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --provider qwen \
+  --model "qwen-plus" \
+  --table "german_gdp" \
+  --prompt "Provide Germany GDP in billions USD from 2020 to 2024"
+
+# Populate table using a company-hosted local LLM (local1 or local2)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --provider local1 \
+  --table "incident_source" \
+  --prompt "Extract verified incidents from Berlin in January 2024"
 ```
 
-#### Running an Iterative Population Job (Monthly):
+### 3. External Web Research Agents (`tool_search`, Exa.ai & Octen.ai)
+
+Equip the research agent with **Exa.ai** (`exa_search`, `exa_get_contents`), **Octen.ai** (`octen_search`, `octen_extract`), or **both**:
+
 ```bash
-cargo run --bin grpc_client -- -p "$ADMIN_PASSWORD" \
-  --table "berlin_homicides" \
+# Use Exa.ai research agent (`PopulateTableExa`; key from config / EXA_API_KEY / Vault)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --exa \
+  --table "incident_source" \
+  --prompt "Find news reports of bank robberies in Berlin in April 2000"
+
+# Use Octen.ai research agent (`PopulateTableOcten`; key from config / OCTEN_API_KEY / Vault)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --octen \
+  --table "incident_source" \
+  --prompt "Find news reports of bank robberies in Berlin in April 2000"
+
+# Select provider dynamically with --tool-search <exa|octen|both|none>
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --tool-search both \
+  --table "incident_source" \
+  --prompt "Find official police reports of major cyber incidents in Germany in 2024"
+
+# Override an external search API key per request
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --tool-search octen \
+  --tool-search-api-key "your_custom_octen_key" \
+  --table "incident_source" \
+  --prompt "Find official police reports of major cyber incidents in Germany in 2024"
+```
+
+> [!NOTE]
+> `grpc_client` also accepts `--exa-api-key <KEY>` and `--octen-api-key <KEY>` for provider-specific key overrides (and `--tool-search none` to explicitly disable a default `tool_search` set in `config.toml` or `TOOL_SEARCH`).
+
+### 4. Time-Series Interval Runs (Batch & Iterative)
+
+Populate time-series tables step-by-step (`daily`, `weekly`, `monthly`, or `yearly`):
+
+```bash
+# Monthly interval stepping with field omissions (status handled by DB defaults)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --table "incident_source" \
   -I monthly \
-  --start-date "2024-01" \
-  --end-date "2024-03" \
-  --prompt "Reported homicides in Berlin for {{timeframe}}"
+  --start-date "2001-01" \
+  --end-date "2001-06" \
+  -O status -O crime_id \
+  --prompt "Reported homicides in Germany for {{timeframe}}"
+
+# Interval run powered by Exa.ai (`PopulateTableIntervalExa`)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --exa \
+  --table "incident_source" \
+  -I monthly \
+  --start-date "2000-01" \
+  --end-date "2000-03" \
+  --prompt "Major industrial incidents in Germany for {{timeframe}}"
+
+# Interval run powered by Octen.ai (`PopulateTableIntervalOcten`) or both providers
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --octen \
+  --table "incident_source" \
+  -I monthly \
+  --start-date "2000-01" \
+  --end-date "2000-03" \
+  --prompt "Major industrial incidents in Germany for {{timeframe}}"
+```
+
+### 5. S3 Document Ingestion
+
+Populate tables directly from documents stored in S3/MinIO:
+
+```bash
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --table "financial_reports" \
+  --s3-connection "default" \
+  -f "s3://company-documents/reports/2026-q1.csv" \
+  --prompt "Extract total revenue and operating profit by division"
+```
+
+### 6. Fact-Checking via gRPC (`grpcurl`)
+
+Run `FactCheckEntries` or `FactCheckEntriesStream` with any `tool_search` option (`exa`, `octen`, `both`, `none`):
+
+```bash
+grpcurl -plaintext \
+  -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64)" \
+  -d '{
+    "table_name": "incident_source",
+    "status_filter": "Pending",
+    "limit": 10,
+    "tool_search": "both",
+    "update_db_status": true
+  }' \
+  127.0.0.1:50051 table_populator.TablePopulatorService/FactCheckEntries
 ```
 
 ---
@@ -147,27 +326,84 @@ cargo run --bin grpc_client -- -p "$ADMIN_PASSWORD" \
 ## Configuration Reference
 
 The application resolves configuration using the following priority order:
-1. Explicit Environment Variables (`ADMIN_PASSWORD`, `GEMINI_API_KEY`, etc.)
-2. OpenBao / HashiCorp Vault Secrets (if `vault.enabled = true`)
-3. `config/config.toml` or `config.toml`
-4. Hardcoded Defaults
+1. **Explicit gRPC Request Overrides** (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`, `model`, `provider`, `base_url`, `thinking_level`, `namespace`, `database`)
+2. **Environment Variables** (`ADMIN_PASSWORD`, `GEMINI_API_KEY`, `QWEN_API_KEY`, `TOOL_SEARCH`, `EXA_API_KEY`, `OCTEN_API_KEY`, etc.)
+3. **OpenBao / HashiCorp Vault Secrets** (if `vault.enabled = true`)
+4. **Configuration File** (`config/config.toml` or `config.toml`)
+5. **Hardcoded Defaults**
 
-### Configuration Options (`config.toml`)
+### Configuration File (`config.toml`)
 
 ```toml
+# Default LLM Provider: "gemini", "qwen", "local1", "local2"
+provider = "gemini"
+
 # Google Gemini Settings
 gemini_api_key = "YOUR_GEMINI_API_KEY"
 model = "gemini-3.7-flash"
 temperature = 0.0
-preamble = "You are a helpful data investigator."
+preamble = "You are a helpful assistant."
 
-# SurrealDB Connection
+# Alibaba Qwen / DashScope Settings
+qwen_api_key = "YOUR_QWEN_API_KEY"
+qwen_base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+qwen_model = "qwen-plus"
+
+# Alternatively, configure Qwen in a dedicated [qwen] table:
+# [qwen]
+# base_url = "https://coding.dashscope.aliyuncs.com/v1"
+# model = "qwen-plus"
+# api_key = "YOUR_QWEN_API_KEY"
+
+# External Web Research Tool Provider:
+# Options: "none" (default), "exa" ("exa.ai"), "octen" ("octen.ai"), or "both" ("all")
+# tool_search = "none"
+
+# Exa.ai Web Research Settings (`exa_search`, `exa_get_contents`)
+exa_api_key = "YOUR_EXA_API_KEY"
+exa_base_url = "https://api.exa.ai"
+
+# Alternatively, configure Exa in a dedicated [exa] table:
+# [exa]
+# api_key = "YOUR_EXA_API_KEY"
+# base_url = "https://api.exa.ai"
+
+# Octen.ai Web Research Settings (`octen_search`, `octen_extract`)
+octen_api_key = "YOUR_OCTEN_API_KEY"
+octen_base_url = "https://api.octen.ai"
+
+# Alternatively, configure Octen in a dedicated [octen] table:
+# [octen]
+# api_key = "YOUR_OCTEN_API_KEY"
+# base_url = "https://api.octen.ai"
+
+# Company-Hosted LLMs (vLLM, Ollama, LiteLLM)
+# [local1]
+# base_url = "http://internal-llm1.corp:8000/v1"
+# model = "meta-llama/Llama-3.3-70B-Instruct"
+# api_key = "optional_key"
+#
+# [local2]
+# base_url = "http://internal-llm2.corp:8000/v1"
+# model = "mistralai/Mistral-Small-24B-Instruct-2501"
+# api_key = "optional_key"
+
+# S3 Storage Connections (AWS S3, MinIO, Ceph, Wasabi)
+# [s3.default]
+# endpoint = "https://s3.eu-central-1.amazonaws.com"
+# region = "eu-central-1"
+# bucket = "my-company-documents"
+# access_key = "YOUR_ACCESS_KEY"
+# secret_key = "YOUR_SECRET_KEY"
+# path_style = false
+
+# SurrealDB Database Connection
 [db]
 endpoint = "mem://" # or "ws://localhost:8000" / "wss://app.example.com/rpc"
 namespace = "data"
 database = "ai"
-username = "root"
-password = "root_password"
+# username = "root"
+# password = "root_password"
 
 # Tonic gRPC Server
 [grpc]
@@ -192,39 +428,107 @@ audience = "ai-grpc-service"
 [vault]
 enabled = false
 address = "https://secrets.example.com"
-mount = "kv"
-path = "ai/config"
+mount = "secret"
+path = "ai"
 namespace = "corp"
 kv_version = 2
 auto_renew = true
+
+[vault.keys]
+# gemini_api_key = ["gemini_api_key", "api_key"]
+# qwen_api_key = ["qwen_api_key", "dashscope_api_key", "qwen"]
+# qwen_base_url = ["qwen_base_url", "dashscope_base_url"]
+# exa_api_key = ["exa_api_key", "exa_key", "exa", "EXA_API_KEY", "api_key_exa"]
+# octen_api_key = ["octen_api_key", "octen_key", "octen", "OCTEN_API_KEY", "api_key_octen"]
+# db_password = ["db_password", "password", "SURREAL_PASS"]
+# grpc_admin_password = ["grpc_admin_password", "admin_password"]
 ```
 
 ### Environment Variables
 
 | Variable | Description | Example / Default |
 | :--- | :--- | :--- |
+| `PROVIDER` / `APP_PROVIDER` | Default LLM provider | `gemini`, `qwen`, `local1`, `local2` |
 | `GEMINI_API_KEY` | Google Gemini API key | `AIzaSy...` |
+| `QWEN_API_KEY` / `DASHSCOPE_API_KEY` | Alibaba Qwen / DashScope API key | `sk-...` |
+| `QWEN_BASE_URL` / `DASHSCOPE_BASE_URL` | Qwen OpenAI-compatible base URL | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
+| `QWEN_MODEL` | Default Qwen model | `qwen-plus` |
+| `TOOL_SEARCH` / `APP_TOOL_SEARCH` | Default external research tool provider | `exa`, `octen`, `both`, `none` |
+| `EXA_API_KEY` / `APP_EXA_API_KEY` / `EXA_KEY` | Exa.ai Web Research API key | `exa-...` |
+| `EXA_BASE_URL` / `APP_EXA_BASE_URL` / `EXA_URL` | Exa.ai base URL | `https://api.exa.ai` |
+| `OCTEN_API_KEY` / `APP_OCTEN_API_KEY` / `OCTEN_KEY` | Octen.ai Web Research API key | `octen-...` |
+| `OCTEN_BASE_URL` / `APP_OCTEN_BASE_URL` / `OCTEN_URL` | Octen.ai base URL | `https://api.octen.ai` |
+| `LOCAL1_BASE_URL` / `LOCAL1_URL` *(and `LOCAL2_*`)* | Base URL for `local1` / `local2` LLM endpoint | `http://localhost:8000/v1` |
+| `LOCAL1_API_KEY` *(and `LOCAL2_API_KEY`)* | API key for `local1` / `local2` LLM endpoint | `none` or `sk-...` |
+| `LOCAL1_MODEL` *(and `LOCAL2_MODEL`)* | Model identifier for `local1` / `local2` | `meta-llama/Llama-3.3-70B-Instruct` |
 | `ADMIN_PASSWORD` | Admin password for Basic Auth (`grpc_admin_password`) | `secret123` |
 | `ADMIN_USER` | Admin username for Basic Auth | `admin` |
 | `GRPC_AUTH_ENABLED` | Explicitly toggle gRPC authentication | `true` / `false` |
-| `OAUTH_JWKS_URL` | JWKS URL for OAuth 2.0 JWT signature verification | `https://auth.example.com/certs` |
+| `OAUTH_JWKS_URL` | JWKS URL for OAuth 2.0 JWT signature verification | `https://auth.example.com/.well-known/jwks.json` |
 | `OAUTH_ISSUER` | Expected JWT `iss` claim | `https://auth.example.com` |
 | `OAUTH_AUDIENCE` | Expected JWT `aud` claim | `ai-grpc-service` |
 | `OAUTH_JWT_SECRET` | HMAC shared secret for HS256 tokens | `my_jwt_secret` |
 | `OAUTH_JWT_PUBLIC_KEY` | PEM public key for RS256/ES256 tokens | `-----BEGIN PUBLIC KEY-----...` |
-| `SURREAL_URL` / `SURREALDB_URL` | SurrealDB connection URL | `ws://localhost:8000` |
+| `SURREAL_URL` / `SURREALDB_URL` | SurrealDB connection URL | `ws://localhost:8000` or `mem://` |
 | `SURREAL_USER` / `SURREALDB_USER`| SurrealDB username | `root` |
 | `SURREAL_PASS` / `SURREALDB_PASS`| SurrealDB password | `root` |
 | `SURREAL_NS` | SurrealDB namespace | `data` |
 | `SURREAL_DB` | SurrealDB database name | `ai` |
+| `AWS_ENDPOINT_URL` / `S3_ENDPOINT`| S3 endpoint for default S3 storage | `http://localhost:9000` |
+| `AWS_REGION` / `S3_REGION` | S3 region | `us-east-1` or `eu-central-1` |
+| `AWS_S3_BUCKET` / `S3_BUCKET` | Default S3 bucket name | `documents` |
+| `AWS_ACCESS_KEY_ID` | S3 access key | `minioadmin` |
+| `AWS_SECRET_ACCESS_KEY` | S3 secret key | `minioadmin` |
 | `GRPC_HOST` | gRPC server bind address | `127.0.0.1` or `0.0.0.0` |
 | `GRPC_PORT` | gRPC server listening port | `50051` |
 | `VAULT_ENABLED` | Enable OpenBao / Vault secret resolution | `true` / `false` |
 | `VAULT_ADDR` | Vault server address | `https://vault.internal:8200` |
-| `VAULT_TOKEN` | Vault token (or `OPENBAO_TOKEN`) | `s.xyz...` |
-| `VAULT_MOUNT` | KV secret engine mount path | `secret` or `kv` |
-| `VAULT_PATH` | Secret path inside mount | `ai/config` |
+| `VAULT_TOKEN` / `OPENBAO_TOKEN` | Vault authentication token | `s.xyz...` |
+| `VAULT_NAMESPACE` | Vault enterprise / OpenBao namespace | `corp` |
+| `VAULT_MOUNT` | KV secret engine mount path | `secret` |
+| `VAULT_PATH` | Secret path inside mount | `ai` |
 | `VAULT_AUTO_RENEW` | Automatically renew Vault token lease | `true` |
+
+---
+
+## gRPC Service API (`TablePopulatorService`)
+
+Defined in [proto/table_populator.proto](proto/table_populator.proto):
+
+### RPC Methods
+
+| RPC Method | Request | Response | Description |
+| :--- | :--- | :--- | :--- |
+| `PopulateTable` | `PopulateTableRequest` | `PopulateTableResponse` | Extracts structured data from a prompt or S3 files and populates the target table (supports `tool_search`, `enable_exa`, `enable_octen`). |
+| `PopulateTableExa` | `PopulateTableRequest` | `PopulateTableResponse` | Populates table using a research agent equipped with Exa.ai search and content tools (`exa_search`, `exa_get_contents`). |
+| `PopulateTableOcten` | `PopulateTableRequest` | `PopulateTableResponse` | Populates table using a research agent equipped with Octen.ai search and extraction tools (`octen_search`, `octen_extract`). |
+| `PopulateTableInterval` | `PopulateTableIntervalRequest` | `PopulateTableIntervalResponse` | Iterates over a date range stepping by daily, weekly, monthly, or yearly. |
+| `PopulateTableIntervalStream` | `PopulateTableIntervalRequest` | `stream IntervalIterationResult` | Streams each interval iteration result as it completes. |
+| `PopulateTableIntervalExa` | `PopulateTableIntervalRequest` | `PopulateTableIntervalResponse` | Iterates over date intervals using an Exa.ai-equipped research agent. |
+| `PopulateTableIntervalExaStream` | `PopulateTableIntervalRequest` | `stream IntervalIterationResult` | Streaming variant of `PopulateTableIntervalExa`. |
+| `PopulateTableIntervalOcten` | `PopulateTableIntervalRequest` | `PopulateTableIntervalResponse` | Iterates over date intervals using an Octen.ai-equipped research agent. |
+| `PopulateTableIntervalOctenStream` | `PopulateTableIntervalRequest` | `stream IntervalIterationResult` | Streaming variant of `PopulateTableIntervalOcten`. |
+| `FactCheckEntries` | `FactCheckEntriesRequest` | `FactCheckEntriesResponse` | Audits existing database records against real-time web sources (native search or `tool_search`) and updates status. |
+| `FactCheckEntriesStream` | `FactCheckEntriesRequest` | `stream FactCheckResult` | Streams fact-checking results record-by-record as they are verified. |
+| `GetTableInfo` | `GetTableInfoRequest` | `GetTableInfoResponse` | Returns table field definitions, raw schema JSON, and prompt provenance comment. |
+| `ListTables` | `ListTablesRequest` | `ListTablesResponse` | Lists all defined tables in the SurrealDB database. |
+| `ExecuteSurrealQl` | `ExecuteSurrealQlRequest` | `ExecuteSurrealQlResponse` | Runs an arbitrary SurrealQL query and returns formatted JSON results. |
+
+### External Search & Key Request Fields
+
+Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, and `FactCheckEntriesRequest`:
+
+| Proto Field | CLI Flag (`grpc_client`) | Description |
+| :--- | :--- | :--- |
+| `tool_search` | `--tool-search <exa\|octen\|both\|none>` | Selects external web research tools: `"exa"` (`"exa.ai"`), `"octen"` (`"octen.ai"`), `"both"` (`"all"`), or `"none"`. |
+| `tool_search_api_key` | `--tool-search-api-key <KEY>` | Fallback API key override when using `tool_search` (overridden by `exa_api_key` / `octen_api_key` if set). |
+| `enable_exa` | `--exa` | Enables Exa.ai tools (`exa_search`, `exa_get_contents`); automatically `true` on `PopulateTableExa*` RPCs. |
+| `exa_api_key` | `--exa-api-key <KEY>` | Per-request Exa.ai API key override. |
+| `enable_octen` | `--octen` | Enables Octen.ai tools (`octen_search`, `octen_extract`); automatically `true` on `PopulateTableOcten*` RPCs. |
+| `octen_api_key` | `--octen-api-key <KEY>` | Per-request Octen.ai API key override. |
+
+> [!TIP]
+> When using Gemini 3+ reasoning models, you can also configure `thinking_level` (`minimal`, `low`, `medium`, `high` — default `low` when grounding or external search is active) via `--thinking-level` or the proto `thinking_level` field.
 
 ---
 
@@ -238,7 +542,7 @@ Send the HTTP standard `authorization` header with Base64-encoded `admin:passwor
 
 - **CLI (`grpc_client`)**:
   ```bash
-  cargo run --bin grpc_client -- -p "my_admin_password" -u "admin" --list-tables
+  cargo run --bin grpc_client -- -P "my_admin_password" -u "admin" --list-tables
   ```
 - **grpcurl**:
   ```bash
@@ -252,7 +556,7 @@ Send the HTTP standard `authorization` header with `Bearer <token>`:
 
 - **CLI (`grpc_client`)**:
   ```bash
-  cargo run --bin grpc_client -- -t "$OAUTH_JWT_TOKEN" --list-tables
+  cargo run --bin grpc_client -- -T "$OAUTH_JWT_TOKEN" --list-tables
   ```
 - **grpcurl**:
   ```bash
@@ -270,40 +574,15 @@ ERROR:
 
 ---
 
-## gRPC Service API (`TablePopulatorService`)
-
-Defined in [proto/table_populator.proto](file:///home/c/workspace/ai/proto/table_populator.proto):
-
-### RPC Methods
-
-| RPC Method | Request | Response | Description |
-| :--- | :--- | :--- | :--- |
-| `PopulateTable` | `PopulateTableRequest` | `PopulateTableResponse` | Extracts structured data from a prompt and populates the target table. |
-| `PopulateTableInterval` | `PopulateTableIntervalRequest` | `PopulateTableIntervalResponse` | Iterates over a date range stepping by daily, weekly, monthly, or yearly. |
-| `PopulateTableIntervalStream`| `PopulateTableIntervalRequest` | `stream IntervalIterationResult` | Streams each interval iteration result as it completes. |
-| `GetTableInfo` | `GetTableInfoRequest` | `GetTableInfoResponse` | Returns table fields, schema JSON, and prompt provenance comment. |
-| `ListTables` | `ListTablesRequest` | `ListTablesResponse` | Lists all defined tables in the SurrealDB database. |
-| `ExecuteSurrealQl` | `ExecuteSurrealQlRequest` | `ExecuteSurrealQlResponse` | Runs an arbitrary SurrealQL query and returns results in JSON format. |
-
-### Thinking Levels
-
-When using Gemini 3+ models capable of reasoning, configure `thinking_level` to control deliberation depth:
-- `minimal`
-- `low` *(default when grounding is enabled)*
-- `medium`
-- `high`
-
----
-
 ## Standalone CLI Commands
 
 In addition to the gRPC client and server, standalone execution variants are available:
 
 ```bash
-# Normal unstructured prompt runner
+# Unstructured text prompt runner
 cargo run --bin prompt
 
-# Typed structured prompt runner (GDP / Homicides)
+# Strongly-typed structured prompt runner (GDP / Homicides)
 cargo run --bin prompt_typed
 
 # Default runner configured in config.toml (variant = "typed" | "normal" | "all")
@@ -314,15 +593,21 @@ cargo run
 
 ## Testing & Verification
 
-Run the full automated test suite (includes Vault token renewals, gRPC middleware authentication, and SurrealDB CRUD):
+Run the comprehensive automated test suite (including Exa.ai and Octen.ai mock server tests, `ToolSearchProvider` resolution tests, multi-turn tool call tests, Vault lease renewals, and SurrealDB CRUD):
 
 ```bash
-cargo test
+cargo test --all-targets
 ```
 
-To run gRPC authentication integration tests specifically:
+To run gRPC integration tests specifically:
 ```bash
-cargo test --test grpc_tests test_grpc_middleware_authentication_full_suite
+cargo test --test grpc_tests
+```
+
+Run formatting and linting checks:
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 ```
 
 ---
@@ -334,11 +619,15 @@ Build the container image:
 docker build -t ai-grpc-service .
 ```
 
-Run with environment variables:
+Run with environment variables (an example config is baked into `/app/config.toml.example`; mount `/app/config/config.toml` if supplying a config file):
 ```bash
 docker run -d \
   -p 50051:50051 \
-  -e GEMINI_API_KEY="your_api_key" \
+  -e GEMINI_API_KEY="your_gemini_api_key" \
+  -e QWEN_API_KEY="your_qwen_api_key" \
+  -e EXA_API_KEY="your_exa_api_key" \
+  -e OCTEN_API_KEY="your_octen_api_key" \
+  -e TOOL_SEARCH="both" \
   -e ADMIN_PASSWORD="your_admin_password" \
   -e SURREAL_URL="ws://host.docker.internal:8000" \
   ai-grpc-service
