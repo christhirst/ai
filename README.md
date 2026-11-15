@@ -92,6 +92,7 @@ flowchart TD
   - **Google Gemini**: Full support for Gemini 3+ models (`gemini-3.7-flash`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`) with configurable reasoning/thinking levels (`minimal`, `low`, `medium`, `high`) and native Google Search grounding.
   - **Alibaba Qwen / DashScope**: OpenAI-compatible integration with `qwen-plus`, `qwen-turbo`, `qwen-max`, regional/coding endpoints (`qwen_base_url`), and native `enable_search` grounding when external search tools are disabled.
   - **Company-Hosted Local LLMs**: Direct routing to internal OpenAI-compatible endpoints (`local1`, `local2`) supporting vLLM, Ollama, TGI, or LiteLLM.
+  - **Automatic Quota & Rate-Limit Model Fallback (`fallback_models` / `fall_back_models`)**: Configure an ordered fallback model list in `config.toml` (top-level `fallback_models`, `[qwen].fallback_models`, `[local1]` / `[local2]`), via environment variables (`FALLBACK_MODELS`, `QWEN_FALLBACK_MODELS`), via `grpc_client` (`--fallback-models`), or per gRPC request (`repeated string fallback_models`). When a model hits its quota or rate limit (e.g., Qwen free-tier quota exhaustion / HTTP `429`), the agent automatically falls back through the chain in order; in multi-step `PopulateTableInterval*` and `FactCheckEntries*` requests, exhausted models are remembered so subsequent steps start with the next non-exhausted model.
 - **External Web Research Tools (`tool_search`: Exa.ai & Octen.ai)**:
   - Unified `tool_search` selection across `config.toml`, `TOOL_SEARCH` / `APP_TOOL_SEARCH` env vars, `grpc_client` CLI, and gRPC requests:
     - `"exa"` (aliases: `"exa.ai"`, `"exa_ai"`, `"exa-ai"`): equips `exa_search` and `exa_get_contents`.
@@ -188,7 +189,7 @@ gRPC Authentication: ACTIVE
 
 ## Using the CLI (`grpc_client`)
 
-The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
+The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), automatic model fallback (`--fallback-models`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
 
 ### 1. Basic Operations & Schema Inspection
 
@@ -215,6 +216,15 @@ cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --provider qwen \
   --model "qwen-plus" \
+  --table "german_gdp" \
+  --prompt "Provide Germany GDP in billions USD from 2020 to 2024"
+
+# Populate table using Qwen with an ordered quota/rate-limit fallback list
+# (aliases: --fallback-model, --fall-back-models)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --provider qwen \
+  --model "qwen3.5-plus" \
+  --fallback-models "qwen3.5-flash,qwen-plus,qwen-turbo" \
   --table "german_gdp" \
   --prompt "Provide Germany GDP in billions USD from 2020 to 2024"
 
@@ -290,6 +300,17 @@ cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --start-date "2000-01" \
   --end-date "2000-03" \
   --prompt "Major industrial incidents in Germany for {{timeframe}}"
+
+# Interval run with quota fallback (exhausted models are remembered and skipped in later steps)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --provider qwen \
+  --model "qwen3.5-plus" \
+  --fallback-models "qwen3.5-flash,qwen-plus,qwen-turbo" \
+  --table "incident_source" \
+  -I monthly \
+  --start-date "2000-01" \
+  --end-date "2000-03" \
+  --prompt "Major industrial incidents in Germany for {{timeframe}}"
 ```
 
 ### 5. S3 Document Ingestion
@@ -316,18 +337,22 @@ grpcurl -plaintext \
     "status_filter": "Pending",
     "limit": 10,
     "tool_search": "both",
+    "fallback_models": ["qwen3.5-flash", "qwen-plus"],
     "update_db_status": true
   }' \
   127.0.0.1:50051 table_populator.TablePopulatorService/FactCheckEntries
 ```
+
+> [!NOTE]
+> In multi-step `FactCheckEntries` / `FactCheckEntriesStream` and `PopulateTableInterval*` requests, once a model exhausts its quota during an earlier step, subsequent steps remember it and start with the next non-exhausted model in the chain.
 
 ---
 
 ## Configuration Reference
 
 The application resolves configuration using the following priority order:
-1. **Explicit gRPC Request Overrides** (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`, `model`, `provider`, `base_url`, `thinking_level`, `namespace`, `database`)
-2. **Environment Variables** (`ADMIN_PASSWORD`, `GEMINI_API_KEY`, `QWEN_API_KEY`, `TOOL_SEARCH`, `EXA_API_KEY`, `OCTEN_API_KEY`, etc.)
+1. **Explicit gRPC Request Overrides** (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`, `model`, `fallback_models`, `provider`, `base_url`, `thinking_level`, `namespace`, `database`)
+2. **Environment Variables** (`ADMIN_PASSWORD`, `GEMINI_API_KEY`, `QWEN_API_KEY`, `FALLBACK_MODELS`, `QWEN_FALLBACK_MODELS`, `TOOL_SEARCH`, `EXA_API_KEY`, `OCTEN_API_KEY`, etc.)
 3. **OpenBao / HashiCorp Vault Secrets** (if `vault.enabled = true`)
 4. **Configuration File** (`config/config.toml` or `config.toml`)
 5. **Hardcoded Defaults**
@@ -349,11 +374,16 @@ qwen_api_key = "YOUR_QWEN_API_KEY"
 qwen_base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 qwen_model = "qwen-plus"
 
+# Ordered quota/rate-limit fallback list (alias: fall_back_models; array or comma-separated string)
+fallback_models = []
+# fallback_models = ["qwen3.5-plus", "qwen3.5-flash", "qwen-plus", "qwen-turbo"]
+
 # Alternatively, configure Qwen in a dedicated [qwen] table:
 # [qwen]
 # base_url = "https://coding.dashscope.aliyuncs.com/v1"
 # model = "qwen-plus"
 # api_key = "YOUR_QWEN_API_KEY"
+# fallback_models = ["qwen3.5-plus", "qwen3.5-flash", "qwen-plus", "qwen-turbo"] # alias: fall_back_models
 
 # External Web Research Tool Provider:
 # Options: "none" (default), "exa" ("exa.ai"), "octen" ("octen.ai"), or "both" ("all")
@@ -382,11 +412,13 @@ octen_base_url = "https://api.octen.ai"
 # base_url = "http://internal-llm1.corp:8000/v1"
 # model = "meta-llama/Llama-3.3-70B-Instruct"
 # api_key = "optional_key"
+# fallback_models = ["meta-llama/Llama-3.1-8B-Instruct"] # alias: fall_back_models
 #
 # [local2]
 # base_url = "http://internal-llm2.corp:8000/v1"
 # model = "mistralai/Mistral-Small-24B-Instruct-2501"
 # api_key = "optional_key"
+# fallback_models = ["mistralai/Mistral-7B-Instruct-v0.3"] # alias: fall_back_models
 
 # S3 Storage Connections (AWS S3, MinIO, Ceph, Wasabi)
 # [s3.default]
@@ -444,6 +476,9 @@ auto_renew = true
 # grpc_admin_password = ["grpc_admin_password", "admin_password"]
 ```
 
+> [!NOTE]
+> `fallback_models` (and its alias `fall_back_models`) accepts either a TOML array (`["qwen3.5-plus", "qwen3.5-flash", "qwen-plus"]`) or a comma-separated string (`"qwen3.5-plus,qwen3.5-flash,qwen-plus"`). It can be set at the top level (`fallback_models`), inside `[qwen]`, or inside `[local1]` / `[local2]`.
+
 ### Environment Variables
 
 | Variable | Description | Example / Default |
@@ -453,6 +488,8 @@ auto_renew = true
 | `QWEN_API_KEY` / `DASHSCOPE_API_KEY` | Alibaba Qwen / DashScope API key | `sk-...` |
 | `QWEN_BASE_URL` / `DASHSCOPE_BASE_URL` | Qwen OpenAI-compatible base URL | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
 | `QWEN_MODEL` | Default Qwen model | `qwen-plus` |
+| `FALLBACK_MODELS` / `FALL_BACK_MODELS` / `APP_FALLBACK_MODELS` | Ordered fallback models tried on quota/rate-limit errors (comma-separated or JSON array) | `qwen3.5-plus,qwen3.5-flash,qwen-plus` |
+| `QWEN_FALLBACK_MODELS` / `APP_QWEN_FALLBACK_MODELS` | Qwen fallback model list override (comma-separated or JSON array) | `["qwen3.5-flash", "qwen-plus", "qwen-turbo"]` |
 | `TOOL_SEARCH` / `APP_TOOL_SEARCH` | Default external research tool provider | `exa`, `octen`, `both`, `none` |
 | `EXA_API_KEY` / `APP_EXA_API_KEY` / `EXA_KEY` | Exa.ai Web Research API key | `exa-...` |
 | `EXA_BASE_URL` / `APP_EXA_BASE_URL` / `EXA_URL` | Exa.ai base URL | `https://api.exa.ai` |
@@ -526,6 +563,17 @@ Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, and `FactCh
 | `exa_api_key` | `--exa-api-key <KEY>` | Per-request Exa.ai API key override. |
 | `enable_octen` | `--octen` | Enables Octen.ai tools (`octen_search`, `octen_extract`); automatically `true` on `PopulateTableOcten*` RPCs. |
 | `octen_api_key` | `--octen-api-key <KEY>` | Per-request Octen.ai API key override. |
+
+### Model Quota Fallback Request Fields
+
+Available via `repeated string fallback_models` on `PopulateTableRequest`, `PopulateTableIntervalRequest`, and `FactCheckEntriesRequest`:
+
+| Proto Field | CLI Flag (`grpc_client`) | Description |
+| :--- | :--- | :--- |
+| `repeated string fallback_models` | `--fallback-models <M1,M2,...>` *(aliases: `--fallback-model`, `--fall-back-models`)* | Ordered list of fallback models to try when the primary model reaches its quota or rate limit (e.g., Qwen free-tier quota exhaustion / HTTP `429`). Overrides `fallback_models` from config/env for that request when non-empty. |
+
+- **Automatic Fallback Chain**: When the primary model hits a quota or rate-limit error (e.g., HTTP `429`, `AllocationQuota.FreeTierOnly`, `Throttling`, `insufficient_quota`), the agent automatically retries with the next model in `fallback_models` in order.
+- **Multi-Step Exhaustion Memory**: In multi-step `PopulateTableInterval*` and `FactCheckEntries*` requests, once a model exhausts its quota during a step, subsequent steps remember it and start directly with the next non-exhausted model in the chain.
 
 > [!TIP]
 > When using Gemini 3+ reasoning models, you can also configure `thinking_level` (`minimal`, `low`, `medium`, `high` — default `low` when grounding or external search is active) via `--thinking-level` or the proto `thinking_level` field.

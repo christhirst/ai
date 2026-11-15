@@ -11,6 +11,20 @@ provider = "gemini"
 qwen_base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 qwen_model = "qwen-plus"
 
+# Ordered fallback models tried automatically when the primary model reaches its quota or
+# rate limit (e.g. Qwen free-tier quota exhaustion / HTTP 429). Models are tried in order.
+# Accepts a TOML array or comma-separated string; alias `fall_back_models` is also supported.
+# Can also be set via FALLBACK_MODELS / QWEN_FALLBACK_MODELS env vars or per gRPC request.
+fallback_models = []
+# fallback_models = ["qwen3.5-plus", "qwen3.5-flash", "qwen-plus", "qwen-turbo"]
+
+# Alternatively, configure Qwen settings in a dedicated [qwen] table:
+# [qwen]
+# base_url = "https://coding.dashscope.aliyuncs.com/v1"
+# model = "qwen-plus"
+# api_key = "YOUR_QWEN_API_KEY_HERE"
+# fallback_models = ["qwen3.5-plus", "qwen3.5-flash", "qwen-plus", "qwen-turbo"] # alias: fall_back_models
+
 # External web research tool provider for Research Agent / Fact-Checking:
 # Options: "none" (default, uses native provider search), "exa" ("exa.ai"), "octen" ("octen.ai"), or "both" ("all")
 # Can also be set via TOOL_SEARCH / APP_TOOL_SEARCH environment variables or overridden per gRPC request.
@@ -30,6 +44,7 @@ qwen_model = "qwen-plus"
 # base_url = "http://internal-llm1.corp:8000/v1"
 # model = "meta-llama/Llama-3.3-70B-Instruct"
 # api_key = "optional_api_key_or_none"
+# fallback_models = ["meta-llama/Llama-3.1-8B-Instruct"] # optional quota/rate-limit fallback list (alias: fall_back_models)
 
 # Custom Company-Hosted LLM 2:
 # Can also be set via environment variables: LOCAL2_BASE_URL, LOCAL2_API_KEY, LOCAL2_MODEL
@@ -37,6 +52,7 @@ qwen_model = "qwen-plus"
 # base_url = "http://internal-llm2.corp:8000/v1"
 # model = "mistralai/Mistral-Small-24B-Instruct-2501"
 # api_key = "optional_api_key_or_none"
+# fallback_models = ["mistralai/Mistral-7B-Instruct-v0.3"] # optional quota/rate-limit fallback list (alias: fall_back_models)
 
 # S3 Storage Connections (e.g. MinIO, Ceph, Wasabi, Cloudflare R2, AWS S3)
 # Allows PopulateTable to download documents by S3 URI (e.g. s3://my-bucket/reports/2026-10-18.csv)
