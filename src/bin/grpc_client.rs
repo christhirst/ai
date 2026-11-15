@@ -97,6 +97,14 @@ struct Cli {
     #[arg(long = "thinking-level")]
     thinking_level: Option<String>,
 
+    /// External search provider selection: "exa" ("exa.ai"), "octen" ("octen.ai"), "both" ("all"), or "none"
+    #[arg(long = "tool-search")]
+    tool_search: Option<String>,
+
+    /// Optional generic API key override for the selected tool_search provider
+    #[arg(long = "tool-search-api-key")]
+    tool_search_api_key: Option<String>,
+
     /// Enable Exa.ai research tools (exa_search and exa_get_contents) for the agent
     #[arg(long = "exa")]
     exa: bool,
@@ -104,6 +112,14 @@ struct Cli {
     /// Optional Exa.ai API key override (can also be set via EXA_API_KEY or config.toml)
     #[arg(long = "exa-api-key")]
     exa_api_key: Option<String>,
+
+    /// Enable Octen.ai research tools (octen_search and octen_extract) for the agent
+    #[arg(long = "octen")]
+    octen: bool,
+
+    /// Optional Octen.ai API key override (can also be set via OCTEN_API_KEY or config.toml)
+    #[arg(long = "octen-api-key")]
+    octen_api_key: Option<String>,
 
     /// Execute arbitrary SurrealQL query
     #[arg(short = 'q', long)]
@@ -270,13 +286,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Provided DDL: {ddl}");
         }
 
+        let has_tool_search = cli
+            .tool_search
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let use_exa = cli.exa
             || cli
                 .exa_api_key
                 .as_deref()
                 .is_some_and(|k| !k.trim().is_empty());
+        let use_octen = cli.octen
+            || cli
+                .octen_api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty());
+        if let Some(ref ts) = cli.tool_search
+            && !ts.trim().is_empty()
+        {
+            println!("Tool Search: {ts}");
+        }
         if use_exa {
             println!("Exa.ai Research Tools: ENABLED");
+        }
+        if use_octen {
+            println!("Octen.ai Research Tools: ENABLED");
         }
 
         let req = PopulateTableIntervalRequest {
@@ -301,9 +334,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             s3_bucket: cli.s3_bucket.clone(),
             exa_api_key: cli.exa_api_key.clone(),
             enable_exa: if use_exa { Some(true) } else { None },
+            tool_search: cli.tool_search.clone(),
+            tool_search_api_key: cli.tool_search_api_key.clone(),
+            octen_api_key: cli.octen_api_key.clone(),
+            enable_octen: if use_octen { Some(true) } else { None },
         };
 
-        let resp = if use_exa {
+        let resp = if has_tool_search {
+            client.populate_table_interval(req).await?.into_inner()
+        } else if use_octen && !use_exa {
+            client
+                .populate_table_interval_octen(req)
+                .await?
+                .into_inner()
+        } else if use_exa && !use_octen {
             client.populate_table_interval_exa(req).await?.into_inner()
         } else {
             client.populate_table_interval(req).await?.into_inner()
@@ -365,13 +409,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("S3 Files ({}): {:?}", cli.files.len(), cli.files);
     }
 
+    let has_tool_search = cli
+        .tool_search
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let use_exa = cli.exa
         || cli
             .exa_api_key
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty());
+    let use_octen = cli.octen
+        || cli
+            .octen_api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+    if let Some(ref ts) = cli.tool_search
+        && !ts.trim().is_empty()
+    {
+        println!("Tool Search: {ts}");
+    }
     if use_exa {
         println!("Exa.ai Research Tools: ENABLED");
+    }
+    if use_octen {
+        println!("Octen.ai Research Tools: ENABLED");
     }
 
     let req = PopulateTableRequest {
@@ -393,9 +454,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s3_bucket: cli.s3_bucket,
         exa_api_key: cli.exa_api_key,
         enable_exa: if use_exa { Some(true) } else { None },
+        tool_search: cli.tool_search,
+        tool_search_api_key: cli.tool_search_api_key,
+        octen_api_key: cli.octen_api_key,
+        enable_octen: if use_octen { Some(true) } else { None },
     };
 
-    let resp = if use_exa {
+    let resp = if has_tool_search {
+        client.populate_table(req).await?.into_inner()
+    } else if use_octen && !use_exa {
+        client.populate_table_octen(req).await?.into_inner()
+    } else if use_exa && !use_octen {
         client.populate_table_exa(req).await?.into_inner()
     } else {
         client.populate_table(req).await?.into_inner()

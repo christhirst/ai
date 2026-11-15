@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, ModelProvider};
 use crate::grpc::exa_tool::{ExaContentsTool, ExaSearchTool};
 use crate::grpc::file_attachment::DocumentAttachment;
+use crate::grpc::octen_tool::{OctenExtractTool, OctenSearchTool};
 use rig::completion::Message;
 use rig::completion::message::{Document, DocumentMediaType, DocumentSourceKind, UserContent};
 use rig::prelude::*;
@@ -203,6 +204,285 @@ fn resolve_local_endpoint_and_key<'a>(
     Ok((effective_base_url, api_key))
 }
 
+/// Selection of external search tools (Exa.ai and/or Octen.ai) and optional API key overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchToolsSelection {
+    pub enable_exa: bool,
+    pub exa_api_key: Option<String>,
+    pub enable_octen: bool,
+    pub octen_api_key: Option<String>,
+}
+
+struct ResolvedSearchTools {
+    exa: Option<(ExaSearchTool, ExaContentsTool)>,
+    octen: Option<(OctenSearchTool, OctenExtractTool)>,
+}
+
+impl ResolvedSearchTools {
+    fn has_any(&self) -> bool {
+        self.exa.is_some() || self.octen.is_some()
+    }
+}
+
+fn resolve_search_tool_instances(
+    config: &AppConfig,
+    selection: &SearchToolsSelection,
+) -> Result<ResolvedSearchTools, Box<dyn std::error::Error>> {
+    let exa = if selection.enable_exa {
+        let exa_key = config
+            .resolve_exa_api_key(selection.exa_api_key.as_deref())
+            .ok_or(
+                "Exa API key is not configured. Please set EXA_API_KEY, exa_api_key in config.toml, OpenBao/Vault, or pass exa_api_key / tool_search_api_key in the gRPC request.",
+            )?;
+        let exa_base_url = config.resolve_exa_base_url();
+        Some((
+            ExaSearchTool::new(exa_key.clone(), exa_base_url.clone()),
+            ExaContentsTool::new(exa_key, exa_base_url),
+        ))
+    } else {
+        None
+    };
+
+    let octen = if selection.enable_octen {
+        let octen_key = config
+            .resolve_octen_api_key(selection.octen_api_key.as_deref())
+            .ok_or(
+                "Octen API key is not configured. Please set OCTEN_API_KEY, octen_api_key in config.toml, OpenBao/Vault, or pass octen_api_key / tool_search_api_key in the gRPC request.",
+            )?;
+        let octen_base_url = config.resolve_octen_base_url();
+        Some((
+            OctenSearchTool::new(octen_key.clone(), octen_base_url.clone()),
+            OctenExtractTool::new(octen_key, octen_base_url),
+        ))
+    } else {
+        None
+    };
+
+    Ok(ResolvedSearchTools { exa, octen })
+}
+
+fn build_search_tool_instructions(
+    enable_exa: bool,
+    enable_octen: bool,
+    for_fact_check: bool,
+) -> String {
+    let mut sections = String::new();
+    if enable_exa {
+        if for_fact_check {
+            sections.push_str(
+                "\n\nEXA.AI RESEARCH TOOLS:\n\
+                You have access to `exa_search` and `exa_get_contents` tools for real-time web verification:\n\
+                1. Call `exa_search` with targeted queries (and optional `start_published_date` / `end_published_date` in YYYY-MM-DD format) to locate primary reporting or official releases.\n\
+                2. Optionally call `exa_get_contents` on promising URLs when you need full article text to verify specific facts.\n\
+                3. Include verified supporting or contradicting URLs in `sources`.",
+            );
+        } else {
+            sections.push_str(
+                "\n\nEXA.AI RESEARCH TOOLS:\n\
+                You have access to `exa_search` and `exa_get_contents` tools for real-time web research:\n\
+                1. Call `exa_search` with targeted queries (and optional `start_published_date` / `end_published_date` in YYYY-MM-DD format) to discover relevant primary sources.\n\
+                2. Optionally call `exa_get_contents` on promising URLs when you need full article text.\n\
+                3. Record the exact search query used in `discovery_query` (if present in the schema) and verified URLs in `url`.",
+            );
+        }
+    }
+    if enable_octen {
+        if for_fact_check {
+            sections.push_str(
+                "\n\nOCTEN.AI RESEARCH TOOLS:\n\
+                You have access to `octen_search` and `octen_extract` tools for real-time web verification:\n\
+                1. Call `octen_search` with targeted queries (and optional `start_time` / `end_time` or `time_range`) to locate primary reporting or official releases.\n\
+                2. Optionally call `octen_extract` on promising URLs when you need full extracted page content to verify specific facts.\n\
+                3. Include verified supporting or contradicting URLs in `sources`.",
+            );
+        } else {
+            sections.push_str(
+                "\n\nOCTEN.AI RESEARCH TOOLS:\n\
+                You have access to `octen_search` and `octen_extract` tools for real-time web research:\n\
+                1. Call `octen_search` with targeted queries (and optional `start_time` / `end_time` or `time_range`) to discover relevant primary sources.\n\
+                2. Optionally call `octen_extract` on promising URLs when you need full extracted page content.\n\
+                3. Record the exact search query used in `discovery_query` (if present in the schema) and verified URLs in `url`.",
+            );
+        }
+    }
+    sections
+}
+
+fn build_agent_with_search_tools<M>(
+    builder: rig::agent::AgentBuilder<M>,
+    tools: ResolvedSearchTools,
+) -> rig::agent::Agent<M>
+where
+    M: rig::completion::CompletionModel + 'static,
+{
+    match (tools.exa, tools.octen) {
+        (Some((es, ec)), Some((os, oe))) => builder
+            .default_max_turns(10)
+            .tool(es)
+            .tool(ec)
+            .tool(os)
+            .tool(oe)
+            .build(),
+        (Some((es, ec)), None) => builder.default_max_turns(10).tool(es).tool(ec).build(),
+        (None, Some((os, oe))) => builder.default_max_turns(10).tool(os).tool(oe).build(),
+        (None, None) => builder.build(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_llm_agent_prompt(
+    config: &AppConfig,
+    provider: ModelProvider,
+    model: &str,
+    system_instructions: &str,
+    effective_prompt: &str,
+    attachments: &[DocumentAttachment],
+    temperature_override: Option<f64>,
+    enable_grounding: bool,
+    thinking_level_override: Option<&str>,
+    base_url_override: Option<&str>,
+    search_tools: ResolvedSearchTools,
+    table_name: &str,
+    log_prefix: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let has_external_tools = search_tools.has_any();
+    let exa_enabled = search_tools.exa.is_some();
+    let octen_enabled = search_tools.octen.is_some();
+    let temp = temperature_override.or(config.temperature);
+
+    match provider {
+        ModelProvider::Gemini => {
+            if !model.contains("gemini-3") {
+                return Err(format!(
+                    "Unsupported model '{model}': only Gemini 3+ models (e.g. gemini-3.7-flash, gemini-3.8-flash) are supported for Gemini provider."
+                ).into());
+            }
+
+            if config.gemini_api_key.trim().is_empty() {
+                return Err("Gemini API key is not configured. Please set GEMINI_API_KEY, gemini_api_key in config, or OpenBao/Vault".into());
+            }
+
+            let client = gemini::Client::new(&config.gemini_api_key)?;
+            let mut builder = client.agent(model).preamble(system_instructions);
+
+            // When external search tools are registered, disable native google_search tool to avoid Gemini API tool conflict
+            let use_native_grounding = enable_grounding && !has_external_tools;
+
+            let normalized_thinking_level = normalize_thinking_level(thinking_level_override)?;
+            let effective_thinking_level = match (
+                normalized_thinking_level,
+                enable_grounding || has_external_tools,
+            ) {
+                (Some(level), _) => Some(level),
+                (None, true) => Some("low".to_string()),
+                (None, false) => None,
+            };
+
+            if let Some(params) =
+                build_gemini_additional_params(use_native_grounding, effective_thinking_level)
+            {
+                builder = builder.additional_params(params);
+            }
+
+            if let Some(t) = temp {
+                builder = builder.temperature(t);
+            }
+
+            let agent = build_agent_with_search_tools(builder, search_tools);
+
+            tracing::info!(
+                provider = "gemini",
+                model = %model,
+                table = %table_name,
+                exa = exa_enabled,
+                octen = octen_enabled,
+                has_attachment = !attachments.is_empty(),
+                "{log_prefix}: requesting Gemini agent"
+            );
+
+            dispatch_agent_prompt(&agent, effective_prompt, attachments).await
+        }
+        ModelProvider::Qwen => {
+            if config.qwen_api_key.trim().is_empty() {
+                return Err("Qwen API key is not configured. Please set QWEN_API_KEY / DASHSCOPE_API_KEY, qwen_api_key in config, or OpenBao/Vault".into());
+            }
+
+            let effective_base_url = base_url_override
+                .map(|u| u.trim().trim_end_matches('/'))
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| config.qwen_base_url.trim_end_matches('/'));
+
+            let client = openai::CompletionsClient::builder()
+                .api_key(&config.qwen_api_key)
+                .base_url(effective_base_url)
+                .build()?;
+
+            let mut builder = client.agent(model).preamble(system_instructions);
+
+            if enable_grounding && !has_external_tools {
+                builder = builder.additional_params(json!({
+                    "enable_search": true,
+                    "search_options": {
+                        "forced_search": true,
+                        "search_strategy": "max",
+                        "enable_source": true
+                    }
+                }));
+            }
+
+            if let Some(t) = temp {
+                builder = builder.temperature(t);
+            }
+
+            let agent = build_agent_with_search_tools(builder, search_tools);
+
+            tracing::info!(
+                provider = "qwen",
+                model = %model,
+                base_url = %effective_base_url,
+                table = %table_name,
+                grounding = enable_grounding && !has_external_tools,
+                exa = exa_enabled,
+                octen = octen_enabled,
+                has_attachment = !attachments.is_empty(),
+                "{log_prefix}: requesting Qwen agent"
+            );
+
+            dispatch_agent_prompt(&agent, effective_prompt, attachments).await
+        }
+        ModelProvider::Local1 | ModelProvider::Local2 => {
+            let (effective_base_url, api_key) =
+                resolve_local_endpoint_and_key(config, provider, base_url_override)?;
+
+            let client = openai::CompletionsClient::builder()
+                .api_key(api_key)
+                .base_url(&effective_base_url)
+                .build()?;
+
+            let mut builder = client.agent(model).preamble(system_instructions);
+
+            if let Some(t) = temp {
+                builder = builder.temperature(t);
+            }
+
+            let agent = build_agent_with_search_tools(builder, search_tools);
+
+            tracing::info!(
+                provider = %provider,
+                model = %model,
+                base_url = %effective_base_url,
+                table = %table_name,
+                exa = exa_enabled,
+                octen = octen_enabled,
+                has_attachment = !attachments.is_empty(),
+                "{log_prefix}: requesting local agent"
+            );
+
+            dispatch_agent_prompt(&agent, effective_prompt, attachments).await
+        }
+    }
+}
+
 /// Extracts structured data from Gemini / Qwen / Local1 / Local2 conforming to the given table schema.
 #[allow(clippy::too_many_arguments)]
 pub async fn extract_table_data(
@@ -219,7 +499,7 @@ pub async fn extract_table_data(
     base_url_override: Option<&str>,
     attachments: &[DocumentAttachment],
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
-    extract_table_data_with_exa(
+    extract_table_data_with_search_tools(
         config,
         prompt,
         table_name,
@@ -232,8 +512,7 @@ pub async fn extract_table_data(
         thinking_level_override,
         base_url_override,
         attachments,
-        false,
-        None,
+        SearchToolsSelection::default(),
     )
     .await
 }
@@ -256,44 +535,64 @@ pub async fn extract_table_data_with_exa(
     enable_exa: bool,
     exa_api_key_override: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
-    let (provider, model) = resolve_provider_and_model(config, provider_override, model_override)?;
+    extract_table_data_with_search_tools(
+        config,
+        prompt,
+        table_name,
+        fields,
+        provider_override,
+        model_override,
+        temperature_override,
+        preamble_override,
+        enable_grounding,
+        thinking_level_override,
+        base_url_override,
+        attachments,
+        SearchToolsSelection {
+            enable_exa,
+            exa_api_key: exa_api_key_override.map(ToString::to_string),
+            enable_octen: false,
+            octen_api_key: None,
+        },
+    )
+    .await
+}
 
-    let exa_tools = if enable_exa {
-        let exa_key = config
-            .resolve_exa_api_key(exa_api_key_override)
-            .ok_or(
-                "Exa API key is not configured. Please set EXA_API_KEY, exa_api_key in config.toml, OpenBao/Vault, or pass exa_api_key in the gRPC request.",
-            )?;
-        let exa_base_url = config.resolve_exa_base_url();
-        Some((
-            ExaSearchTool::new(exa_key.clone(), exa_base_url.clone()),
-            ExaContentsTool::new(exa_key, exa_base_url),
-        ))
-    } else {
-        None
-    };
+/// Extracts structured data from Gemini / Qwen / Local1 / Local2 with configurable external search tools (Exa.ai and/or Octen.ai).
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_table_data_with_search_tools(
+    config: &AppConfig,
+    prompt: &str,
+    table_name: &str,
+    fields: &[String],
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    temperature_override: Option<f64>,
+    preamble_override: Option<&str>,
+    enable_grounding: bool,
+    thinking_level_override: Option<&str>,
+    base_url_override: Option<&str>,
+    attachments: &[DocumentAttachment],
+    search_tools_selection: SearchToolsSelection,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let (provider, model) = resolve_provider_and_model(config, provider_override, model_override)?;
+    let search_tools = resolve_search_tool_instances(config, &search_tools_selection)?;
 
     let effective_prompt = build_effective_prompt_with_text_attachments(prompt, attachments);
-
-    // Build structured field specification and example template
     let field_spec = build_schema_prompt_section(table_name, fields);
 
     let base_preamble = preamble_override
         .or(config.preamble.as_deref())
         .unwrap_or("You are a helpful structured data extraction assistant.");
 
-    let exa_instructions = if enable_exa {
-        "\n\nEXA.AI RESEARCH TOOLS:\n\
-        You have access to `exa_search` and `exa_get_contents` tools for real-time web research:\n\
-        1. Call `exa_search` with targeted queries (and optional `start_published_date` / `end_published_date` in YYYY-MM-DD format) to discover relevant primary sources.\n\
-        2. Optionally call `exa_get_contents` on promising URLs when you need full article text.\n\
-        3. Record the exact search query used in `discovery_query` (if present in the schema) and verified URLs in `url`."
-    } else {
-        ""
-    };
+    let tool_instructions = build_search_tool_instructions(
+        search_tools_selection.enable_exa,
+        search_tools_selection.enable_octen,
+        false,
+    );
 
     let system_instructions = format!(
-        "{base_preamble}{exa_instructions}\n\n\
+        "{base_preamble}{tool_instructions}\n\n\
         TASK:\n\
         You must perform research and extract factual, high-quality data according to the user request for table '{table_name}'.\n\
         \n\
@@ -308,158 +607,22 @@ pub async fn extract_table_data_with_exa(
         5. If no records or incidents are found matching the criteria for the specified timeframe, return an empty JSON array: `[]`. Do NOT return empty text or any conversational explanation."
     );
 
-    let temp = temperature_override.or(config.temperature);
-
-    let raw_response = match provider {
-        ModelProvider::Gemini => {
-            if !model.contains("gemini-3") {
-                return Err(format!(
-                    "Unsupported model '{model}': only Gemini 3+ models (e.g. gemini-3.7-flash, gemini-3.8-flash) are supported for Gemini provider."
-                ).into());
-            }
-
-            if config.gemini_api_key.trim().is_empty() {
-                return Err("Gemini API key is not configured. Please set GEMINI_API_KEY, gemini_api_key in config, or OpenBao/Vault".into());
-            }
-
-            let client = gemini::Client::new(&config.gemini_api_key)?;
-            let mut builder = client.agent(&model).preamble(&system_instructions);
-
-            // When Exa tools are registered, disable native google_search tool to avoid Gemini API tool conflict
-            let use_native_grounding = enable_grounding && exa_tools.is_none();
-
-            let normalized_thinking_level = normalize_thinking_level(thinking_level_override)?;
-            let effective_thinking_level =
-                match (normalized_thinking_level, enable_grounding || enable_exa) {
-                    (Some(level), _) => Some(level),
-                    (None, true) => Some("low".to_string()),
-                    (None, false) => None,
-                };
-
-            if let Some(params) =
-                build_gemini_additional_params(use_native_grounding, effective_thinking_level)
-            {
-                builder = builder.additional_params(params);
-            }
-
-            if let Some(t) = temp {
-                builder = builder.temperature(t);
-            }
-
-            let agent = if let Some((search_tool, contents_tool)) = exa_tools {
-                builder
-                    .default_max_turns(10)
-                    .tool(search_tool)
-                    .tool(contents_tool)
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            tracing::info!(
-                provider = "gemini",
-                model = %model,
-                table = %table_name,
-                exa = enable_exa,
-                has_attachment = !attachments.is_empty(),
-                "PopulateTable-Agent: requesting structured data extraction from Gemini agent"
-            );
-
-            dispatch_agent_prompt(&agent, &effective_prompt, attachments).await?
-        }
-        ModelProvider::Qwen => {
-            if config.qwen_api_key.trim().is_empty() {
-                return Err("Qwen API key is not configured. Please set QWEN_API_KEY / DASHSCOPE_API_KEY, qwen_api_key in config, or OpenBao/Vault".into());
-            }
-
-            let effective_base_url = base_url_override
-                .map(|u| u.trim().trim_end_matches('/'))
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| config.qwen_base_url.trim_end_matches('/'));
-
-            let client = openai::CompletionsClient::builder()
-                .api_key(&config.qwen_api_key)
-                .base_url(effective_base_url)
-                .build()?;
-
-            let mut builder = client.agent(&model).preamble(&system_instructions);
-
-            if enable_grounding && exa_tools.is_none() {
-                builder = builder.additional_params(json!({
-                    "enable_search": true,
-                    "search_options": {
-                        "forced_search": true,
-                        "search_strategy": "max",
-                        "enable_source": true
-                    }
-                }));
-            }
-
-            if let Some(t) = temp {
-                builder = builder.temperature(t);
-            }
-
-            let agent = if let Some((search_tool, contents_tool)) = exa_tools {
-                builder
-                    .default_max_turns(10)
-                    .tool(search_tool)
-                    .tool(contents_tool)
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            tracing::info!(
-                provider = "qwen",
-                model = %model,
-                base_url = %effective_base_url,
-                table = %table_name,
-                grounding = enable_grounding,
-                exa = enable_exa,
-                has_attachment = !attachments.is_empty(),
-                "PopulateTable-Agent: requesting structured data extraction from Qwen agent"
-            );
-
-            dispatch_agent_prompt(&agent, &effective_prompt, attachments).await?
-        }
-        ModelProvider::Local1 | ModelProvider::Local2 => {
-            let (effective_base_url, api_key) =
-                resolve_local_endpoint_and_key(config, provider, base_url_override)?;
-
-            let client = openai::CompletionsClient::builder()
-                .api_key(api_key)
-                .base_url(&effective_base_url)
-                .build()?;
-
-            let mut builder = client.agent(&model).preamble(&system_instructions);
-
-            if let Some(t) = temp {
-                builder = builder.temperature(t);
-            }
-
-            let agent = if let Some((search_tool, contents_tool)) = exa_tools {
-                builder
-                    .default_max_turns(10)
-                    .tool(search_tool)
-                    .tool(contents_tool)
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            tracing::info!(
-                provider = %provider,
-                model = %model,
-                base_url = %effective_base_url,
-                table = %table_name,
-                exa = enable_exa,
-                has_attachment = !attachments.is_empty(),
-                "PopulateTable-Agent: requesting structured data extraction from local agent"
-            );
-
-            dispatch_agent_prompt(&agent, &effective_prompt, attachments).await?
-        }
-    };
+    let raw_response = execute_llm_agent_prompt(
+        config,
+        provider,
+        &model,
+        &system_instructions,
+        &effective_prompt,
+        attachments,
+        temperature_override,
+        enable_grounding,
+        thinking_level_override,
+        base_url_override,
+        search_tools,
+        table_name,
+        "PopulateTable-Agent",
+    )
+    .await?;
 
     let parsed_records = parse_json_response(&raw_response)?;
 
@@ -467,7 +630,8 @@ pub async fn extract_table_data_with_exa(
         provider = %provider,
         count = parsed_records.len(),
         table = %table_name,
-        exa = enable_exa,
+        exa = search_tools_selection.enable_exa,
+        octen = search_tools_selection.enable_octen,
         "PopulateTable-Agent: successfully extracted structured records"
     );
 
@@ -707,7 +871,7 @@ pub async fn fact_check_record(
     thinking_level_override: Option<&str>,
     base_url_override: Option<&str>,
 ) -> Result<FactCheckOutcome, Box<dyn std::error::Error>> {
-    fact_check_record_with_exa(
+    fact_check_record_with_search_tools(
         config,
         record_json,
         table_name,
@@ -717,8 +881,7 @@ pub async fn fact_check_record(
         preamble_override,
         thinking_level_override,
         base_url_override,
-        false,
-        None,
+        SearchToolsSelection::default(),
     )
     .await
 }
@@ -738,29 +901,55 @@ pub async fn fact_check_record_with_exa(
     enable_exa: bool,
     exa_api_key_override: Option<&str>,
 ) -> Result<FactCheckOutcome, Box<dyn std::error::Error>> {
-    let (provider, model) = resolve_provider_and_model(config, provider_override, model_override)?;
+    fact_check_record_with_search_tools(
+        config,
+        record_json,
+        table_name,
+        provider_override,
+        model_override,
+        temperature_override,
+        preamble_override,
+        thinking_level_override,
+        base_url_override,
+        SearchToolsSelection {
+            enable_exa,
+            exa_api_key: exa_api_key_override.map(ToString::to_string),
+            enable_octen: false,
+            octen_api_key: None,
+        },
+    )
+    .await
+}
 
-    let exa_tools = if enable_exa {
-        let exa_key = config
-            .resolve_exa_api_key(exa_api_key_override)
-            .ok_or(
-                "Exa API key is not configured. Please set EXA_API_KEY, exa_api_key in config.toml, OpenBao/Vault, or pass exa_api_key in the gRPC request.",
-            )?;
-        let exa_base_url = config.resolve_exa_base_url();
-        Some((
-            ExaSearchTool::new(exa_key.clone(), exa_base_url.clone()),
-            ExaContentsTool::new(exa_key, exa_base_url),
-        ))
-    } else {
-        None
-    };
+/// Fact-checks a single database record using configurable external search tools (Exa.ai and/or Octen.ai).
+#[allow(clippy::too_many_arguments)]
+pub async fn fact_check_record_with_search_tools(
+    config: &AppConfig,
+    record_json: &str,
+    table_name: &str,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    temperature_override: Option<f64>,
+    preamble_override: Option<&str>,
+    thinking_level_override: Option<&str>,
+    base_url_override: Option<&str>,
+    search_tools_selection: SearchToolsSelection,
+) -> Result<FactCheckOutcome, Box<dyn std::error::Error>> {
+    let (provider, model) = resolve_provider_and_model(config, provider_override, model_override)?;
+    let search_tools = resolve_search_tool_instances(config, &search_tools_selection)?;
 
     let base_preamble = preamble_override
         .or(config.preamble.as_deref())
         .unwrap_or("You are a meticulous investigative fact-checking assistant.");
 
+    let tool_instructions = build_search_tool_instructions(
+        search_tools_selection.enable_exa,
+        search_tools_selection.enable_octen,
+        true,
+    );
+
     let system_instructions = format!(
-        "{base_preamble}\n\n\
+        "{base_preamble}{tool_instructions}\n\n\
         TASK:\n\
         You must fact-check the factual claims in the provided record for table '{table_name}'.\n\
         Search the web for authoritative reporting, official police/court releases, or credible sources.\n\
@@ -793,148 +982,22 @@ pub async fn fact_check_record_with_exa(
         Return ONLY the requested JSON object."
     );
 
-    let temp = temperature_override.or(config.temperature);
-
-    let raw_response = match provider {
-        ModelProvider::Gemini => {
-            if !model.contains("gemini-3") {
-                return Err(format!(
-                    "Unsupported model '{model}': only Gemini 3+ models (e.g. gemini-3.7-flash, gemini-3.8-flash) are supported for Gemini provider."
-                ).into());
-            }
-
-            if config.gemini_api_key.trim().is_empty() {
-                return Err("Gemini API key is not configured. Please set GEMINI_API_KEY, gemini_api_key in config, or OpenBao/Vault".into());
-            }
-
-            let client = gemini::Client::new(&config.gemini_api_key)?;
-            let mut builder = client.agent(&model).preamble(&system_instructions);
-
-            let normalized_thinking_level = normalize_thinking_level(thinking_level_override)?;
-            let effective_thinking_level =
-                normalized_thinking_level.unwrap_or_else(|| "low".to_string());
-
-            let use_native_grounding = exa_tools.is_none();
-            if let Some(params) =
-                build_gemini_additional_params(use_native_grounding, Some(effective_thinking_level))
-            {
-                builder = builder.additional_params(params);
-            }
-
-            if let Some(t) = temp {
-                builder = builder.temperature(t);
-            }
-
-            let agent = if let Some((search_tool, contents_tool)) = exa_tools {
-                builder
-                    .default_max_turns(10)
-                    .tool(search_tool)
-                    .tool(contents_tool)
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            tracing::info!(
-                provider = "gemini",
-                model = %model,
-                table = %table_name,
-                exa = enable_exa,
-                "FactCheck-Agent: requesting factual verification from Gemini agent"
-            );
-
-            agent.prompt(&prompt).await?
-        }
-        ModelProvider::Qwen => {
-            if config.qwen_api_key.trim().is_empty() {
-                return Err("Qwen API key is not configured. Please set QWEN_API_KEY / DASHSCOPE_API_KEY, qwen_api_key in config, or OpenBao/Vault".into());
-            }
-
-            let effective_base_url = base_url_override
-                .map(|u| u.trim().trim_end_matches('/'))
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| config.qwen_base_url.trim_end_matches('/'));
-
-            let client = openai::CompletionsClient::builder()
-                .api_key(&config.qwen_api_key)
-                .base_url(effective_base_url)
-                .build()?;
-
-            let mut builder = client.agent(&model).preamble(&system_instructions);
-
-            if exa_tools.is_none() {
-                builder = builder.additional_params(json!({
-                    "enable_search": true,
-                    "search_options": {
-                        "forced_search": true,
-                        "search_strategy": "max",
-                        "enable_source": true
-                    }
-                }));
-            }
-
-            if let Some(t) = temp {
-                builder = builder.temperature(t);
-            }
-
-            let agent = if let Some((search_tool, contents_tool)) = exa_tools {
-                builder
-                    .default_max_turns(10)
-                    .tool(search_tool)
-                    .tool(contents_tool)
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            tracing::info!(
-                provider = "qwen",
-                model = %model,
-                base_url = %effective_base_url,
-                table = %table_name,
-                exa = enable_exa,
-                "FactCheck-Agent: requesting factual verification from Qwen agent"
-            );
-
-            agent.prompt(&prompt).await?
-        }
-        ModelProvider::Local1 | ModelProvider::Local2 => {
-            let (effective_base_url, api_key) =
-                resolve_local_endpoint_and_key(config, provider, base_url_override)?;
-
-            let client = openai::CompletionsClient::builder()
-                .api_key(api_key)
-                .base_url(&effective_base_url)
-                .build()?;
-
-            let mut builder = client.agent(&model).preamble(&system_instructions);
-
-            if let Some(t) = temp {
-                builder = builder.temperature(t);
-            }
-
-            let agent = if let Some((search_tool, contents_tool)) = exa_tools {
-                builder
-                    .default_max_turns(10)
-                    .tool(search_tool)
-                    .tool(contents_tool)
-                    .build()
-            } else {
-                builder.build()
-            };
-
-            tracing::info!(
-                provider = %provider,
-                model = %model,
-                base_url = %effective_base_url,
-                table = %table_name,
-                exa = enable_exa,
-                "FactCheck-Agent: requesting factual verification from local agent"
-            );
-
-            agent.prompt(&prompt).await?
-        }
-    };
+    let raw_response = execute_llm_agent_prompt(
+        config,
+        provider,
+        &model,
+        &system_instructions,
+        &prompt,
+        &[],
+        temperature_override,
+        true,
+        thinking_level_override,
+        base_url_override,
+        search_tools,
+        table_name,
+        "FactCheck-Agent",
+    )
+    .await?;
 
     let parsed_records = parse_json_response(&raw_response)?;
     let first = parsed_records

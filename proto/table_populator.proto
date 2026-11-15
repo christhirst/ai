@@ -36,6 +36,15 @@ service TablePopulatorService {
 
   // Streaming variant of PopulateTableIntervalExa that streams each iteration result as it completes.
   rpc PopulateTableIntervalExaStream (PopulateTableIntervalRequest) returns (stream IntervalIterationResult);
+
+  // Populates a SurrealDB table using a research agent (Gemini or Qwen) equipped with Octen.ai search & extract tools.
+  rpc PopulateTableOcten (PopulateTableRequest) returns (PopulateTableResponse);
+
+  // Populates a table iteratively over a date range and interval using an LLM research agent equipped with Octen.ai tools.
+  rpc PopulateTableIntervalOcten (PopulateTableIntervalRequest) returns (PopulateTableIntervalResponse);
+
+  // Streaming variant of PopulateTableIntervalOcten that streams each iteration result as it completes.
+  rpc PopulateTableIntervalOctenStream (PopulateTableIntervalRequest) returns (stream IntervalIterationResult);
 }
 
 message PopulateTableRequest {
@@ -79,6 +88,14 @@ message PopulateTableRequest {
   optional string exa_api_key = 17;
   // Whether to equip the research agent with Exa.ai search and content tools (automatically true on PopulateTableExa)
   optional bool enable_exa = 18;
+  // External search provider selection: "exa" ("exa.ai"), "octen" ("octen.ai"), "both" ("all"), or "none"
+  optional string tool_search = 19;
+  // Generic API key override for the selected tool_search provider
+  optional string tool_search_api_key = 20;
+  // Optional Octen.ai API key override (overrides octen_api_key in config.toml / Vault)
+  optional string octen_api_key = 21;
+  // Whether to equip the research agent with Octen.ai search and extract tools (automatically true on PopulateTableOcten)
+  optional bool enable_octen = 22;
 }
 
 message PopulateTableResponse {
@@ -171,6 +188,14 @@ message PopulateTableIntervalRequest {
   optional string exa_api_key = 20;
   // Whether to equip the research agent with Exa.ai search and content tools (automatically true on PopulateTableIntervalExa)
   optional bool enable_exa = 21;
+  // External search provider selection: "exa" ("exa.ai"), "octen" ("octen.ai"), "both" ("all"), or "none"
+  optional string tool_search = 22;
+  // Generic API key override for the selected tool_search provider
+  optional string tool_search_api_key = 23;
+  // Optional Octen.ai API key override (overrides octen_api_key in config.toml / Vault)
+  optional string octen_api_key = 24;
+  // Whether to equip the research agent with Octen.ai search and extract tools (automatically true on PopulateTableIntervalOcten)
+  optional bool enable_octen = 25;
 }
 
 message IntervalIterationResult {
@@ -232,6 +257,14 @@ message FactCheckEntriesRequest {
   optional string exa_api_key = 17;
   // Whether to equip the fact-checking agent with Exa.ai search and content tools
   optional bool enable_exa = 18;
+  // External search provider selection: "exa" ("exa.ai"), "octen" ("octen.ai"), "both" ("all"), or "none"
+  optional string tool_search = 19;
+  // Generic API key override for the selected tool_search provider
+  optional string tool_search_api_key = 20;
+  // Optional Octen.ai API key override (overrides octen_api_key in config.toml / Vault)
+  optional string octen_api_key = 21;
+  // Whether to equip the fact-checking agent with Octen.ai search and extract tools
+  optional bool enable_octen = 22;
 }
 
 message FactCheckResult {

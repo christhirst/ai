@@ -68,6 +68,55 @@ impl std::str::FromStr for ModelProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolSearchProvider {
+    #[default]
+    None,
+    Exa,
+    Octen,
+    Both,
+}
+
+impl ToolSearchProvider {
+    pub fn uses_exa(self) -> bool {
+        matches!(self, Self::Exa | Self::Both)
+    }
+
+    pub fn uses_octen(self) -> bool {
+        matches!(self, Self::Octen | Self::Both)
+    }
+}
+
+impl fmt::Display for ToolSearchProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "none"),
+            Self::Exa => write!(f, "exa"),
+            Self::Octen => write!(f, "octen"),
+            Self::Both => write!(f, "both"),
+        }
+    }
+}
+
+impl std::str::FromStr for ToolSearchProvider {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "" | "none" | "off" | "false" | "disabled" => Ok(Self::None),
+            "exa" | "exa.ai" | "exa_ai" | "exa-ai" => Ok(Self::Exa),
+            "octen" | "octen.ai" | "octen_ai" | "octen-ai" => Ok(Self::Octen),
+            "both" | "all" | "exa,octen" | "octen,exa" | "exa+octen" | "octen+exa" => {
+                Ok(Self::Both)
+            }
+            other => Err(format!(
+                "Unsupported tool_search '{other}': allowed options are 'exa' ('exa.ai'), 'octen' ('octen.ai'), 'both' ('all'), or 'none'."
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PromptConfig {
     #[serde(default = "default_prompt_query")]
@@ -299,6 +348,14 @@ pub struct ExaConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub struct OctenConfig {
+    #[serde(default, alias = "url")]
+    pub base_url: Option<String>,
+    #[serde(default, alias = "key")]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
 pub struct S3StorageConfig {
     #[serde(default, alias = "url")]
     pub endpoint: Option<String>,
@@ -337,12 +394,20 @@ pub struct AppConfig {
     pub qwen_model: String,
     #[serde(default)]
     pub qwen: Option<QwenConfig>,
+    #[serde(default)]
+    pub tool_search: Option<String>,
     #[serde(default, alias = "exa_key")]
     pub exa_api_key: String,
     #[serde(default = "default_exa_base_url", alias = "exa_url")]
     pub exa_base_url: String,
     #[serde(default)]
     pub exa: Option<ExaConfig>,
+    #[serde(default, alias = "octen_key")]
+    pub octen_api_key: String,
+    #[serde(default = "default_octen_base_url", alias = "octen_url")]
+    pub octen_base_url: String,
+    #[serde(default)]
+    pub octen: Option<OctenConfig>,
     #[serde(default, alias = "custom1", alias = "hosted1")]
     pub local1: Option<LocalLlmConfig>,
     #[serde(default, alias = "custom2", alias = "hosted2")]
@@ -379,6 +444,10 @@ pub fn default_exa_base_url() -> String {
     "https://api.exa.ai".to_string()
 }
 
+pub fn default_octen_base_url() -> String {
+    "https://api.octen.ai".to_string()
+}
+
 fn default_model() -> String {
     "gemini-3.5-flash-lite".to_string()
 }
@@ -401,9 +470,13 @@ impl Default for AppConfig {
             model: default_model(),
             qwen_model: default_qwen_model(),
             qwen: None,
+            tool_search: None,
             exa_api_key: String::new(),
             exa_base_url: default_exa_base_url(),
             exa: None,
+            octen_api_key: String::new(),
+            octen_base_url: default_octen_base_url(),
+            octen: None,
             local1: None,
             local2: None,
             temperature: default_temperature(),
@@ -436,6 +509,42 @@ fn parse_bool_flag(s: &str) -> bool {
     trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
 }
 
+fn resolve_optional_api_key(
+    override_key: Option<&str>,
+    primary: &str,
+    nested: Option<&str>,
+) -> Option<String> {
+    if let Some(key) = override_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(key.to_string());
+    }
+    if !primary.trim().is_empty() {
+        return Some(primary.trim().to_string());
+    }
+    nested
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(ToString::to_string)
+}
+
+fn resolve_optional_base_url(
+    nested: Option<&str>,
+    primary: &str,
+    default_fn: fn() -> String,
+) -> String {
+    if let Some(url) = nested
+        .map(|u| u.trim().trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+    {
+        return url.to_string();
+    }
+    let trimmed = primary.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        default_fn()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl AppConfig {
     /// Resolves an S3 storage configuration by connection name.
     /// If connection_name is None or empty:
@@ -460,38 +569,104 @@ impl AppConfig {
     /// Resolves the Exa.ai API key to use, preferring the per-request override if non-empty,
     /// otherwise falling back to the configured `exa_api_key` (or `[exa].api_key`).
     pub fn resolve_exa_api_key(&self, override_key: Option<&str>) -> Option<String> {
-        if let Some(key) = override_key
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            return Some(key.to_string());
-        }
-        if !self.exa_api_key.trim().is_empty() {
-            return Some(self.exa_api_key.trim().to_string());
-        }
-        if let Some(ref exa) = self.exa
-            && let Some(ref key) = exa.api_key
-            && !key.trim().is_empty()
-        {
-            return Some(key.trim().to_string());
-        }
-        None
+        resolve_optional_api_key(
+            override_key,
+            &self.exa_api_key,
+            self.exa.as_ref().and_then(|e| e.api_key.as_deref()),
+        )
     }
 
     /// Resolves the Exa.ai base URL, preferring `[exa].base_url` if set, else `exa_base_url`.
     pub fn resolve_exa_base_url(&self) -> String {
-        if let Some(ref exa) = self.exa
-            && let Some(ref url) = exa.base_url
-            && !url.trim().is_empty()
+        resolve_optional_base_url(
+            self.exa.as_ref().and_then(|e| e.base_url.as_deref()),
+            &self.exa_base_url,
+            default_exa_base_url,
+        )
+    }
+
+    /// Resolves the Octen.ai API key to use, preferring the per-request override if non-empty,
+    /// otherwise falling back to the configured `octen_api_key` (or `[octen].api_key`).
+    pub fn resolve_octen_api_key(&self, override_key: Option<&str>) -> Option<String> {
+        resolve_optional_api_key(
+            override_key,
+            &self.octen_api_key,
+            self.octen.as_ref().and_then(|o| o.api_key.as_deref()),
+        )
+    }
+
+    /// Resolves the Octen.ai base URL, preferring `[octen].base_url` if set, else `octen_base_url`.
+    pub fn resolve_octen_base_url(&self) -> String {
+        resolve_optional_base_url(
+            self.octen.as_ref().and_then(|o| o.base_url.as_deref()),
+            &self.octen_base_url,
+            default_octen_base_url,
+        )
+    }
+
+    /// Resolves which external search tools (Exa.ai and/or Octen.ai) and API keys to enable
+    /// based on request overrides and config defaults.
+    pub fn resolve_search_tools(
+        &self,
+        tool_search_override: Option<&str>,
+        tool_search_api_key_override: Option<&str>,
+        enable_exa: Option<bool>,
+        exa_api_key_override: Option<&str>,
+        enable_octen: Option<bool>,
+        octen_api_key_override: Option<&str>,
+    ) -> Result<(bool, Option<String>, bool, Option<String>), String> {
+        let clean_opt = |opt: Option<&str>| -> Option<String> {
+            opt.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+
+        let generic_key = clean_opt(tool_search_api_key_override);
+        let exa_override = clean_opt(exa_api_key_override).or_else(|| generic_key.clone());
+        let octen_override = clean_opt(octen_api_key_override).or(generic_key);
+
+        let has_exa_key_override = clean_opt(exa_api_key_override).is_some();
+        let has_octen_key_override = clean_opt(octen_api_key_override).is_some();
+
+        let (use_exa, use_octen) = if let Some(raw_ts) = clean_opt(tool_search_override) {
+            let provider: ToolSearchProvider = raw_ts.parse()?;
+            (
+                provider.uses_exa() || enable_exa.unwrap_or(false),
+                provider.uses_octen() || enable_octen.unwrap_or(false),
+            )
+        } else if enable_exa.is_some()
+            || enable_octen.is_some()
+            || has_exa_key_override
+            || has_octen_key_override
         {
-            return url.trim().trim_end_matches('/').to_string();
-        }
-        let trimmed = self.exa_base_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            default_exa_base_url()
+            (
+                enable_exa.unwrap_or(has_exa_key_override),
+                enable_octen.unwrap_or(has_octen_key_override),
+            )
+        } else if let Some(cfg_ts) = clean_opt(self.tool_search.as_deref()) {
+            let provider: ToolSearchProvider = cfg_ts.parse()?;
+            (provider.uses_exa(), provider.uses_octen())
         } else {
-            trimmed.to_string()
-        }
+            (false, false)
+        };
+
+        let resolved_exa_key = if use_exa {
+            Some(self.resolve_exa_api_key(exa_override.as_deref()).ok_or_else(|| {
+                "Exa API key is not configured. Please set EXA_API_KEY, exa_api_key in config.toml, OpenBao/Vault, or pass exa_api_key / tool_search_api_key in the gRPC request.".to_string()
+            })?)
+        } else {
+            None
+        };
+
+        let resolved_octen_key = if use_octen {
+            Some(self.resolve_octen_api_key(octen_override.as_deref()).ok_or_else(|| {
+                "Octen API key is not configured. Please set OCTEN_API_KEY, octen_api_key in config.toml, OpenBao/Vault, or pass octen_api_key / tool_search_api_key in the gRPC request.".to_string()
+            })?)
+        } else {
+            None
+        };
+
+        Ok((use_exa, resolved_exa_key, use_octen, resolved_octen_key))
     }
 
     pub fn load_from_config() -> Result<Self, ConfigError> {
@@ -502,6 +677,8 @@ impl AppConfig {
             .set_default("qwen_base_url", default_qwen_base_url())?
             .set_default("exa_api_key", "")?
             .set_default("exa_base_url", default_exa_base_url())?
+            .set_default("octen_api_key", "")?
+            .set_default("octen_base_url", default_octen_base_url())?
             .set_default("model", default_model())?
             .set_default("qwen_model", default_qwen_model())?
             .set_default("temperature", 0.0)?
@@ -604,17 +781,46 @@ impl AppConfig {
             config.exa_api_key = key;
         }
 
-        if let Some(base_url) =
-            first_trimmed_env(&["EXA_BASE_URL", "APP_EXA_BASE_URL", "EXA_URL"])
+        if let Some(base_url) = first_trimmed_env(&["EXA_BASE_URL", "APP_EXA_BASE_URL", "EXA_URL"])
         {
             config.exa_base_url = base_url;
         }
 
-        config.exa_base_url = config
-            .exa_base_url
+        config.exa_base_url = config.exa_base_url.trim().trim_end_matches('/').to_string();
+
+        // If [octen] table was configured in TOML, apply non-empty values
+        if let Some(ref octen) = config.octen {
+            if let Some(ref url) = octen.base_url
+                && !url.trim().is_empty()
+            {
+                config.octen_base_url = url.trim().to_string();
+            }
+            if let Some(ref key) = octen.api_key
+                && !key.trim().is_empty()
+            {
+                config.octen_api_key = key.trim().to_string();
+            }
+        }
+
+        if let Some(key) = first_trimmed_env(&["OCTEN_API_KEY", "APP_OCTEN_API_KEY", "OCTEN_KEY"]) {
+            config.octen_api_key = key;
+        }
+
+        if let Some(base_url) =
+            first_trimmed_env(&["OCTEN_BASE_URL", "APP_OCTEN_BASE_URL", "OCTEN_URL"])
+        {
+            config.octen_base_url = base_url;
+        }
+
+        config.octen_base_url = config
+            .octen_base_url
             .trim()
             .trim_end_matches('/')
             .to_string();
+
+        if let Some(ts) = first_trimmed_env(&["TOOL_SEARCH", "APP_TOOL_SEARCH"]) {
+            config.tool_search = Some(ts);
+        }
 
         // Environment variable overrides for local1
         if let Some(url) = first_trimmed_env(&[
@@ -961,30 +1167,65 @@ impl AppConfig {
             count += 1;
         }
 
+        let apply_nested_search_provider = |obj: &serde_json::Map<String, serde_json::Value>,
+                                            api_key: &mut String,
+                                            base_url: &mut String|
+         -> usize {
+            let mut updated = 0;
+            if api_key.is_empty()
+                && let Some(key) = obj
+                    .get("api_key")
+                    .or_else(|| obj.get("key"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            {
+                *api_key = key.trim().to_string();
+                updated += 1;
+            }
+            if let Some(url) = obj
+                .get("base_url")
+                .or_else(|| obj.get("url"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                *base_url = url.trim().trim_end_matches('/').to_string();
+                updated += 1;
+            }
+            updated
+        };
+
         if let Some(key) = extract_str(&self.vault.keys.exa_api_key) {
             self.exa_api_key = key.trim().to_string();
             count += 1;
         }
         if let Some(exa_val) = secret_map.get("exa").and_then(|v| v.as_object()) {
-            if self.exa_api_key.is_empty()
-                && let Some(key) = exa_val
-                    .get("api_key")
-                    .or_else(|| exa_val.get("key"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            {
-                self.exa_api_key = key.trim().to_string();
-                count += 1;
-            }
-            if let Some(url) = exa_val
-                .get("base_url")
-                .or_else(|| exa_val.get("url"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                self.exa_base_url = url.trim().trim_end_matches('/').to_string();
-                count += 1;
-            }
+            count += apply_nested_search_provider(
+                exa_val,
+                &mut self.exa_api_key,
+                &mut self.exa_base_url,
+            );
+        }
+
+        if let Some(key) = extract_str(&self.vault.keys.octen_api_key) {
+            self.octen_api_key = key.trim().to_string();
+            count += 1;
+        }
+        if let Some(octen_val) = secret_map.get("octen").and_then(|v| v.as_object()) {
+            count += apply_nested_search_provider(
+                octen_val,
+                &mut self.octen_api_key,
+                &mut self.octen_base_url,
+            );
+        }
+
+        if let Some(ts) = secret_map
+            .get("tool_search")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.tool_search = Some(ts.to_string());
+            count += 1;
         }
 
         if let Some(val) = secret_map
@@ -1999,6 +2240,69 @@ exa_base_url = "https://api.exa.ai/"
                 .resolve_exa_api_key(Some("request_key_wins"))
                 .as_deref(),
             Some("request_key_wins")
+        );
+    }
+
+    #[test]
+    fn test_octen_config_vault_and_tool_search_resolution() {
+        let toml_str = r#"
+tool_search = "octen.ai"
+
+[octen]
+api_key = "config_octen_key_123"
+base_url = "https://api.octen.ai/"
+"#;
+        let c = Config::builder()
+            .add_source(config::File::from_str(toml_str, FileFormat::Toml))
+            .build()
+            .unwrap();
+        let config: AppConfig = c.try_deserialize().unwrap();
+
+        assert_eq!(config.tool_search.as_deref(), Some("octen.ai"));
+        assert_eq!(
+            config.resolve_octen_api_key(None).as_deref(),
+            Some("config_octen_key_123")
+        );
+        assert_eq!(
+            config.resolve_octen_api_key(Some("  ")).as_deref(),
+            Some("config_octen_key_123")
+        );
+        assert_eq!(
+            config
+                .resolve_octen_api_key(Some("rpc_octen_override"))
+                .as_deref(),
+            Some("rpc_octen_override")
+        );
+        assert_eq!(config.resolve_octen_base_url(), "https://api.octen.ai");
+
+        let (use_exa, exa_key, use_octen, octen_key) = config
+            .resolve_search_tools(None, None, None, None, None, None)
+            .unwrap();
+        assert!(!use_exa);
+        assert_eq!(exa_key, None);
+        assert!(use_octen);
+        assert_eq!(octen_key.as_deref(), Some("config_octen_key_123"));
+
+        // Vault nested octen + tool_search
+        let mut config_vault = AppConfig::default();
+        assert_eq!(config_vault.resolve_octen_api_key(None), None);
+        let secret_json = serde_json::json!({
+            "tool_search": "both",
+            "octen": {
+                "key": "vault_octen_nested",
+                "url": "https://custom.octen.internal/"
+            }
+        });
+        let count = config_vault.apply_secret_data(secret_json.as_object().unwrap());
+        assert_eq!(count, 3);
+        assert_eq!(config_vault.tool_search.as_deref(), Some("both"));
+        assert_eq!(
+            config_vault.resolve_octen_api_key(None).as_deref(),
+            Some("vault_octen_nested")
+        );
+        assert_eq!(
+            config_vault.resolve_octen_base_url(),
+            "https://custom.octen.internal"
         );
     }
 }

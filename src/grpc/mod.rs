@@ -4,6 +4,7 @@ pub mod exa_tool;
 pub mod extractor;
 pub mod file_attachment;
 pub mod intervals;
+pub mod octen_tool;
 pub mod s3_fetcher;
 pub mod service;
 
@@ -21,13 +22,18 @@ pub use exa_tool::{
     ExaSearchOutput, ExaSearchTool, ExaToolError, normalize_exa_date,
 };
 pub use extractor::{
-    FactCheckOutcome, extract_table_data, extract_table_data_with_exa, fact_check_record,
-    fact_check_record_with_exa, parse_json_response,
+    FactCheckOutcome, SearchToolsSelection, extract_table_data, extract_table_data_with_exa,
+    extract_table_data_with_search_tools, fact_check_record, fact_check_record_with_exa,
+    fact_check_record_with_search_tools, parse_json_response,
 };
 pub use file_attachment::{DocumentAttachment, prepare_document_attachment};
 pub use intervals::{
     DateIntervalStep, IntervalType, generate_interval_steps, inject_timeframe_into_prompt,
     parse_interval,
+};
+pub use octen_tool::{
+    OctenExtractArgs, OctenExtractOutput, OctenExtractTool, OctenResultItem, OctenSearchArgs,
+    OctenSearchOutput, OctenSearchTool, OctenToolError, parse_octen_results,
 };
 pub use pb::table_populator_service_server::{TablePopulatorService, TablePopulatorServiceServer};
 pub use pb::*;

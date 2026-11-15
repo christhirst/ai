@@ -337,6 +337,7 @@ async fn test_populate_table_request_receipt_and_validation() {
             s3_bucket: None,
             exa_api_key: None,
             enable_exa: None,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -367,6 +368,7 @@ async fn test_populate_table_request_receipt_and_validation() {
             s3_bucket: None,
             exa_api_key: None,
             enable_exa: None,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -623,6 +625,7 @@ async fn test_populate_table_interval_validation_and_stepping() {
             s3_bucket: None,
             exa_api_key: None,
             enable_exa: None,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -653,6 +656,7 @@ async fn test_populate_table_interval_validation_and_stepping() {
             s3_bucket: None,
             exa_api_key: None,
             enable_exa: None,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -1740,6 +1744,7 @@ async fn test_grpc_populate_table_empty_prompt_allowed_with_attachment() {
             s3_bucket: None,
             exa_api_key: None,
             enable_exa: None,
+            ..Default::default()
         }))
         .await
         .unwrap_err();
@@ -2030,7 +2035,9 @@ async fn test_populate_table_exa_end_to_end_tool_call_with_qwen() {
         let req_str = String::from_utf8_lossy(&buf[..n]);
 
         assert!(
-            req_str.to_lowercase().contains("x-api-key: rpc-override-exa-key-777"),
+            req_str
+                .to_lowercase()
+                .contains("x-api-key: rpc-override-exa-key-777"),
             "Expected overridden Exa API key header, got: {req_str}"
         );
 
@@ -2164,4 +2171,609 @@ async fn test_populate_table_exa_end_to_end_tool_call_with_qwen() {
 
     exa_server.await.unwrap();
     qwen_server.await.unwrap();
+}
+
+#[test]
+fn test_tool_search_provider_parsing_and_resolve_search_tools() {
+    use ai::config::ToolSearchProvider;
+
+    assert_eq!(ToolSearchProvider::default(), ToolSearchProvider::None);
+    assert_eq!(ToolSearchProvider::None.to_string(), "none");
+    assert_eq!(ToolSearchProvider::Exa.to_string(), "exa");
+    assert_eq!(ToolSearchProvider::Octen.to_string(), "octen");
+    assert_eq!(ToolSearchProvider::Both.to_string(), "both");
+
+    for (raw, expected) in [
+        ("", ToolSearchProvider::None),
+        ("none", ToolSearchProvider::None),
+        ("OFF", ToolSearchProvider::None),
+        ("false", ToolSearchProvider::None),
+        ("disabled", ToolSearchProvider::None),
+        ("exa", ToolSearchProvider::Exa),
+        ("exa.ai", ToolSearchProvider::Exa),
+        ("exa_ai", ToolSearchProvider::Exa),
+        ("EXA-AI", ToolSearchProvider::Exa),
+        ("octen", ToolSearchProvider::Octen),
+        ("octen.ai", ToolSearchProvider::Octen),
+        ("octen_ai", ToolSearchProvider::Octen),
+        ("OCTEN-AI", ToolSearchProvider::Octen),
+        ("both", ToolSearchProvider::Both),
+        ("all", ToolSearchProvider::Both),
+        ("exa,octen", ToolSearchProvider::Both),
+        ("octen,exa", ToolSearchProvider::Both),
+        ("exa+octen", ToolSearchProvider::Both),
+        ("octen+exa", ToolSearchProvider::Both),
+    ] {
+        let parsed: ToolSearchProvider = raw.parse().unwrap();
+        assert_eq!(parsed, expected, "Failed parsing '{raw}'");
+    }
+
+    assert!(!ToolSearchProvider::None.uses_exa());
+    assert!(!ToolSearchProvider::None.uses_octen());
+    assert!(ToolSearchProvider::Exa.uses_exa());
+    assert!(!ToolSearchProvider::Exa.uses_octen());
+    assert!(!ToolSearchProvider::Octen.uses_exa());
+    assert!(ToolSearchProvider::Octen.uses_octen());
+    assert!(ToolSearchProvider::Both.uses_exa());
+    assert!(ToolSearchProvider::Both.uses_octen());
+
+    let invalid_err = "tavily".parse::<ToolSearchProvider>().unwrap_err();
+    assert!(invalid_err.contains("Unsupported tool_search"));
+
+    let config = AppConfig {
+        exa_api_key: "cfg-exa-key".to_string(),
+        octen_api_key: "cfg-octen-key".to_string(),
+        tool_search: Some("octen".to_string()),
+        ..Default::default()
+    };
+
+    // Default from config (octen)
+    assert_eq!(
+        config
+            .resolve_search_tools(None, None, None, None, None, None)
+            .unwrap(),
+        (false, None, true, Some("cfg-octen-key".to_string()))
+    );
+
+    // Override with exa.ai
+    assert_eq!(
+        config
+            .resolve_search_tools(Some("exa.ai"), None, None, None, None, None)
+            .unwrap(),
+        (true, Some("cfg-exa-key".to_string()), false, None)
+    );
+
+    // Override with octen.ai and generic tool_search_api_key
+    assert_eq!(
+        config
+            .resolve_search_tools(
+                Some("octen.ai"),
+                Some("generic-search-key"),
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap(),
+        (false, None, true, Some("generic-search-key".to_string()))
+    );
+
+    // Explicit provider key wins over tool_search_api_key
+    assert_eq!(
+        config
+            .resolve_search_tools(
+                Some("both"),
+                Some("generic-key"),
+                None,
+                Some("explicit-exa"),
+                None,
+                None,
+            )
+            .unwrap(),
+        (
+            true,
+            Some("explicit-exa".to_string()),
+            true,
+            Some("generic-key".to_string()),
+        )
+    );
+
+    // Explicit none disables config default
+    assert_eq!(
+        config
+            .resolve_search_tools(Some("none"), None, None, None, None, None)
+            .unwrap(),
+        (false, None, false, None)
+    );
+
+    // Invalid tool_search returns Err
+    assert!(
+        config
+            .resolve_search_tools(Some("invalid_provider"), None, None, None, None, None)
+            .unwrap_err()
+            .contains("Unsupported tool_search")
+    );
+
+    // Missing keys fail validation
+    let empty_cfg = AppConfig::default();
+    assert!(
+        empty_cfg
+            .resolve_search_tools(Some("exa"), None, None, None, None, None)
+            .unwrap_err()
+            .contains("Exa API key is not configured")
+    );
+    assert!(
+        empty_cfg
+            .resolve_search_tools(Some("octen"), None, None, None, None, None)
+            .unwrap_err()
+            .contains("Octen API key is not configured")
+    );
+}
+
+#[tokio::test]
+async fn test_populate_table_octen_and_tool_search_validation_and_overrides() {
+    let db = init_memory_db("octen_val_ns", "octen_val_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let config = Arc::new(AppConfig {
+        gemini_api_key: "".to_string(),
+        qwen_api_key: "".to_string(),
+        exa_api_key: "".to_string(),
+        octen_api_key: "".to_string(),
+        model: "gemini-3.7-flash".to_string(),
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+
+    // 1. PopulateTableOcten without key -> InvalidArgument
+    let err = service
+        .populate_table_octen(Request::new(PopulateTableRequest {
+            prompt: "Research Berlin incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Octen API key is not configured"));
+
+    // 2. PopulateTableIntervalOcten without key -> InvalidArgument
+    let err = service
+        .populate_table_interval_octen(Request::new(PopulateTableIntervalRequest {
+            prompt: "Research Berlin incidents {{timeframe}}".to_string(),
+            table_name: "incident_source".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2000-01".to_string(),
+            end_date: "2000-02".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Octen API key is not configured"));
+
+    // 3. PopulateTableIntervalOctenStream without key -> InvalidArgument
+    let err = service
+        .populate_table_interval_octen_stream(Request::new(PopulateTableIntervalRequest {
+            prompt: "Research Berlin incidents {{timeframe}}".to_string(),
+            table_name: "incident_source".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2000-01".to_string(),
+            end_date: "2000-02".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Octen API key is not configured"));
+
+    // 4. PopulateTable with invalid tool_search -> InvalidArgument
+    let err = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Research Berlin incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            tool_search: Some("unknown".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Unsupported tool_search"));
+
+    // 5. PopulateTable with tool_search = "octen" + tool_search_api_key passes search validation and reaches LLM key check
+    let err = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Research Berlin incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            provider: Some("qwen".to_string()),
+            tool_search: Some("octen".to_string()),
+            tool_search_api_key: Some("generic_octen_key_123".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(err.message().contains("Qwen API key is not configured"));
+
+    // 6. PopulateTable with tool_search = "exa" + tool_search_api_key passes search validation and reaches Gemini key check
+    let err = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Research Berlin incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            provider: Some("gemini".to_string()),
+            tool_search: Some("exa".to_string()),
+            tool_search_api_key: Some("generic_exa_key_123".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(err.message().contains("Gemini API key is not configured"));
+
+    // 7. PopulateTable with tool_search = "both" and only exa_api_key fails on missing Octen key
+    let err = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Research Berlin incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            tool_search: Some("both".to_string()),
+            exa_api_key: Some("only_exa_key".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Octen API key is not configured"));
+
+    // 8. PopulateTable with tool_search = "both" and both keys reaches Gemini key check
+    let err = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Research Berlin incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            provider: Some("gemini".to_string()),
+            tool_search: Some("both".to_string()),
+            exa_api_key: Some("exa_key_123".to_string()),
+            octen_api_key: Some("octen_key_123".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(err.message().contains("Gemini API key is not configured"));
+
+    // 9. FactCheckEntries with tool_search = "octen" without key -> InvalidArgument
+    let err = service
+        .fact_check_entries(Request::new(FactCheckEntriesRequest {
+            table_name: "incident_source".to_string(),
+            status_filter: Some("Pending".to_string()),
+            tool_search: Some("octen".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Octen API key is not configured"));
+}
+
+#[tokio::test]
+async fn test_populate_table_octen_end_to_end_multi_turn_with_qwen() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Mock Octen.ai server handling /search followed by /extract
+    let octen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let octen_addr = octen_listener.local_addr().unwrap();
+
+    let octen_server = tokio::spawn(async move {
+        for req_idx in 0..2 {
+            let (mut stream, _) = octen_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+
+            assert!(
+                req_str
+                    .to_lowercase()
+                    .contains("x-api-key: rpc-octen-override-key-999"),
+                "Expected overridden Octen API key header, got: {req_str}"
+            );
+
+            let body = if req_idx == 0 {
+                assert!(
+                    req_str.starts_with("POST /search"),
+                    "Expected first Octen request to /search, got: {req_str}"
+                );
+                r#"{"data":{"results":[{"url":"https://octen-news.de/berlin-2000","metadata":{"title":"Octen Berlin Report","crawled_at":"2000-04-15T00:00:00Z"},"snippet":"Police report snippet in Berlin.","highlights":["Police report snippet in Berlin."]}]}}"#
+            } else {
+                assert!(
+                    req_str.starts_with("POST /extract"),
+                    "Expected second Octen request to /extract, got: {req_str}"
+                );
+                assert!(req_str.contains("https://octen-news.de/berlin-2000"));
+                r#"{"results":[{"title":"Octen Berlin Report Full","url":"https://octen-news.de/berlin-2000","date":"2000-04-15","full_content":"Confirmed detailed police incident in Berlin on 2000-04-15."}]}"#
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    // 2. Mock Qwen server executing 3 turns:
+    //    turn 0 -> tool_call octen_search
+    //    turn 1 -> tool_call octen_extract
+    //    turn 2 -> final JSON array
+    let qwen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qwen_addr = qwen_listener.local_addr().unwrap();
+
+    let qwen_server = tokio::spawn(async move {
+        for turn in 0..3 {
+            let (mut stream, _) = qwen_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+
+            let body = match turn {
+                0 => {
+                    assert!(
+                        req_str.contains("octen_search") && req_str.contains("octen_extract"),
+                        "Expected octen_search and octen_extract tool definitions: {req_str}"
+                    );
+                    assert!(
+                        !req_str.contains("\"enable_search\":true"),
+                        "Native Qwen search must be disabled when Octen tools are enabled: {req_str}"
+                    );
+                    assert!(
+                        req_str.contains("OCTEN.AI RESEARCH TOOLS"),
+                        "Expected OCTEN.AI RESEARCH TOOLS instructions in prompt: {req_str}"
+                    );
+                    r#"{
+                        "id": "chatcmpl-octen-1",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "qwen-plus",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_octen_search_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "octen_search",
+                                        "arguments": "{\"query\":\"Berlin incident April 2000\",\"count\":5}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}
+                    }"#
+                }
+                1 => {
+                    assert!(
+                        req_str.contains("https://octen-news.de/berlin-2000"),
+                        "Expected octen_search output in turn 2 request: {req_str}"
+                    );
+                    r#"{
+                        "id": "chatcmpl-octen-2",
+                        "object": "chat.completion",
+                        "created": 1700000001,
+                        "model": "qwen-plus",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_octen_extract_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "octen_extract",
+                                        "arguments": "{\"urls\":[\"https://octen-news.de/berlin-2000\"],\"mode\":\"auto\",\"format\":\"markdown\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 25, "total_tokens": 115}
+                    }"#
+                }
+                _ => {
+                    assert!(
+                        req_str.contains(
+                            "Confirmed detailed police incident in Berlin on 2000-04-15."
+                        ),
+                        "Expected octen_extract output in turn 3 request: {req_str}"
+                    );
+                    r#"{
+                        "id": "chatcmpl-octen-3",
+                        "object": "chat.completion",
+                        "created": 1700000002,
+                        "model": "qwen-plus",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "[{\"url\":\"https://octen-news.de/berlin-2000\",\"discovery_query\":\"Berlin incident April 2000\",\"incident_date\":\"2000-04-15\",\"raw_text\":\"Octen Berlin Report Full: Confirmed detailed police incident in Berlin on 2000-04-15.\"}]"
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 140, "completion_tokens": 45, "total_tokens": 185}
+                    }"#
+                }
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let db = init_memory_db("octen_e2e_ns", "octen_e2e_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Qwen,
+        qwen_api_key: "mock-qwen-api-key".to_string(),
+        qwen_base_url: format!("http://{qwen_addr}/v1"),
+        octen_api_key: "config-default-octen-key".to_string(),
+        octen_base_url: format!("http://{octen_addr}"),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "octen_e2e_ns".to_string(),
+            database: "octen_e2e_db".to_string(),
+            username: None,
+            password: None,
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+
+    let ddl = "DEFINE TABLE incident_source SCHEMAFULL; \
+               DEFINE FIELD url ON TABLE incident_source TYPE string; \
+               DEFINE FIELD discovery_query ON TABLE incident_source TYPE string; \
+               DEFINE FIELD incident_date ON TABLE incident_source TYPE string; \
+               DEFINE FIELD raw_text ON TABLE incident_source TYPE string;";
+
+    let resp = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Find Berlin incidents in April 2000".to_string(),
+            table_name: "incident_source".to_string(),
+            define_table_sql: Some(ddl.to_string()),
+            provider: Some("qwen".to_string()),
+            model: Some("qwen-plus".to_string()),
+            tool_search: Some("octen.ai".to_string()),
+            tool_search_api_key: Some("rpc-octen-override-key-999".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .expect("PopulateTable with tool_search='octen.ai' should succeed")
+        .into_inner();
+
+    assert!(resp.success);
+    assert_eq!(resp.records_count, 1);
+    assert!(resp.data_json.contains("https://octen-news.de/berlin-2000"));
+
+    octen_server.await.unwrap();
+    qwen_server.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_populate_table_both_tools_advertised_with_qwen() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let qwen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qwen_addr = qwen_listener.local_addr().unwrap();
+
+    let qwen_server = tokio::spawn(async move {
+        let (mut stream, _) = qwen_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 32768];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+
+        assert!(req_str.contains("exa_search"));
+        assert!(req_str.contains("exa_get_contents"));
+        assert!(req_str.contains("octen_search"));
+        assert!(req_str.contains("octen_extract"));
+        assert!(req_str.contains("EXA.AI RESEARCH TOOLS"));
+        assert!(req_str.contains("OCTEN.AI RESEARCH TOOLS"));
+        assert!(!req_str.contains("\"enable_search\":true"));
+
+        let body = r#"{
+            "id": "chatcmpl-both-1",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "qwen-plus",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "[]"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}
+        }"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let db = init_memory_db("both_e2e_ns", "both_e2e_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Qwen,
+        qwen_api_key: "mock-qwen-key".to_string(),
+        qwen_base_url: format!("http://{qwen_addr}/v1"),
+        exa_api_key: "exa-key-1".to_string(),
+        octen_api_key: "octen-key-1".to_string(),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "both_e2e_ns".to_string(),
+            database: "both_e2e_db".to_string(),
+            username: None,
+            password: None,
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+    let resp = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Research incidents".to_string(),
+            table_name: "incidents".to_string(),
+            tool_search: Some("both".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .expect("PopulateTable with tool_search='both' should succeed")
+        .into_inner();
+
+    assert!(resp.success);
+    assert_eq!(resp.records_count, 0);
+    qwen_server.await.unwrap();
+}
+
+#[test]
+fn test_file_descriptor_set_contains_tool_search_and_octen_symbols() {
+    let descriptor_bytes = ai::grpc::FILE_DESCRIPTOR_SET;
+    for symbol in [
+        "tool_search",
+        "tool_search_api_key",
+        "octen_api_key",
+        "enable_octen",
+        "exa_api_key",
+        "enable_exa",
+        "PopulateTableOcten",
+        "PopulateTableIntervalOcten",
+        "PopulateTableIntervalOctenStream",
+        "PopulateTableExa",
+    ] {
+        assert!(
+            descriptor_bytes
+                .windows(symbol.len())
+                .any(|window| window == symbol.as_bytes()),
+            "FILE_DESCRIPTOR_SET missing expected symbol '{symbol}'"
+        );
+    }
 }
