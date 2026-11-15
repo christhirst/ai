@@ -215,6 +215,17 @@ pub fn parse_octen_results(raw: &Value) -> Vec<OctenResultItem> {
     }
 }
 
+fn build_octen_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Failed to build configured Octen reqwest client, falling back to default");
+            reqwest::Client::new()
+        })
+}
+
 async fn post_octen_json(
     client: &reqwest::Client,
     base_url: &str,
@@ -260,7 +271,7 @@ pub struct OctenSearchTool {
 impl OctenSearchTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_octen_http_client(),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
         }
@@ -400,6 +411,7 @@ impl PortableTool for OctenSearchTool {
             payload.insert("exclude_domains".to_string(), json!(domains));
         }
 
+        let started_at = std::time::Instant::now();
         tracing::info!(
             query = %query,
             count = count,
@@ -414,12 +426,25 @@ impl PortableTool for OctenSearchTool {
             "/search",
             &Value::Object(payload),
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            tracing::warn!(
+                query = %query,
+                count = count,
+                duration_ms = duration_ms,
+                error = %err,
+                "OctenSearchTool: web search failed"
+            );
+            err
+        })?;
 
         let results = parse_octen_results(&raw);
+        let duration_ms = started_at.elapsed().as_millis() as u64;
         tracing::info!(
             query = %query,
             results_count = results.len(),
+            duration_ms = duration_ms,
             "OctenSearchTool: search completed"
         );
 
@@ -438,7 +463,7 @@ pub struct OctenExtractTool {
 impl OctenExtractTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: build_octen_http_client(),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
         }
@@ -528,8 +553,10 @@ impl PortableTool for OctenExtractTool {
             payload.insert("query".to_string(), json!(q));
         }
 
+        let started_at = std::time::Instant::now();
+        let urls_count = urls.len();
         tracing::info!(
-            urls_count = urls.len(),
+            urls_count = urls_count,
             mode = %mode,
             format = %format,
             base_url = %self.base_url,
@@ -543,11 +570,24 @@ impl PortableTool for OctenExtractTool {
             "/extract",
             &Value::Object(payload),
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            tracing::warn!(
+                urls_count = urls_count,
+                duration_ms = duration_ms,
+                error = %err,
+                "OctenExtractTool: content extraction failed"
+            );
+            err
+        })?;
 
         let results = parse_octen_results(&raw);
+        let duration_ms = started_at.elapsed().as_millis() as u64;
         tracing::info!(
+            urls_count = urls_count,
             results_count = results.len(),
+            duration_ms = duration_ms,
             "OctenExtractTool: extraction completed"
         );
 

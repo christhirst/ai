@@ -51,6 +51,8 @@ async fn dispatch_agent_prompt<M>(
 where
     M: rig::completion::CompletionModel + 'static,
 {
+    let started_at = std::time::Instant::now();
+
     // Collect any multimodal PDF documents (text attachments are already in `effective_prompt`)
     let pdf_docs: Vec<Document> = attachments
         .iter()
@@ -64,9 +66,8 @@ where
         })
         .collect();
 
-    if pdf_docs.is_empty() {
-        let response = agent.prompt(effective_prompt).await?;
-        Ok(response)
+    let result: Result<String, Box<dyn std::error::Error>> = if pdf_docs.is_empty() {
+        agent.prompt(effective_prompt).await.map_err(Into::into)
     } else {
         let mut user_parts = Vec::with_capacity(1 + pdf_docs.len());
         user_parts.push(UserContent::text(effective_prompt));
@@ -79,9 +80,36 @@ where
         let message = Message::User {
             content: user_content,
         };
-        let response = agent.prompt(message).await?;
-        Ok(response)
+        agent.prompt(message).await.map_err(Into::into)
+    };
+
+    let duration_secs = started_at.elapsed().as_secs_f64();
+    match result {
+        Ok(response) => {
+            tracing::info!(
+                duration_secs = duration_secs,
+                response_len = response.len(),
+                "LLM agent prompt completed"
+            );
+            Ok(response)
+        }
+        Err(error) => {
+            tracing::error!(
+                duration_secs = duration_secs,
+                error = %error,
+                "LLM agent prompt failed"
+            );
+            Err(error)
+        }
     }
+}
+
+fn build_llm_http_client() -> Result<rig::http_client::ReqwestClient, Box<dyn std::error::Error>> {
+    let client = rig::http_client::ReqwestClient::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(180))
+        .build()?;
+    Ok(client)
 }
 
 fn resolve_provider_and_model(
@@ -137,6 +165,39 @@ fn normalize_thinking_level(
         },
         None => Ok(None),
     }
+}
+
+/// Builds DashScope/Qwen OpenAI-compatible `additional_params`.
+///
+/// Explicitly sets `"enable_thinking": false` unless `effective_thinking_level` is `"medium"` or `"high"`
+/// so non-streaming tool-call turns on `qwen3.7-flash` / Qwen3 models remain fast and reliable.
+pub fn build_qwen_additional_params(
+    enable_native_search: bool,
+    effective_thinking_level: Option<&str>,
+) -> serde_json::Value {
+    let enable_thinking = matches!(
+        effective_thinking_level
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("medium" | "high")
+    );
+
+    let mut params = serde_json::Map::new();
+    params.insert("enable_thinking".to_string(), json!(enable_thinking));
+
+    if enable_native_search {
+        params.insert("enable_search".to_string(), json!(true));
+        params.insert(
+            "search_options".to_string(),
+            json!({
+                "forced_search": true,
+                "search_strategy": "max",
+                "enable_source": true
+            }),
+        );
+    }
+
+    serde_json::Value::Object(params)
 }
 
 fn build_gemini_additional_params(
@@ -362,7 +423,11 @@ async fn execute_llm_agent_prompt(
                 return Err("Gemini API key is not configured. Please set GEMINI_API_KEY, gemini_api_key in config, or OpenBao/Vault".into());
             }
 
-            let client = gemini::Client::new(&config.gemini_api_key)?;
+            let http_client = build_llm_http_client()?;
+            let client = gemini::Client::builder()
+                .api_key(&config.gemini_api_key)
+                .http_client(http_client)
+                .build()?;
             let mut builder = client.agent(model).preamble(system_instructions);
 
             // When external search tools are registered, disable native google_search tool to avoid Gemini API tool conflict
@@ -412,23 +477,20 @@ async fn execute_llm_agent_prompt(
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| config.qwen_base_url.trim_end_matches('/'));
 
+            let http_client = build_llm_http_client()?;
             let client = openai::CompletionsClient::builder()
                 .api_key(&config.qwen_api_key)
                 .base_url(effective_base_url)
+                .http_client(http_client)
                 .build()?;
 
             let mut builder = client.agent(model).preamble(system_instructions);
 
-            if enable_grounding && !has_external_tools {
-                builder = builder.additional_params(json!({
-                    "enable_search": true,
-                    "search_options": {
-                        "forced_search": true,
-                        "search_strategy": "max",
-                        "enable_source": true
-                    }
-                }));
-            }
+            let normalized_thinking_level = normalize_thinking_level(thinking_level_override)?;
+            builder = builder.additional_params(build_qwen_additional_params(
+                enable_grounding && !has_external_tools,
+                normalized_thinking_level.as_deref(),
+            ));
 
             if let Some(t) = temp {
                 builder = builder.temperature(t);
@@ -442,6 +504,7 @@ async fn execute_llm_agent_prompt(
                 base_url = %effective_base_url,
                 table = %table_name,
                 grounding = enable_grounding && !has_external_tools,
+                thinking_level = ?normalized_thinking_level,
                 exa = exa_enabled,
                 octen = octen_enabled,
                 has_attachment = !attachments.is_empty(),
@@ -454,9 +517,11 @@ async fn execute_llm_agent_prompt(
             let (effective_base_url, api_key) =
                 resolve_local_endpoint_and_key(config, provider, base_url_override)?;
 
+            let http_client = build_llm_http_client()?;
             let client = openai::CompletionsClient::builder()
                 .api_key(api_key)
                 .base_url(&effective_base_url)
+                .http_client(http_client)
                 .build()?;
 
             let mut builder = client.agent(model).preamble(system_instructions);

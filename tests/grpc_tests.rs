@@ -2061,6 +2061,11 @@ async fn test_populate_table_exa_end_to_end_tool_call_with_qwen() {
             let n = stream.read(&mut buf).await.unwrap();
             let req_str = String::from_utf8_lossy(&buf[..n]);
 
+            assert!(
+                req_str.contains("\"enable_thinking\":false"),
+                "Expected enable_thinking:false on wire in turn {turn} Qwen request: {req_str}"
+            );
+
             let body = if turn == 0 {
                 // Verify Exa tools are advertised to the model
                 assert!(
@@ -2776,4 +2781,547 @@ fn test_file_descriptor_set_contains_tool_search_and_octen_symbols() {
             "FILE_DESCRIPTOR_SET missing expected symbol '{symbol}'"
         );
     }
+}
+
+async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "Unexpected EOF before HTTP headers completed");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = headers_str
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut tmp).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+#[tokio::test]
+async fn test_set_table_comment_preserves_schemafull() {
+    use ai::db::{build_preserve_table_comment_sql, get_db_info};
+
+    // 1. Unit checks for build_preserve_table_comment_sql
+    let with_full_def = build_preserve_table_comment_sql(
+        "incident_source",
+        "Extraction prompt",
+        Some(
+            "DEFINE TABLE incident_source TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select FULL, FOR create, update, delete WHERE user = $auth.id",
+        ),
+    );
+    assert_eq!(
+        with_full_def,
+        "DEFINE TABLE OVERWRITE incident_source TYPE NORMAL SCHEMAFULL COMMENT 'Extraction prompt' PERMISSIONS FOR select FULL, FOR create, update, delete WHERE user = $auth.id;"
+    );
+
+    let with_relation_def = build_preserve_table_comment_sql(
+        "edges",
+        "Relation edges",
+        Some(
+            "DEFINE TABLE edges TYPE RELATION IN person OUT event ENFORCED SCHEMALESS PERMISSIONS NONE",
+        ),
+    );
+    assert_eq!(
+        with_relation_def,
+        "DEFINE TABLE OVERWRITE edges TYPE RELATION IN person OUT event ENFORCED SCHEMALESS COMMENT 'Relation edges' PERMISSIONS NONE;"
+    );
+
+    let without_def = build_preserve_table_comment_sql("incident_source", "Fallback comment", None);
+    assert_eq!(
+        without_def,
+        "DEFINE TABLE OVERWRITE incident_source COMMENT 'Fallback comment';"
+    );
+
+    // 2. End-to-end SurrealDB check ensuring SCHEMAFULL, fields, TYPE, and PERMISSIONS survive
+    let db = init_memory_db("comment_preserve_ns", "comment_preserve_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = AppDb::Local(db);
+
+    execute_surrealql(
+        &app_db,
+        "DEFINE TABLE incident_source TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select FULL, FOR create FULL, FOR update NONE, FOR delete NONE; \
+         DEFINE FIELD url ON TABLE incident_source TYPE string;",
+    )
+    .await
+    .expect("Failed to define initial SCHEMAFULL table");
+
+    set_table_comment(
+        &app_db,
+        "incident_source",
+        "Track verified incident reports",
+    )
+    .await
+    .expect("set_table_comment should succeed");
+
+    let db_info = get_db_info(&app_db).await.expect("get_db_info failed");
+    let table_def = db_info
+        .get("tables")
+        .and_then(|t| t.get("incident_source"))
+        .and_then(|v| v.as_str())
+        .expect("Expected incident_source definition in INFO FOR DB");
+
+    assert!(
+        table_def.contains("SCHEMAFULL"),
+        "Expected SCHEMAFULL to be preserved after set_table_comment, got: {table_def}"
+    );
+    assert!(
+        !table_def.contains("SCHEMALESS"),
+        "Table should NOT degrade to SCHEMALESS after set_table_comment, got: {table_def}"
+    );
+    assert!(
+        table_def.contains("PERMISSIONS"),
+        "Expected PERMISSIONS clause to be preserved after set_table_comment, got: {table_def}"
+    );
+
+    let summary = get_table_schema_summary(&app_db, "incident_source")
+        .await
+        .expect("get_table_schema_summary failed");
+    assert_eq!(summary.comment, "Track verified incident reports");
+    assert!(
+        summary.field_names.iter().any(|name| name == "url"),
+        "Expected existing 'url' field to remain defined, got: {:?}",
+        summary.field_names
+    );
+
+    // Confirm SurrealDB still enforces SCHEMAFULL by rejecting undefined fields on insert
+    let unexpected_err = insert_dynamic_records(
+        &app_db,
+        "incident_source",
+        &[json!({
+            "url": "https://example.org/schemafull-reject",
+            "unexpected_col": "must_be_rejected"
+        })],
+    )
+    .await
+    .expect_err("SCHEMAFULL should reject undeclared fields after set_table_comment");
+    assert!(
+        unexpected_err.to_string().contains("unexpected_col"),
+        "Expected SurrealDB SCHEMAFULL rejection error mentioning 'unexpected_col', got: {unexpected_err}"
+    );
+
+    // Confirm valid records conforming to the schema still insert cleanly
+    let inserted = insert_dynamic_records(
+        &app_db,
+        "incident_source",
+        &[json!({
+            "url": "https://example.org/schemafull-ok"
+        })],
+    )
+    .await
+    .expect("Insert with valid SCHEMAFULL fields should succeed");
+    assert_eq!(inserted.len(), 1);
+    assert_eq!(inserted[0]["url"], "https://example.org/schemafull-ok");
+}
+
+#[tokio::test]
+async fn test_bare_table_name_in_define_table_sql_ignored() {
+    use ai::db::get_db_info;
+    use ai::grpc::service::should_execute_ddl;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    // 1. Unit assertions for should_execute_ddl
+    assert!(!should_execute_ddl("", "incident_source"));
+    assert!(!should_execute_ddl("   \n\t ", "incident_source"));
+    assert!(!should_execute_ddl("incident_source", "incident_source"));
+    assert!(!should_execute_ddl("INCIDENT_SOURCE", "incident_source"));
+    assert!(!should_execute_ddl("bare_identifier", "incident_source"));
+    assert!(should_execute_ddl(
+        "DEFINE TABLE incident_source SCHEMAFULL;",
+        "incident_source"
+    ));
+    assert!(should_execute_ddl(
+        "ALTER TABLE incident_source COMMENT 'updated';",
+        "incident_source"
+    ));
+
+    // 2. End-to-end check: pre-existing SCHEMAFULL table remains intact when define_table_sql is just the table name
+    let qwen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qwen_addr = qwen_listener.local_addr().unwrap();
+
+    let qwen_server = tokio::spawn(async move {
+        let (mut stream, _) = qwen_listener.accept().await.unwrap();
+        let _req = read_full_http_request(&mut stream).await;
+        let body = r#"{
+            "id": "chatcmpl-bare-ddl",
+            "object": "chat.completion",
+            "created": 1700000010,
+            "model": "qwen-plus",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "[{\"url\":\"https://example.org/bare-ddl-ok\",\"title\":\"Safe Table\"}]"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35}
+        }"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let db = init_memory_db("bare_ddl_ns", "bare_ddl_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = Arc::new(AppDb::Local(db));
+
+    execute_surrealql(
+        &*app_db,
+        "DEFINE TABLE incident_source SCHEMAFULL; \
+         DEFINE FIELD url ON TABLE incident_source TYPE string; \
+         DEFINE FIELD title ON TABLE incident_source TYPE string;",
+    )
+    .await
+    .expect("Failed to create initial table");
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Qwen,
+        qwen_api_key: "mock-qwen-key".to_string(),
+        qwen_base_url: format!("http://{qwen_addr}/v1"),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "bare_ddl_ns".to_string(),
+            database: "bare_ddl_db".to_string(),
+            username: None,
+            password: None,
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db.clone());
+    let resp = service
+        .populate_table(Request::new(PopulateTableRequest {
+            prompt: "Extract incidents".to_string(),
+            table_name: "incident_source".to_string(),
+            define_table_sql: Some("incident_source".to_string()),
+            provider: Some("qwen".to_string()),
+            model: Some("qwen-plus".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .expect("populate_table should skip bare table name DDL and succeed")
+        .into_inner();
+
+    assert!(resp.success);
+    assert_eq!(resp.records_count, 1);
+
+    let db_info = get_db_info(&*app_db).await.unwrap();
+    let table_def = db_info["tables"]["incident_source"]
+        .as_str()
+        .expect("Expected table definition");
+    assert!(
+        table_def.contains("SCHEMAFULL"),
+        "Expected SCHEMAFULL to stay intact, got: {table_def}"
+    );
+    let summary = get_table_schema_summary(&*app_db, "incident_source")
+        .await
+        .unwrap();
+    assert_eq!(summary.fields.len(), 2);
+
+    qwen_server.await.unwrap();
+}
+
+#[test]
+fn test_qwen_additional_params_disables_thinking_by_default() {
+    use ai::grpc::extractor::build_qwen_additional_params;
+
+    assert_eq!(
+        build_qwen_additional_params(false, None),
+        json!({ "enable_thinking": false })
+    );
+    assert_eq!(
+        build_qwen_additional_params(false, Some("minimal")),
+        json!({ "enable_thinking": false })
+    );
+    assert_eq!(
+        build_qwen_additional_params(false, Some("low")),
+        json!({ "enable_thinking": false })
+    );
+    assert_eq!(
+        build_qwen_additional_params(false, Some("medium")),
+        json!({ "enable_thinking": true })
+    );
+    assert_eq!(
+        build_qwen_additional_params(false, Some("high")),
+        json!({ "enable_thinking": true })
+    );
+    assert_eq!(
+        build_qwen_additional_params(true, None),
+        json!({
+            "enable_thinking": false,
+            "enable_search": true,
+            "search_options": {
+                "forced_search": true,
+                "search_strategy": "max",
+                "enable_source": true
+            }
+        })
+    );
+    assert_eq!(
+        build_qwen_additional_params(true, Some("high")),
+        json!({
+            "enable_thinking": true,
+            "enable_search": true,
+            "search_options": {
+                "forced_search": true,
+                "search_strategy": "max",
+                "enable_source": true
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn test_populate_table_interval_persists_when_unary_caller_cancels() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    // 1. Start mock Exa server
+    let exa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let exa_addr = exa_listener.local_addr().unwrap();
+
+    let exa_server = tokio::spawn(async move {
+        let (mut stream, _) = exa_listener.accept().await.unwrap();
+        let _req_str = read_full_http_request(&mut stream).await;
+
+        let body = r#"{"results":[{"title":"Berlin Cancel Survival Report","url":"https://exa-news.de/berlin-cancel-2000","publishedDate":"2000-04-15T00:00:00.000Z","text":"Confirmed Berlin event 2000-04-15."}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    // 2. Start mock Qwen server: Turn 1 returns exa_search call immediately; Turn 2 signals entry and delays 600ms
+    let qwen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qwen_addr = qwen_listener.local_addr().unwrap();
+    let turn2_entered = Arc::new(AtomicBool::new(false));
+    let (turn2_tx, mut turn2_rx) = oneshot::channel::<()>();
+    let mut turn2_tx = Some(turn2_tx);
+    let turn2_entered_srv = turn2_entered.clone();
+
+    let qwen_server = tokio::spawn(async move {
+        for turn in 0..2 {
+            let (mut stream, _) = qwen_listener.accept().await.unwrap();
+            let req_str = read_full_http_request(&mut stream).await;
+
+            assert!(
+                req_str.contains("\"enable_thinking\":false"),
+                "Expected enable_thinking:false on wire in turn {turn}: {req_str}"
+            );
+
+            let body = if turn == 0 {
+                assert!(
+                    req_str.contains("exa_search"),
+                    "Expected exa_search tool in turn 0: {req_str}"
+                );
+                r#"{
+                    "id": "chatcmpl-cancel-turn1",
+                    "object": "chat.completion",
+                    "created": 1700000100,
+                    "model": "qwen3.7-flash",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_exa_cancel_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "exa_search",
+                                    "arguments": "{\"query\":\"Berlin April 2000\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55}
+                }"#
+            } else {
+                assert!(
+                    req_str.contains("https://exa-news.de/berlin-cancel-2000"),
+                    "Expected Exa output in turn 1 request: {req_str}"
+                );
+                turn2_entered_srv.store(true, Ordering::SeqCst);
+                if let Some(tx) = turn2_tx.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
+                r#"{
+                    "id": "chatcmpl-cancel-turn2",
+                    "object": "chat.completion",
+                    "created": 1700000101,
+                    "model": "qwen3.7-flash",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "[{\"url\":\"https://exa-news.de/berlin-cancel-2000\",\"discovery_query\":\"Berlin April 2000\",\"incident_date\":\"2000-04-15\",\"raw_text\":\"Persisted even though unary caller disconnected during Turn 2.\"}]"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130}
+                }"#
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    // 3. Init in-memory SurrealDB and start a real Tonic gRPC server
+    let db = init_memory_db("cancel_persist_ns", "cancel_persist_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Qwen,
+        qwen_api_key: "mock-qwen-api-key".to_string(),
+        qwen_base_url: format!("http://{qwen_addr}/v1"),
+        exa_api_key: "mock-exa-api-key".to_string(),
+        exa_base_url: format!("http://{exa_addr}"),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "cancel_persist_ns".to_string(),
+            database: "cancel_persist_db".to_string(),
+            username: None,
+            password: None,
+        },
+        grpc: GrpcConfig {
+            host: grpc_addr.ip().to_string(),
+            port: grpc_addr.port(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db.clone());
+    let server = TablePopulatorServiceServer::new(service);
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(server)
+            .serve(grpc_addr)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let ddl = "DEFINE TABLE incident_source SCHEMAFULL; \
+               DEFINE FIELD url ON TABLE incident_source TYPE string; \
+               DEFINE FIELD discovery_query ON TABLE incident_source TYPE string; \
+               DEFINE FIELD incident_date ON TABLE incident_source TYPE string; \
+               DEFINE FIELD raw_text ON TABLE incident_source TYPE string;";
+
+    // 4. Invoke unary PopulateTableInterval and cancel the client call right after Turn 2 begins
+    let timed_out_during_turn2 = {
+        let rpc_fut = client.populate_table_interval(PopulateTableIntervalRequest {
+            prompt: "Find Berlin incidents in April 2000".to_string(),
+            table_name: "incident_source".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2000-04".to_string(),
+            end_date: "2000-04".to_string(),
+            define_table_sql: Some(ddl.to_string()),
+            provider: Some("qwen".to_string()),
+            model: Some("qwen3.7-flash".to_string()),
+            enable_exa: Some(true),
+            ..Default::default()
+        });
+
+        tokio::pin!(rpc_fut);
+        tokio::select! {
+            res = &mut rpc_fut => {
+                panic!("Expected unary call to still be in flight during Turn 2 delay, got: {res:?}");
+            }
+            _ = &mut turn2_rx => {
+                tokio::time::timeout(tokio::time::Duration::from_millis(120), &mut rpc_fut)
+                    .await
+                    .is_err()
+            }
+        }
+    };
+    assert!(
+        timed_out_during_turn2,
+        "Expected unary client timeout while Turn 2 was sleeping"
+    );
+    assert!(
+        turn2_entered.load(Ordering::SeqCst),
+        "Mock Qwen server should have entered Turn 2 before caller cancelled"
+    );
+
+    // Explicitly drop the gRPC client after the scoped call future was dropped to ensure HTTP/2 stream cancellation is sent
+    drop(client);
+
+    // 5. Wait for background spawned task to finish Turn 2 and persist records into SurrealDB
+    exa_server.await.unwrap();
+    qwen_server.await.unwrap();
+
+    let mut persisted = serde_json::Value::Null;
+    for _ in 0..40 {
+        let rows = execute_surrealql(&*app_db, "SELECT * FROM incident_source;")
+            .await
+            .unwrap_or(serde_json::Value::Null);
+        if rows.as_array().is_some_and(|arr| !arr.is_empty()) {
+            persisted = rows;
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+
+    let arr = persisted
+        .as_array()
+        .expect("Expected persisted rows array in SurrealDB after unary cancellation");
+    assert_eq!(
+        arr.len(),
+        1,
+        "Expected 1 record persisted in SurrealDB despite unary timeout, got: {persisted:?}"
+    );
+    assert_eq!(arr[0]["url"], "https://exa-news.de/berlin-cancel-2000");
+    assert_eq!(arr[0]["incident_date"], "2000-04-15");
 }

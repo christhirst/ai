@@ -21,6 +21,69 @@ use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+/// Checks whether `ddl` looks like an actual SurrealQL DDL/DML statement rather than
+/// an empty string or a bare table name accidentally passed in `define_table_sql`.
+pub fn should_execute_ddl(ddl: &str, table_name: &str) -> bool {
+    let trimmed = ddl.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(table_name.trim()) {
+        return false;
+    }
+
+    const SURREAL_KEYWORDS: &[&str] = &[
+        "DEFINE",
+        "ALTER",
+        "REMOVE",
+        "OVERWRITE",
+        "CREATE",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+    ];
+
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|token| {
+            !token.is_empty()
+                && SURREAL_KEYWORDS
+                    .iter()
+                    .any(|kw| token.eq_ignore_ascii_case(kw))
+        })
+}
+
+/// Logs a warning if a unary gRPC handler future is dropped/cancelled by the caller
+/// or an upstream proxy before the spawned background extraction task finishes.
+struct CallerDisconnectGuard {
+    rpc_name: &'static str,
+    table_name: String,
+    completed: bool,
+}
+
+impl CallerDisconnectGuard {
+    fn new(rpc_name: &'static str, table_name: String) -> Self {
+        Self {
+            rpc_name,
+            table_name,
+            completed: false,
+        }
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CallerDisconnectGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            tracing::warn!(
+                rpc = self.rpc_name,
+                table = %self.table_name,
+                "Unary gRPC caller disconnected before completion; background task will finish extraction and DB persistence"
+            );
+        }
+    }
+}
+
 struct PreparedIntervalRun {
     db: AppDb,
     steps: Vec<DateIntervalStep>,
@@ -144,12 +207,20 @@ impl TablePopulatorServiceImpl {
         if let Some(ddl) = req.define_table_sql.as_deref() {
             let trimmed_ddl = ddl.trim();
             if !trimmed_ddl.is_empty() {
-                tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB before intervals");
-                if let Err(e) = execute_surrealql(&db, trimmed_ddl).await {
-                    tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
-                    return Err(Status::invalid_argument(format!(
-                        "Failed to execute DDL in SurrealDB: {e}"
-                    )));
+                if !should_execute_ddl(trimmed_ddl, table_name) {
+                    tracing::warn!(
+                        table = %table_name,
+                        ddl = %trimmed_ddl,
+                        "Ignoring invalid or bare table name in define_table_sql; skipping SurrealQL execution"
+                    );
+                } else {
+                    tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB before intervals");
+                    if let Err(e) = execute_surrealql(&db, trimmed_ddl).await {
+                        tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
+                        return Err(Status::invalid_argument(format!(
+                            "Failed to execute DDL in SurrealDB: {e}"
+                        )));
+                    }
                 }
             }
         }
@@ -197,6 +268,19 @@ impl TablePopulatorServiceImpl {
                 })
                 .collect()
         };
+
+        tracing::info!(
+            table = %table_name,
+            fields_count = model_fields.len(),
+            fields = ?model_fields,
+            "Introspected table schema for extraction"
+        );
+        if model_fields.is_empty() {
+            tracing::warn!(
+                table = %table_name,
+                "Introspected table schema has no fields; extraction will proceed without SCHEMAFULL field definitions"
+            );
+        }
 
         let target_field_names: Vec<String> = if omit_set.is_empty() {
             schema_summary.field_names
@@ -693,12 +777,20 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         if let Some(ddl) = &req.define_table_sql {
             let trimmed_ddl = ddl.trim();
             if !trimmed_ddl.is_empty() {
-                tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB");
-                if let Err(e) = execute_surrealql(&db, trimmed_ddl).await {
-                    tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
-                    return Err(Status::invalid_argument(format!(
-                        "Failed to execute DDL in SurrealDB: {e}"
-                    )));
+                if !should_execute_ddl(trimmed_ddl, &table_name) {
+                    tracing::warn!(
+                        table = %table_name,
+                        ddl = %trimmed_ddl,
+                        "Ignoring invalid or bare table name in define_table_sql; skipping SurrealQL execution"
+                    );
+                } else {
+                    tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB");
+                    if let Err(e) = execute_surrealql(&db, trimmed_ddl).await {
+                        tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
+                        return Err(Status::invalid_argument(format!(
+                            "Failed to execute DDL in SurrealDB: {e}"
+                        )));
+                    }
                 }
             }
         }
@@ -768,6 +860,19 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 .collect()
         };
 
+        tracing::info!(
+            table = %table_name,
+            fields_count = model_fields.len(),
+            fields = ?model_fields,
+            "Introspected table schema for extraction"
+        );
+        if model_fields.is_empty() {
+            tracing::warn!(
+                table = %table_name,
+                "Introspected table schema has no fields; extraction will proceed without SCHEMAFULL field definitions"
+            );
+        }
+
         let target_field_names: Vec<String> = if omit_set.is_empty() {
             schema_summary.field_names.clone()
         } else {
@@ -791,6 +896,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             req.octen_api_key.as_deref(),
         )?;
 
+        let effective_model = effective_model.to_string();
+        let effective_provider = effective_provider.to_string();
+
         tracing::info!(
             table = %table_name,
             provider = %effective_provider,
@@ -801,102 +909,115 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             has_attachments = !attachments.is_empty(),
             "PopulateTable-Agent starting data extraction"
         );
-        let records = match extract_table_data_with_search_tools(
-            &self.config,
-            &effective_prompt,
-            &table_name,
-            &model_fields,
-            req.provider.as_deref(),
-            req.model.as_deref(),
-            req.temperature,
-            req.preamble.as_deref(),
-            enable_grounding,
-            req.thinking_level.as_deref(),
-            req.base_url.as_deref(),
-            &attachments,
-            search_tools,
-        )
-        .await
-        {
-            Ok(r) => {
-                tracing::info!(
-                    table = %table_name,
-                    records_count = r.len(),
-                    "PopulateTable-Agent completed data extraction"
-                );
-                r
-            }
-            Err(e) => {
-                tracing::error!(
-                    table = %table_name,
-                    error = %e,
-                    "PopulateTable-Agent data extraction failed"
-                );
-                return Err(Status::internal(format!("Agent extraction failed: {e}")));
-            }
-        };
 
-        // 5. Sanitize records to strictly conform to target schema and prune omitted fields
-        let sanitized_records = sanitize_and_map_records(records, &target_field_names);
+        let mut disconnect_guard = CallerDisconnectGuard::new("PopulateTable", table_name.clone());
+        let this = self.clone();
 
-        // 6. Insert structured records into SurrealDB
-        tracing::info!(
-            table = %table_name,
-            records_count = sanitized_records.len(),
-            "PopulateTable-Agent inserting records into SurrealDB"
-        );
-        let inserted = match insert_dynamic_records(&db, &table_name, &sanitized_records).await {
-            Ok(ins) => {
-                tracing::info!(
-                    table = %table_name,
-                    inserted_count = ins.len(),
-                    "PopulateTable-Agent successfully inserted records into SurrealDB"
-                );
-                ins
-            }
-            Err(e) => {
-                tracing::error!(
-                    table = %table_name,
-                    error = %e,
-                    "PopulateTable-Agent failed to insert records into SurrealDB"
-                );
-                return Err(Status::internal(format!(
-                    "Failed to insert records into SurrealDB table '{table_name}': {e}"
-                )));
-            }
-        };
+        let handle = tokio::spawn(async move {
+            let records = match extract_table_data_with_search_tools(
+                &this.config,
+                &effective_prompt,
+                &table_name,
+                &model_fields,
+                req.provider.as_deref(),
+                req.model.as_deref(),
+                req.temperature,
+                req.preamble.as_deref(),
+                enable_grounding,
+                req.thinking_level.as_deref(),
+                req.base_url.as_deref(),
+                &attachments,
+                search_tools,
+            )
+            .await
+            {
+                Ok(r) => {
+                    tracing::info!(
+                        table = %table_name,
+                        records_count = r.len(),
+                        "PopulateTable-Agent completed data extraction"
+                    );
+                    r
+                }
+                Err(e) => {
+                    tracing::error!(
+                        table = %table_name,
+                        error = %e,
+                        "PopulateTable-Agent data extraction failed"
+                    );
+                    return Err(Status::internal(format!("Agent extraction failed: {e}")));
+                }
+            };
 
-        let records_count = inserted.len() as u64;
-        let data_json =
-            serde_json::to_string_pretty(&inserted).unwrap_or_else(|_| "[]".to_string());
-        let table_schema_json = serde_json::to_string_pretty(&schema_summary.raw_info)
-            .unwrap_or_else(|_| "{}".to_string());
+            // 5. Sanitize records to strictly conform to target schema and prune omitted fields
+            let sanitized_records = sanitize_and_map_records(records, &target_field_names);
 
-        let effective_ns = req
-            .namespace
-            .as_deref()
-            .unwrap_or(&self.config.db.namespace);
-        let effective_db = req.database.as_deref().unwrap_or(&self.config.db.database);
+            // 6. Insert structured records into SurrealDB
+            tracing::info!(
+                table = %table_name,
+                records_count = sanitized_records.len(),
+                "PopulateTable-Agent inserting records into SurrealDB"
+            );
+            let inserted = match insert_dynamic_records(&db, &table_name, &sanitized_records).await
+            {
+                Ok(ins) => {
+                    tracing::info!(
+                        table = %table_name,
+                        inserted_count = ins.len(),
+                        "PopulateTable-Agent successfully inserted records into SurrealDB"
+                    );
+                    ins
+                }
+                Err(e) => {
+                    tracing::error!(
+                        table = %table_name,
+                        error = %e,
+                        "PopulateTable-Agent failed to insert records into SurrealDB"
+                    );
+                    return Err(Status::internal(format!(
+                        "Failed to insert records into SurrealDB table '{table_name}': {e}"
+                    )));
+                }
+            };
 
-        let reply = PopulateTableResponse {
-            success: true,
-            table_name: table_name.clone(),
-            records_count,
-            data_json,
-            table_comment: schema_summary.comment,
-            table_schema_json,
-            message: format!(
-                "Successfully populated table '{table_name}' in namespace '{effective_ns}', database '{effective_db}' with {records_count} records."
-            ),
-        };
+            let records_count = inserted.len() as u64;
+            let data_json =
+                serde_json::to_string_pretty(&inserted).unwrap_or_else(|_| "[]".to_string());
+            let table_schema_json = serde_json::to_string_pretty(&schema_summary.raw_info)
+                .unwrap_or_else(|_| "{}".to_string());
 
-        tracing::info!(
-            table = %table_name,
-            records_count,
-            "PopulateTable-Agent completed successfully"
-        );
+            let effective_ns = req
+                .namespace
+                .as_deref()
+                .unwrap_or(&this.config.db.namespace);
+            let effective_db = req.database.as_deref().unwrap_or(&this.config.db.database);
 
-        Ok(Response::new(reply))
+            let reply = PopulateTableResponse {
+                success: true,
+                table_name: table_name.clone(),
+                records_count,
+                data_json,
+                table_comment: schema_summary.comment,
+                table_schema_json,
+                message: format!(
+                    "Successfully populated table '{table_name}' in namespace '{effective_ns}', database '{effective_db}' with {records_count} records."
+                ),
+            };
+
+            tracing::info!(
+                table = %table_name,
+                records_count,
+                "PopulateTable-Agent completed successfully"
+            );
+
+            Ok(Response::new(reply))
+        });
+
+        let result = handle
+            .await
+            .map_err(|e| Status::internal(format!("PopulateTable background task failed: {e}")))?;
+        disconnect_guard.mark_completed();
+        result
     }
 
     async fn get_table_info(
@@ -1036,68 +1157,80 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             .prepare_interval_run(&req, &prompt, &table_name)
             .await?;
 
-        let overrides = LlmStepOverrides {
-            provider: req.provider.as_deref(),
-            model: req.model.as_deref(),
-            temperature: req.temperature,
-            preamble: req.preamble.as_deref(),
-            enable_grounding: req.enable_grounding.unwrap_or(true),
-            thinking_level: req.thinking_level.as_deref(),
-            base_url: req.base_url.as_deref(),
-            search_tools,
-        };
+        let mut disconnect_guard =
+            CallerDisconnectGuard::new("PopulateTableInterval", table_name.clone());
+        let this = self.clone();
 
-        let total_steps = prepared.steps.len();
-        let mut iterations = Vec::with_capacity(total_steps);
-        let mut total_records_count = 0u64;
-        let mut completed_iterations = 0u32;
-        let mut failed_iterations = 0u32;
+        let handle = tokio::spawn(async move {
+            let overrides = LlmStepOverrides {
+                provider: req.provider.as_deref(),
+                model: req.model.as_deref(),
+                temperature: req.temperature,
+                preamble: req.preamble.as_deref(),
+                enable_grounding: req.enable_grounding.unwrap_or(true),
+                thinking_level: req.thinking_level.as_deref(),
+                base_url: req.base_url.as_deref(),
+                search_tools,
+            };
 
-        for (i, step) in prepared.steps.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let total_steps = prepared.steps.len();
+            let mut iterations = Vec::with_capacity(total_steps);
+            let mut total_records_count = 0u64;
+            let mut completed_iterations = 0u32;
+            let mut failed_iterations = 0u32;
+
+            for (i, step) in prepared.steps.iter().enumerate() {
+                if i > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+
+                let res = this
+                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &overrides)
+                    .await;
+
+                if res.success {
+                    completed_iterations += 1;
+                    total_records_count += res.records_count;
+                } else {
+                    failed_iterations += 1;
+                }
+
+                tracing::info!(
+                    table = %table_name,
+                    step = i + 1,
+                    total_steps = total_steps,
+                    timeframe = %step.timeframe_label,
+                    success = res.success,
+                    records = res.records_count,
+                    total_records_so_far = total_records_count,
+                    "PopulateTableInterval step iteration finished"
+                );
+
+                iterations.push(res);
             }
 
-            let res = self
-                .execute_single_interval_step(step, &prompt, &table_name, &prepared, &overrides)
-                .await;
+            let effective_ns = &prepared.effective_ns;
+            let effective_db = &prepared.effective_db;
+            let reply = PopulateTableIntervalResponse {
+                success: failed_iterations == 0,
+                table_name: table_name.clone(),
+                total_records_count,
+                completed_iterations,
+                failed_iterations,
+                iterations,
+                message: format!(
+                    "PopulateTableInterval for table '{table_name}' in namespace '{effective_ns}', database '{effective_db}': {completed_iterations}/{total_steps} iterations successful, {total_records_count} records inserted."
+                ),
+            };
 
-            if res.success {
-                completed_iterations += 1;
-                total_records_count += res.records_count;
-            } else {
-                failed_iterations += 1;
-            }
+            Ok::<Response<PopulateTableIntervalResponse>, Status>(Response::new(reply))
+        });
 
-            tracing::info!(
-                table = %table_name,
-                step = i + 1,
-                total_steps = total_steps,
-                timeframe = %step.timeframe_label,
-                success = res.success,
-                records = res.records_count,
-                total_records_so_far = total_records_count,
-                "PopulateTableInterval step iteration finished"
-            );
-
-            iterations.push(res);
-        }
-
-        let effective_ns = &prepared.effective_ns;
-        let effective_db = &prepared.effective_db;
-        let reply = PopulateTableIntervalResponse {
-            success: failed_iterations == 0,
-            table_name: table_name.clone(),
-            total_records_count,
-            completed_iterations,
-            failed_iterations,
-            iterations,
-            message: format!(
-                "PopulateTableInterval for table '{table_name}' in namespace '{effective_ns}', database '{effective_db}': {completed_iterations}/{total_steps} iterations successful, {total_records_count} records inserted."
-            ),
-        };
-
-        Ok(Response::new(reply))
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!("PopulateTableInterval background task failed: {e}"))
+        })?;
+        disconnect_guard.mark_completed();
+        result
     }
 
     type PopulateTableIntervalStreamStream =

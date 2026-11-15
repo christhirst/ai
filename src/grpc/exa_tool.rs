@@ -20,7 +20,7 @@ pub enum ExaToolError {
 pub struct ExaSearchArgs {
     /// The search query string (natural language or keyword query).
     pub query: String,
-    /// Number of search results to return (default: 10, max: 25).
+    /// Number of search results to return (default: 5, max: 15).
     #[serde(default)]
     pub num_results: Option<u32>,
     /// Optional start published date filter in YYYY-MM-DD or ISO-8601 format (e.g. "2000-01-01").
@@ -109,6 +109,17 @@ pub fn normalize_exa_date(date_str: &str, is_end: bool) -> Option<String> {
     }
 }
 
+fn build_exa_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Failed to build configured Exa reqwest client, falling back to default");
+            reqwest::Client::new()
+        })
+}
+
 /// Rig tool that searches the web using Exa.ai (`/search`) and returns snippets, text, and highlights.
 #[derive(Clone)]
 pub struct ExaSearchTool {
@@ -121,7 +132,7 @@ impl ExaSearchTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         Self {
-            client: reqwest::Client::new(),
+            client: build_exa_http_client(),
             api_key: api_key.into().trim().to_string(),
             base_url: if base_url.is_empty() {
                 "https://api.exa.ai".to_string()
@@ -154,7 +165,7 @@ impl PortableTool for ExaSearchTool {
                 },
                 "num_results": {
                     "type": "integer",
-                    "description": "Number of results to return (default: 10, max: 25)."
+                    "description": "Number of results to return (default: 5, max: 15)."
                 },
                 "start_published_date": {
                     "type": "string",
@@ -211,13 +222,23 @@ impl PortableTool for ExaSearchTool {
             ));
         }
 
-        let num_results = args.num_results.unwrap_or(10).clamp(1, 25);
+        let started_at = std::time::Instant::now();
+        let num_results = args.num_results.unwrap_or(5).clamp(1, 15);
         let search_type = args
             .search_type
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("auto");
+
+        let start_published_date = args
+            .start_published_date
+            .as_deref()
+            .and_then(|s| normalize_exa_date(s, false));
+        let end_published_date = args
+            .end_published_date
+            .as_deref()
+            .and_then(|s| normalize_exa_date(s, true));
 
         let mut payload = serde_json::Map::new();
         payload.insert("query".to_string(), json!(query));
@@ -226,20 +247,16 @@ impl PortableTool for ExaSearchTool {
         payload.insert(
             "contents".to_string(),
             json!({
-                "text": { "maxCharacters": 3000 },
+                "text": { "maxCharacters": 1500 },
                 "highlights": { "numSentences": 3, "highlightsPerUrl": 3 }
             }),
         );
 
-        if let Some(ref start) = args.start_published_date
-            && let Some(normalized) = normalize_exa_date(start, false)
-        {
+        if let Some(ref normalized) = start_published_date {
             payload.insert("startPublishedDate".to_string(), json!(normalized));
         }
 
-        if let Some(ref end) = args.end_published_date
-            && let Some(normalized) = normalize_exa_date(end, true)
-        {
+        if let Some(ref normalized) = end_published_date {
             payload.insert("endPublishedDate".to_string(), json!(normalized));
         }
 
@@ -264,6 +281,8 @@ impl PortableTool for ExaSearchTool {
         tracing::info!(
             query = %query,
             num_results = num_results,
+            start_published_date = ?start_published_date,
+            end_published_date = ?end_published_date,
             search_type = %search_type,
             url = %url,
             "ExaSearchTool: executing web search"
@@ -276,13 +295,32 @@ impl PortableTool for ExaSearchTool {
             .header("Content-Type", "application/json")
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(|err| {
+                let duration_ms = started_at.elapsed().as_millis() as u64;
+                tracing::warn!(
+                    query = %query,
+                    num_results = num_results,
+                    start_published_date = ?start_published_date,
+                    end_published_date = ?end_published_date,
+                    duration_ms = duration_ms,
+                    error = %err,
+                    "ExaSearchTool: HTTP request error"
+                );
+                ExaToolError::Http(err)
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            let duration_ms = started_at.elapsed().as_millis() as u64;
             tracing::warn!(
+                query = %query,
+                num_results = num_results,
+                start_published_date = ?start_published_date,
+                end_published_date = ?end_published_date,
                 status = status.as_u16(),
+                duration_ms = duration_ms,
                 body = %body,
                 "ExaSearchTool: API returned non-success status"
             );
@@ -292,10 +330,27 @@ impl PortableTool for ExaSearchTool {
             });
         }
 
-        let parsed: RawExaResponse = resp.json().await?;
+        let parsed: RawExaResponse = resp.json().await.map_err(|err| {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            tracing::warn!(
+                query = %query,
+                num_results = num_results,
+                start_published_date = ?start_published_date,
+                end_published_date = ?end_published_date,
+                duration_ms = duration_ms,
+                error = %err,
+                "ExaSearchTool: failed to parse response JSON"
+            );
+            ExaToolError::Http(err)
+        })?;
+        let duration_ms = started_at.elapsed().as_millis() as u64;
         tracing::info!(
             query = %query,
+            num_results = num_results,
+            start_published_date = ?start_published_date,
+            end_published_date = ?end_published_date,
             results_count = parsed.results.len(),
+            duration_ms = duration_ms,
             "ExaSearchTool: search completed"
         );
 
@@ -318,7 +373,7 @@ impl ExaContentsTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         Self {
-            client: reqwest::Client::new(),
+            client: build_exa_http_client(),
             api_key: api_key.into().trim().to_string(),
             base_url: if base_url.is_empty() {
                 "https://api.exa.ai".to_string()
@@ -388,6 +443,7 @@ impl PortableTool for ExaContentsTool {
             ));
         }
 
+        let started_at = std::time::Instant::now();
         let max_chars = args.max_characters.unwrap_or(5000).clamp(200, 25000);
         let payload = json!({
             "urls": urls,
@@ -397,8 +453,9 @@ impl PortableTool for ExaContentsTool {
         });
 
         let endpoint = format!("{}/contents", self.base_url);
+        let urls_count = urls.len();
         tracing::info!(
-            urls_count = urls.len(),
+            urls_count = urls_count,
             max_characters = max_chars,
             endpoint = %endpoint,
             "ExaContentsTool: fetching URL contents"
@@ -411,13 +468,26 @@ impl PortableTool for ExaContentsTool {
             .header("Content-Type", "application/json")
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(|err| {
+                let duration_ms = started_at.elapsed().as_millis() as u64;
+                tracing::warn!(
+                    urls_count = urls_count,
+                    duration_ms = duration_ms,
+                    error = %err,
+                    "ExaContentsTool: HTTP request error"
+                );
+                ExaToolError::Http(err)
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            let duration_ms = started_at.elapsed().as_millis() as u64;
             tracing::warn!(
+                urls_count = urls_count,
                 status = status.as_u16(),
+                duration_ms = duration_ms,
                 body = %body,
                 "ExaContentsTool: API returned non-success status"
             );
@@ -427,9 +497,21 @@ impl PortableTool for ExaContentsTool {
             });
         }
 
-        let parsed: RawExaResponse = resp.json().await?;
+        let parsed: RawExaResponse = resp.json().await.map_err(|err| {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            tracing::warn!(
+                urls_count = urls_count,
+                duration_ms = duration_ms,
+                error = %err,
+                "ExaContentsTool: failed to parse response JSON"
+            );
+            ExaToolError::Http(err)
+        })?;
+        let duration_ms = started_at.elapsed().as_millis() as u64;
         tracing::info!(
+            urls_count = urls_count,
             results_count = parsed.results.len(),
+            duration_ms = duration_ms,
             "ExaContentsTool: content retrieval completed"
         );
 
@@ -496,6 +578,14 @@ mod tests {
                 );
 
                 let response_body = if req_str.starts_with("POST /search") {
+                    assert!(
+                        req_str.contains("\"numResults\":5"),
+                        "Expected default numResults=5 in Exa search payload: {req_str}"
+                    );
+                    assert!(
+                        req_str.contains("\"maxCharacters\":1500"),
+                        "Expected compact maxCharacters=1500 in Exa search payload: {req_str}"
+                    );
                     r#"{"results":[{"title":"Berlin Police Report","url":"https://example.de/report-1","publishedDate":"2000-04-12T00:00:00.000Z","text":"Incident details in Berlin.","highlights":["Incident details in Berlin."]}]}"#
                 } else {
                     r#"{"results":[{"title":"Berlin Police Report","url":"https://example.de/report-1","publishedDate":"2000-04-12T00:00:00.000Z","text":"Full article text about the Berlin incident."}]}"#
@@ -515,7 +605,7 @@ mod tests {
         let search_out = search_tool
             .call(ExaSearchArgs {
                 query: "Berlin homicide April 2000".to_string(),
-                num_results: Some(5),
+                num_results: None,
                 start_published_date: Some("2000-04-01".to_string()),
                 end_published_date: Some("2000-04-30".to_string()),
                 include_domains: Some(vec!["example.de".to_string()]),
