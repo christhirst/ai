@@ -96,6 +96,8 @@ message PopulateTableRequest {
   optional string octen_api_key = 21;
   // Whether to equip the research agent with Octen.ai search and extract tools (automatically true on PopulateTableOcten)
   optional bool enable_octen = 22;
+  // Ordered list of fallback LLM models to try when the primary model reaches its quota or rate limit.
+  repeated string fallback_models = 23;
 }
 
 message PopulateTableResponse {
@@ -196,6 +198,8 @@ message PopulateTableIntervalRequest {
   optional string octen_api_key = 24;
   // Whether to equip the research agent with Octen.ai search and extract tools (automatically true on PopulateTableIntervalOcten)
   optional bool enable_octen = 25;
+  // Ordered list of fallback LLM models to try when the primary model reaches its quota or rate limit.
+  repeated string fallback_models = 26;
 }
 
 message IntervalIterationResult {
@@ -265,6 +269,8 @@ message FactCheckEntriesRequest {
   optional string octen_api_key = 21;
   // Whether to equip the fact-checking agent with Octen.ai search and extract tools
   optional bool enable_octen = 22;
+  // Ordered list of fallback LLM models to try when the primary model reaches its quota or rate limit.
+  repeated string fallback_models = 23;
 }
 
 message FactCheckResult {

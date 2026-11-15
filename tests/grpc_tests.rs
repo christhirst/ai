@@ -1258,6 +1258,49 @@ async fn test_grpc_reflection_v1_and_v1alpha() {
             }
             other => panic!("Unexpected response for v1 ListServices: {:?}", other),
         }
+
+        for symbol in [
+            "table_populator.PopulateTableRequest",
+            "table_populator.PopulateTableIntervalRequest",
+            "table_populator.FactCheckEntriesRequest",
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(ReflectionReqV1 {
+                host: String::new(),
+                message_request: Some(MessageReqV1::FileContainingSymbol(symbol.to_string())),
+            })
+            .await
+            .unwrap();
+            drop(tx);
+
+            let mut resp_stream = client
+                .server_reflection_info(ReceiverStream::new(rx))
+                .await
+                .expect("v1 FileContainingSymbol call failed")
+                .into_inner();
+            let resp = resp_stream
+                .message()
+                .await
+                .expect("Stream read failed")
+                .expect("Expected v1 FileDescriptorResponse");
+            match resp.message_response {
+                Some(MessageRespV1::FileDescriptorResponse(fd_resp)) => {
+                    let has_fallback_models = fd_resp.file_descriptor_proto.iter().any(|bytes| {
+                        bytes
+                            .windows(b"fallback_models".len())
+                            .any(|w| w == b"fallback_models")
+                    });
+                    assert!(
+                        has_fallback_models,
+                        "Expected reflection descriptor for {symbol} to contain fallback_models"
+                    );
+                }
+                other => panic!(
+                    "Unexpected reflection response for FileContainingSymbol({symbol}): {:?}",
+                    other
+                ),
+            }
+        }
     }
 
     // 2. Test v1alpha Reflection
@@ -2769,6 +2812,7 @@ fn test_file_descriptor_set_contains_tool_search_and_octen_symbols() {
         "enable_octen",
         "exa_api_key",
         "enable_exa",
+        "fallback_models",
         "PopulateTableOcten",
         "PopulateTableIntervalOcten",
         "PopulateTableIntervalOctenStream",
@@ -3324,4 +3368,209 @@ async fn test_populate_table_interval_persists_when_unary_caller_cancels() {
     );
     assert_eq!(arr[0]["url"], "https://exa-news.de/berlin-cancel-2000");
     assert_eq!(arr[0]["incident_date"], "2000-04-15");
+}
+
+#[tokio::test]
+async fn test_populate_table_interval_qwen_quota_fallback_chain() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let qwen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qwen_addr = qwen_listener.local_addr().unwrap();
+
+    let call_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let counts_srv = call_counts.clone();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let qwen_server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = qwen_listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = accept_res.unwrap();
+            let req_str = read_full_http_request(&mut stream).await;
+            let body_str = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+            let req_json: serde_json::Value =
+                serde_json::from_str(body_str).expect("Expected JSON body in Qwen request");
+            let model = req_json["model"].as_str().unwrap_or_default().to_string();
+
+            {
+                let mut guard = counts_srv.lock().unwrap();
+                *guard.entry(model.clone()).or_insert(0) += 1;
+            }
+
+            let is_2003_01 = body_str.contains("2003-01");
+            let is_2003_02 = body_str.contains("2003-02");
+            let is_2003_03 = body_str.contains("2003-03");
+
+            let (status, resp_body) = match model.as_str() {
+                "qwen3.7-flash" => (
+                    "429 Too Many Requests",
+                    serde_json::json!({
+                        "error": {
+                            "code": "AllocationQuota.FreeTierOnly",
+                            "type": "AllocationQuota.FreeTierOnly",
+                            "message": "The free tier of the model qwen3.7-flash has been exhausted."
+                        },
+                        "request_id": "req-qwen37-quota"
+                    })
+                    .to_string(),
+                ),
+                "qwen3.5-flash" if is_2003_01 => {
+                    let content = serde_json::json!([{
+                        "title": "January Event",
+                        "incident_date": "2003-01-10",
+                        "model_used": "qwen3.5-flash"
+                    }])
+                    .to_string();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": "chatcmpl-jan",
+                            "object": "chat.completion",
+                            "created": 1700000201,
+                            "model": "qwen3.5-flash",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": content },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+                        })
+                        .to_string(),
+                    )
+                }
+                "qwen3.5-flash" => (
+                    "429 Too Many Requests",
+                    serde_json::json!({
+                        "error": {
+                            "code": "AllocationQuota.FreeTierOnly",
+                            "type": "AllocationQuota.FreeTierOnly",
+                            "message": "The free tier of the model qwen3.5-flash has been exhausted."
+                        },
+                        "request_id": "req-qwen35-quota"
+                    })
+                    .to_string(),
+                ),
+                "qwen-plus" if is_2003_02 || is_2003_03 => {
+                    let (title, date, id) = if is_2003_02 {
+                        ("February Event", "2003-02-14", "chatcmpl-feb")
+                    } else {
+                        ("March Event", "2003-03-21", "chatcmpl-mar")
+                    };
+                    let content = serde_json::json!([{
+                        "title": title,
+                        "incident_date": date,
+                        "model_used": "qwen-plus"
+                    }])
+                    .to_string();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": id,
+                            "object": "chat.completion",
+                            "created": 1700000202,
+                            "model": "qwen-plus",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": content },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+                        })
+                        .to_string(),
+                    )
+                }
+                other => panic!(
+                    "Unexpected model '{other}' or timeframe in request body: {body_str}"
+                ),
+            };
+
+            let http_resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let db = init_memory_db("fallback_chain_ns", "fallback_chain_db")
+        .await
+        .expect("Failed to init db");
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Qwen,
+        qwen_api_key: "mock-qwen-api-key".to_string(),
+        qwen_base_url: format!("http://{qwen_addr}/v1"),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "fallback_chain_ns".to_string(),
+            database: "fallback_chain_db".to_string(),
+            username: None,
+            password: None,
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db.clone());
+    let ddl = "DEFINE TABLE quota_events SCHEMAFULL; \
+               DEFINE FIELD title ON TABLE quota_events TYPE string; \
+               DEFINE FIELD incident_date ON TABLE quota_events TYPE string; \
+               DEFINE FIELD model_used ON TABLE quota_events TYPE string;";
+
+    let resp = service
+        .populate_table_interval(Request::new(PopulateTableIntervalRequest {
+            prompt: "Find Berlin incidents for the given month".to_string(),
+            table_name: "quota_events".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2003-01".to_string(),
+            end_date: "2003-03".to_string(),
+            define_table_sql: Some(ddl.to_string()),
+            provider: Some("qwen".to_string()),
+            model: Some("qwen3.7-flash".to_string()),
+            enable_grounding: Some(false),
+            fallback_models: vec!["qwen3.5-flash".to_string(), "qwen-plus".to_string()],
+            ..Default::default()
+        }))
+        .await
+        .expect("populate_table_interval RPC failed")
+        .into_inner();
+
+    let _ = shutdown_tx.send(());
+    qwen_server.await.unwrap();
+
+    assert!(
+        resp.success,
+        "Expected populate_table_interval to succeed across quota fallbacks: {resp:?}"
+    );
+    assert_eq!(resp.completed_iterations, 3);
+    assert_eq!(resp.failed_iterations, 0);
+    assert_eq!(resp.total_records_count, 3);
+
+    let persisted = execute_surrealql(
+        &*app_db,
+        "SELECT title, incident_date, model_used FROM quota_events ORDER BY incident_date ASC;",
+    )
+    .await
+    .expect("Failed to query persisted quota_events rows");
+    let arr = persisted
+        .as_array()
+        .expect("Expected array of persisted rows from SurrealDB");
+    assert_eq!(arr.len(), 3, "Expected 3 inserted rows, got: {persisted:?}");
+    assert_eq!(arr[0]["incident_date"], "2003-01-10");
+    assert_eq!(arr[0]["model_used"], "qwen3.5-flash");
+    assert_eq!(arr[1]["incident_date"], "2003-02-14");
+    assert_eq!(arr[1]["model_used"], "qwen-plus");
+    assert_eq!(arr[2]["incident_date"], "2003-03-21");
+    assert_eq!(arr[2]["model_used"], "qwen-plus");
+
+    let counts = call_counts.lock().unwrap();
+    assert_eq!(counts.get("qwen3.7-flash").copied().unwrap_or(0), 1);
+    assert_eq!(counts.get("qwen3.5-flash").copied().unwrap_or(0), 2);
+    assert_eq!(counts.get("qwen-plus").copied().unwrap_or(0), 2);
 }

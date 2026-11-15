@@ -4,7 +4,8 @@ use crate::db::{
     init_db_from_config, insert_dynamic_records, set_table_comment,
 };
 use crate::grpc::extractor::{
-    SearchToolsSelection, extract_table_data_with_search_tools, fact_check_record_with_search_tools,
+    SearchToolsSelection, extract_table_data_with_search_tools_and_fallback,
+    fact_check_record_with_search_tools_and_fallback,
 };
 use crate::grpc::intervals::{
     DateIntervalStep, generate_interval_steps, inject_timeframe_into_prompt, parse_flexible_date,
@@ -103,6 +104,8 @@ struct LlmStepOverrides<'a> {
     thinking_level: Option<&'a str>,
     base_url: Option<&'a str>,
     search_tools: SearchToolsSelection,
+    pub fallback_models: &'a [String],
+    pub exhausted_models: Option<&'a std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Clone)]
@@ -322,7 +325,7 @@ impl TablePopulatorServiceImpl {
             "PopulateTableInterval starting step"
         );
 
-        let records = match extract_table_data_with_search_tools(
+        let records = match extract_table_data_with_search_tools_and_fallback(
             &self.config,
             &prompt,
             table_name,
@@ -336,6 +339,8 @@ impl TablePopulatorServiceImpl {
             overrides.base_url,
             &[],
             overrides.search_tools.clone(),
+            overrides.fallback_models,
+            overrides.exhausted_models,
         )
         .await
         {
@@ -612,7 +617,7 @@ impl TablePopulatorServiceImpl {
         let record_json =
             serde_json::to_string_pretty(record).unwrap_or_else(|_| record.to_string());
 
-        let outcome = match fact_check_record_with_search_tools(
+        let outcome = match fact_check_record_with_search_tools_and_fallback(
             &self.config,
             &record_json,
             table_name,
@@ -623,6 +628,8 @@ impl TablePopulatorServiceImpl {
             overrides.thinking_level,
             overrides.base_url,
             overrides.search_tools.clone(),
+            overrides.fallback_models,
+            overrides.exhausted_models,
         )
         .await
         {
@@ -914,7 +921,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let this = self.clone();
 
         let handle = tokio::spawn(async move {
-            let records = match extract_table_data_with_search_tools(
+            let records = match extract_table_data_with_search_tools_and_fallback(
                 &this.config,
                 &effective_prompt,
                 &table_name,
@@ -928,6 +935,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 req.base_url.as_deref(),
                 &attachments,
                 search_tools,
+                &req.fallback_models,
+                None,
             )
             .await
             {
@@ -1162,6 +1171,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let this = self.clone();
 
         let handle = tokio::spawn(async move {
+            let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
             let overrides = LlmStepOverrides {
                 provider: req.provider.as_deref(),
                 model: req.model.as_deref(),
@@ -1171,6 +1181,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 thinking_level: req.thinking_level.as_deref(),
                 base_url: req.base_url.as_deref(),
                 search_tools,
+                fallback_models: &req.fallback_models,
+                exhausted_models: Some(&exhausted_models),
             };
 
             let total_steps = prepared.steps.len();
@@ -1261,6 +1273,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let this = self.clone();
 
         tokio::spawn(async move {
+            let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
             let overrides = LlmStepOverrides {
                 provider: req.provider.as_deref(),
                 model: req.model.as_deref(),
@@ -1270,6 +1283,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 thinking_level: req.thinking_level.as_deref(),
                 base_url: req.base_url.as_deref(),
                 search_tools,
+                fallback_models: &req.fallback_models,
+                exhausted_models: Some(&exhausted_models),
             };
 
             for (i, step) in prepared.steps.iter().enumerate() {
@@ -1317,6 +1332,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         );
 
         let update_db_status = req.update_db_status.unwrap_or(true);
+        let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
         let overrides = LlmStepOverrides {
             provider: req.provider.as_deref(),
             model: req.model.as_deref(),
@@ -1326,6 +1342,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             thinking_level: req.thinking_level.as_deref(),
             base_url: req.base_url.as_deref(),
             search_tools,
+            fallback_models: &req.fallback_models,
+            exhausted_models: Some(&exhausted_models),
         };
 
         let mut results = Vec::with_capacity(total_found);
@@ -1407,6 +1425,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         tokio::spawn(async move {
             let update_db_status = req.update_db_status.unwrap_or(true);
+            let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
             let overrides = LlmStepOverrides {
                 provider: req.provider.as_deref(),
                 model: req.model.as_deref(),
@@ -1416,6 +1435,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 thinking_level: req.thinking_level.as_deref(),
                 base_url: req.base_url.as_deref(),
                 search_tools,
+                fallback_models: &req.fallback_models,
+                exhausted_models: Some(&exhausted_models),
             };
 
             for (i, record) in records.iter().enumerate() {

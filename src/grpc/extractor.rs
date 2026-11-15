@@ -274,6 +274,7 @@ pub struct SearchToolsSelection {
     pub octen_api_key: Option<String>,
 }
 
+#[derive(Clone)]
 struct ResolvedSearchTools {
     exa: Option<(ExaSearchTool, ExaContentsTool)>,
     octen: Option<(OctenSearchTool, OctenExtractTool)>,
@@ -390,6 +391,72 @@ where
     }
 }
 
+fn contains_http_429(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for (idx, _) in lower.match_indices("429") {
+        let prev_is_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+        let next_is_digit = idx + 3 < bytes.len() && bytes[idx + 3].is_ascii_digit();
+        if prev_is_digit || next_is_digit {
+            continue;
+        }
+        let prefix = lower[..idx].trim_end();
+        let is_position_marker = [
+            "column", "col", "line", "char", "byte", "offset", "pos", "index", "port",
+        ]
+        .iter()
+        .any(|kw| prefix.ends_with(kw));
+        if !is_position_marker {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when an error message indicates LLM quota exhaustion, billing/tier limit,
+/// or rate limiting (e.g. HTTP 429, 402 Payment Required, DashScope `AllocationQuota.FreeTierOnly`),
+/// and `false` for ordinary syntax, validation, or JSON parse errors.
+pub fn is_quota_or_rate_limit_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if contains_http_429(&lower) {
+        return true;
+    }
+
+    const QUOTA_MARKERS: &[&str] = &[
+        "too many requests",
+        "402 payment required",
+        "allocationquota",
+        "freetieronly",
+        "free tier",
+        "quotaexhausted",
+        "quota_exhausted",
+        "quota exceeded",
+        "quota_exceeded",
+        "insufficient_quota",
+        "throttling",
+        "ratelimit",
+        "rate_limit",
+        "rate limit",
+        "requestratelimit",
+        "tokensratelimit",
+        "limit_requests",
+        "limit_tokens",
+        "arrearage",
+        "modelnotopen",
+        "accessdenied.unpurchased",
+        "resource_exhausted",
+        "resourceexhausted",
+        "billing_not_active",
+        "exceeded your current quota",
+        "reached its quota",
+        "quota has been exhausted",
+        "overloaded",
+        "server_overloaded",
+        "capacity",
+    ];
+
+    QUOTA_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_llm_agent_prompt(
     config: &AppConfig,
@@ -411,7 +478,7 @@ async fn execute_llm_agent_prompt(
     let octen_enabled = search_tools.octen.is_some();
     let temp = temperature_override.or(config.temperature);
 
-    match provider {
+    let raw_response = match provider {
         ModelProvider::Gemini => {
             if !model.contains("gemini-3") {
                 return Err(format!(
@@ -465,7 +532,7 @@ async fn execute_llm_agent_prompt(
                 "{log_prefix}: requesting Gemini agent"
             );
 
-            dispatch_agent_prompt(&agent, effective_prompt, attachments).await
+            dispatch_agent_prompt(&agent, effective_prompt, attachments).await?
         }
         ModelProvider::Qwen => {
             if config.qwen_api_key.trim().is_empty() {
@@ -511,7 +578,7 @@ async fn execute_llm_agent_prompt(
                 "{log_prefix}: requesting Qwen agent"
             );
 
-            dispatch_agent_prompt(&agent, effective_prompt, attachments).await
+            dispatch_agent_prompt(&agent, effective_prompt, attachments).await?
         }
         ModelProvider::Local1 | ModelProvider::Local2 => {
             let (effective_base_url, api_key) =
@@ -543,9 +610,130 @@ async fn execute_llm_agent_prompt(
                 "{log_prefix}: requesting local agent"
             );
 
-            dispatch_agent_prompt(&agent, effective_prompt, attachments).await
+            dispatch_agent_prompt(&agent, effective_prompt, attachments).await?
+        }
+    };
+
+    let trimmed = raw_response.trim();
+    if !trimmed.starts_with('[')
+        && !trimmed.starts_with('{')
+        && !trimmed.contains("```")
+        && is_quota_or_rate_limit_error(&raw_response)
+    {
+        return Err(format!("LLM returned quota/rate-limit error in body: {raw_response}").into());
+    }
+
+    Ok(raw_response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_llm_agent_prompt_with_fallbacks(
+    config: &AppConfig,
+    provider: ModelProvider,
+    candidate_models: &[String],
+    system_instructions: &str,
+    effective_prompt: &str,
+    attachments: &[DocumentAttachment],
+    temperature_override: Option<f64>,
+    enable_grounding: bool,
+    thinking_level_override: Option<&str>,
+    base_url_override: Option<&str>,
+    search_tools: ResolvedSearchTools,
+    table_name: &str,
+    log_prefix: &str,
+    exhausted_models: Option<&std::sync::Mutex<std::collections::HashSet<String>>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let exhausted_snapshot: std::collections::HashSet<String> = exhausted_models
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut ordered_candidates = Vec::with_capacity(candidate_models.len());
+    let mut deferred_exhausted = Vec::new();
+    for model in candidate_models {
+        if exhausted_snapshot.contains(model) {
+            deferred_exhausted.push(model.clone());
+        } else {
+            ordered_candidates.push(model.clone());
         }
     }
+    ordered_candidates.extend(deferred_exhausted);
+
+    if ordered_candidates.is_empty() {
+        return Err("No candidate LLM models configured".into());
+    }
+
+    for (idx, candidate_model) in ordered_candidates.iter().enumerate() {
+        let attempt_res = execute_llm_agent_prompt(
+            config,
+            provider,
+            candidate_model,
+            system_instructions,
+            effective_prompt,
+            attachments,
+            temperature_override,
+            enable_grounding,
+            thinking_level_override,
+            base_url_override,
+            search_tools.clone(),
+            table_name,
+            log_prefix,
+        )
+        .await;
+
+        match attempt_res {
+            Ok(raw) => {
+                if idx > 0 {
+                    tracing::info!(
+                        provider = %provider,
+                        model = %candidate_model,
+                        table = %table_name,
+                        attempt = idx + 1,
+                        total_models = ordered_candidates.len(),
+                        "{log_prefix}: fallback model succeeded"
+                    );
+                }
+                return Ok(raw);
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let is_quota = is_quota_or_rate_limit_error(&err_str);
+                if is_quota {
+                    if let Some(mutex) = exhausted_models
+                        && let Ok(mut guard) = mutex.lock()
+                    {
+                        guard.insert(candidate_model.clone());
+                    }
+
+                    if idx + 1 < ordered_candidates.len() {
+                        let next_model = &ordered_candidates[idx + 1];
+                        tracing::warn!(
+                            provider = %provider,
+                            table = %table_name,
+                            exhausted_model = %candidate_model,
+                            next_model = %next_model,
+                            attempt = idx + 1,
+                            total_models = ordered_candidates.len(),
+                            error = %err_str,
+                            "{log_prefix}: model reached quota or rate limit; trying fallback model"
+                        );
+                        continue;
+                    }
+                }
+
+                if idx > 0 {
+                    return Err(format!(
+                        "{err_str} (tried models: {})",
+                        ordered_candidates[..=idx].join(" -> ")
+                    )
+                    .into());
+                }
+                return Err(err_str.into());
+            }
+        }
+    }
+
+    unreachable!("ordered_candidates is guaranteed non-empty")
 }
 
 /// Extracts structured data from Gemini / Qwen / Local1 / Local2 conforming to the given table schema.
@@ -640,7 +828,49 @@ pub async fn extract_table_data_with_search_tools(
     attachments: &[DocumentAttachment],
     search_tools_selection: SearchToolsSelection,
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
-    let (provider, model) = resolve_provider_and_model(config, provider_override, model_override)?;
+    extract_table_data_with_search_tools_and_fallback(
+        config,
+        prompt,
+        table_name,
+        fields,
+        provider_override,
+        model_override,
+        temperature_override,
+        preamble_override,
+        enable_grounding,
+        thinking_level_override,
+        base_url_override,
+        attachments,
+        search_tools_selection,
+        &[],
+        None,
+    )
+    .await
+}
+
+/// Extracts structured data from Gemini / Qwen / Local1 / Local2 with configurable external
+/// search tools and ordered fallback models when quota or rate limits are encountered.
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_table_data_with_search_tools_and_fallback(
+    config: &AppConfig,
+    prompt: &str,
+    table_name: &str,
+    fields: &[String],
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    temperature_override: Option<f64>,
+    preamble_override: Option<&str>,
+    enable_grounding: bool,
+    thinking_level_override: Option<&str>,
+    base_url_override: Option<&str>,
+    attachments: &[DocumentAttachment],
+    search_tools_selection: SearchToolsSelection,
+    fallback_models: &[String],
+    exhausted_models: Option<&std::sync::Mutex<std::collections::HashSet<String>>>,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let (provider, primary_model) =
+        resolve_provider_and_model(config, provider_override, model_override)?;
+    let candidate_models = config.resolve_model_chain(provider, &primary_model, fallback_models);
     let search_tools = resolve_search_tool_instances(config, &search_tools_selection)?;
 
     let effective_prompt = build_effective_prompt_with_text_attachments(prompt, attachments);
@@ -672,10 +902,10 @@ pub async fn extract_table_data_with_search_tools(
         5. If no records or incidents are found matching the criteria for the specified timeframe, return an empty JSON array: `[]`. Do NOT return empty text or any conversational explanation."
     );
 
-    let raw_response = execute_llm_agent_prompt(
+    let raw_response = execute_llm_agent_prompt_with_fallbacks(
         config,
         provider,
-        &model,
+        &candidate_models,
         &system_instructions,
         &effective_prompt,
         attachments,
@@ -686,6 +916,7 @@ pub async fn extract_table_data_with_search_tools(
         search_tools,
         table_name,
         "PopulateTable-Agent",
+        exhausted_models,
     )
     .await?;
 
@@ -1000,7 +1231,43 @@ pub async fn fact_check_record_with_search_tools(
     base_url_override: Option<&str>,
     search_tools_selection: SearchToolsSelection,
 ) -> Result<FactCheckOutcome, Box<dyn std::error::Error>> {
-    let (provider, model) = resolve_provider_and_model(config, provider_override, model_override)?;
+    fact_check_record_with_search_tools_and_fallback(
+        config,
+        record_json,
+        table_name,
+        provider_override,
+        model_override,
+        temperature_override,
+        preamble_override,
+        thinking_level_override,
+        base_url_override,
+        search_tools_selection,
+        &[],
+        None,
+    )
+    .await
+}
+
+/// Fact-checks a single database record using configurable external search tools
+/// and ordered fallback models when quota or rate limits are encountered.
+#[allow(clippy::too_many_arguments)]
+pub async fn fact_check_record_with_search_tools_and_fallback(
+    config: &AppConfig,
+    record_json: &str,
+    table_name: &str,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    temperature_override: Option<f64>,
+    preamble_override: Option<&str>,
+    thinking_level_override: Option<&str>,
+    base_url_override: Option<&str>,
+    search_tools_selection: SearchToolsSelection,
+    fallback_models: &[String],
+    exhausted_models: Option<&std::sync::Mutex<std::collections::HashSet<String>>>,
+) -> Result<FactCheckOutcome, Box<dyn std::error::Error>> {
+    let (provider, primary_model) =
+        resolve_provider_and_model(config, provider_override, model_override)?;
+    let candidate_models = config.resolve_model_chain(provider, &primary_model, fallback_models);
     let search_tools = resolve_search_tool_instances(config, &search_tools_selection)?;
 
     let base_preamble = preamble_override
@@ -1047,10 +1314,10 @@ pub async fn fact_check_record_with_search_tools(
         Return ONLY the requested JSON object."
     );
 
-    let raw_response = execute_llm_agent_prompt(
+    let raw_response = execute_llm_agent_prompt_with_fallbacks(
         config,
         provider,
-        &model,
+        &candidate_models,
         &system_instructions,
         &prompt,
         &[],
@@ -1061,6 +1328,7 @@ pub async fn fact_check_record_with_search_tools(
         search_tools,
         table_name,
         "FactCheck-Agent",
+        exhausted_models,
     )
     .await?;
 
@@ -1105,4 +1373,72 @@ pub async fn fact_check_record_with_search_tools(
         explanation,
         sources,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_quota_or_rate_limit_error;
+
+    #[test]
+    fn test_is_quota_or_rate_limit_error_true_cases() {
+        let positive_cases = [
+            "Invalid status code 429 Too Many Requests with message: rate limit reached",
+            "HTTP 429 error from upstream",
+            "402 Payment Required",
+            r#"{"error":{"code":"AllocationQuota.FreeTierOnly","message":"You have exhausted your free tier allowance"}}"#,
+            "Free tier quota reached for this model",
+            "QuotaExhausted: please upgrade plan",
+            "error code: quota_exhausted",
+            "Quota exceeded for today",
+            "quota_exceeded",
+            "insufficient_quota: You exceeded your current quota, please check your plan and billing details.",
+            "Throttling.RateQuota: Request rate limit exceeded",
+            "RateLimit error",
+            "rate_limit_reached",
+            "RequestRateLimit exceeded",
+            "TokensRateLimit exceeded",
+            "limit_requests reached",
+            "limit_tokens reached",
+            "Arrearage: account has overdue balance",
+            "ModelNotOpen for current workspace",
+            "AccessDenied.Unpurchased: model access not purchased",
+            "RESOURCE_EXHAUSTED: Gemini API quota exhausted",
+            "ResourceExhausted from backend",
+            "billing_not_active",
+            "You have reached its quota for this billing cycle",
+            "The quota has been exhausted",
+            "Model is currently overloaded, try again later",
+            "server_overloaded",
+            "Insufficient capacity available",
+        ];
+
+        for msg in positive_cases {
+            assert!(
+                is_quota_or_rate_limit_error(msg),
+                "Expected quota/rate-limit detection for: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_quota_or_rate_limit_error_false_cases() {
+        let negative_cases = [
+            "Failed to parse JSON: expected value at line 1 column 1",
+            "Failed to parse JSON: EOF while parsing a string at line 1 column 429",
+            "Unsupported model 'gemini-2.5-flash': only Gemini 3+ models are supported",
+            "Invalid thinking_level 'extreme': allowed values are 'minimal', 'low', 'medium', 'high'.",
+            "Gemini API key is not configured.",
+            "400 Bad Request: invalid schema field",
+            "401 Unauthorized: invalid API key",
+            "Connection refused (os error 111)",
+            "Order ID 14290 failed validation",
+        ];
+
+        for msg in negative_cases {
+            assert!(
+                !is_quota_or_rate_limit_error(msg),
+                "Did NOT expect quota/rate-limit detection for: {msg}"
+            );
+        }
+    }
 }

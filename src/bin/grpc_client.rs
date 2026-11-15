@@ -77,6 +77,14 @@ struct Cli {
     #[arg(short = 'm', long)]
     model: Option<String>,
 
+    /// Ordered fallback LLM models to try when the primary model hits quota/rate limit (comma-separated or repeated)
+    #[arg(
+        long = "fallback-models",
+        visible_aliases = ["fallback-model", "fall-back-models"],
+        value_delimiter = ','
+    )]
+    pub fallback_models: Vec<String>,
+
     /// Optional fields to omit from model schema and DB payload (e.g. -O status -O crime_id)
     #[arg(short = 'O', long = "omit-field")]
     omit_fields: Vec<String>,
@@ -311,6 +319,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if use_octen {
             println!("Octen.ai Research Tools: ENABLED");
         }
+        let fallback_models = AppConfig::parse_model_list(&cli.fallback_models);
+        if !fallback_models.is_empty() {
+            println!("Fallback Models: {:?}", fallback_models);
+        }
 
         let req = PopulateTableIntervalRequest {
             prompt,
@@ -338,6 +350,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tool_search_api_key: cli.tool_search_api_key.clone(),
             octen_api_key: cli.octen_api_key.clone(),
             enable_octen: if use_octen { Some(true) } else { None },
+            fallback_models,
         };
 
         let resp = if has_tool_search {
@@ -434,6 +447,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if use_octen {
         println!("Octen.ai Research Tools: ENABLED");
     }
+    let fallback_models = AppConfig::parse_model_list(&cli.fallback_models);
+    if !fallback_models.is_empty() {
+        println!("Fallback Models: {:?}", fallback_models);
+    }
 
     let req = PopulateTableRequest {
         prompt,
@@ -458,6 +475,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tool_search_api_key: cli.tool_search_api_key,
         octen_api_key: cli.octen_api_key,
         enable_octen: if use_octen { Some(true) } else { None },
+        fallback_models,
     };
 
     let resp = if has_tool_search {
@@ -478,4 +496,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nInserted Records Data:\n{}", resp.data_json);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec!["grpc_client", "--table", "events", "--prompt", "extract"];
+        args.extend_from_slice(extra);
+        args
+    }
+
+    #[test]
+    fn test_cli_parses_fallback_models_comma_and_repeated() {
+        let cli = Cli::try_parse_from(base_args(&[
+            "--fallback-models",
+            "qwen3.5-flash,qwen-plus",
+            "--fallback-model",
+            "qwen-turbo",
+        ]))
+        .expect("Failed to parse --fallback-models flags");
+
+        assert_eq!(
+            AppConfig::parse_model_list(&cli.fallback_models),
+            vec!["qwen3.5-flash", "qwen-plus", "qwen-turbo"]
+        );
+    }
+
+    #[test]
+    fn test_cli_parses_fall_back_models_alias() {
+        let cli = Cli::try_parse_from(base_args(&[
+            "--fall-back-models",
+            "qwen3.5-flash, qwen-plus",
+        ]))
+        .expect("Failed to parse --fall-back-models alias");
+
+        assert_eq!(
+            AppConfig::parse_model_list(&cli.fallback_models),
+            vec!["qwen3.5-flash", "qwen-plus"]
+        );
+    }
 }

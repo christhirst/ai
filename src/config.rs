@@ -319,6 +319,143 @@ pub use crate::vault::{
     default_vault_enabled, default_vault_kv_version, default_vault_mount, default_vault_path,
 };
 
+fn parse_single_model_list_item(
+    raw: &str,
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        for item in arr {
+            parse_single_model_list_item(&item, out, seen);
+        }
+        return;
+    }
+
+    let unwrapped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    for part in unwrapped.split(',') {
+        let cleaned = part
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim();
+        if !cleaned.is_empty() && seen.insert(cleaned.to_string()) {
+            out.push(cleaned.to_string());
+        }
+    }
+}
+
+/// Serde deserializer supporting both TOML/JSON arrays of model names and comma-separated / JSON-array strings.
+pub fn deserialize_model_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ModelListVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ModelListVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a comma-separated string or a list of model names")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(AppConfig::parse_model_list(&[value]))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(AppConfig::parse_model_list(&[value]))
+        }
+
+        fn visit_seq<S>(self, mut seq: S) -> Result<Self::Value, S::Error>
+        where
+            S: serde::de::SeqAccess<'de>,
+        {
+            let mut items = Vec::new();
+            while let Some(elem) = seq.next_element::<String>()? {
+                items.push(elem);
+            }
+            Ok(AppConfig::parse_model_list(&items))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    deserializer.deserialize_any(ModelListVisitor)
+}
+
+/// Serde deserializer for optional model lists supporting both arrays and comma-separated strings.
+pub fn deserialize_option_model_list<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptionModelListVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptionModelListVisitor {
+        type Value = Option<Vec<String>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an optional comma-separated string or list of model names")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserialize_model_list(deserializer).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptionModelListVisitor)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
 pub struct LocalLlmConfig {
     #[serde(default, alias = "url")]
@@ -327,6 +464,12 @@ pub struct LocalLlmConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(
+        default,
+        alias = "fall_back_models",
+        deserialize_with = "deserialize_option_model_list"
+    )]
+    pub fallback_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -337,6 +480,12 @@ pub struct QwenConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(
+        default,
+        alias = "fall_back_models",
+        deserialize_with = "deserialize_option_model_list"
+    )]
+    pub fallback_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -392,6 +541,13 @@ pub struct AppConfig {
     pub model: String,
     #[serde(default = "default_qwen_model", alias = "dashscope_model")]
     pub qwen_model: String,
+    #[serde(
+        default,
+        alias = "fall_back_models",
+        alias = "qwen_fallback_models",
+        deserialize_with = "deserialize_model_list"
+    )]
+    pub fallback_models: Vec<String>,
     #[serde(default)]
     pub qwen: Option<QwenConfig>,
     #[serde(default)]
@@ -469,6 +625,7 @@ impl Default for AppConfig {
             qwen_base_url: default_qwen_base_url(),
             model: default_model(),
             qwen_model: default_qwen_model(),
+            fallback_models: Vec::new(),
             qwen: None,
             tool_search: None,
             exa_api_key: String::new(),
@@ -546,6 +703,103 @@ fn resolve_optional_base_url(
 }
 
 impl AppConfig {
+    /// Splits, trims, strips optional brackets/quotes, filters empty entries,
+    /// and deduplicates a list of model names while preserving order.
+    pub fn parse_model_list<S: AsRef<str>>(raw_items: &[S]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in raw_items {
+            parse_single_model_list_item(item.as_ref(), &mut out, &mut seen);
+        }
+        out
+    }
+
+    /// Resolves the ordered fallback model list for `provider`, preferring non-empty
+    /// per-request `override_models`, then provider-specific config (`[local1]`, `[local2]`,
+    /// or `[qwen]`), and falling back to top-level `fallback_models`.
+    pub fn resolve_fallback_models(
+        &self,
+        provider: ModelProvider,
+        override_models: &[String],
+    ) -> Vec<String> {
+        let parsed_override = Self::parse_model_list(override_models);
+        if !parsed_override.is_empty() {
+            return parsed_override;
+        }
+
+        match provider {
+            ModelProvider::Local1 => {
+                if let Some(list) = self
+                    .local1
+                    .as_ref()
+                    .and_then(|c| c.fallback_models.as_deref())
+                {
+                    let parsed = Self::parse_model_list(list);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+            ModelProvider::Local2 => {
+                if let Some(list) = self
+                    .local2
+                    .as_ref()
+                    .and_then(|c| c.fallback_models.as_deref())
+                {
+                    let parsed = Self::parse_model_list(list);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+            ModelProvider::Qwen => {
+                let top = Self::parse_model_list(&self.fallback_models);
+                if !top.is_empty() {
+                    return top;
+                }
+                if let Some(list) = self
+                    .qwen
+                    .as_ref()
+                    .and_then(|q| q.fallback_models.as_deref())
+                {
+                    let parsed = Self::parse_model_list(list);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+                return Vec::new();
+            }
+            ModelProvider::Gemini => {}
+        }
+
+        Self::parse_model_list(&self.fallback_models)
+    }
+
+    /// Resolves the full deduplicated model try-chain starting with `primary_model`
+    /// followed by the configured/overridden fallback models in order.
+    pub fn resolve_model_chain(
+        &self,
+        provider: ModelProvider,
+        primary_model: &str,
+        override_models: &[String],
+    ) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        let primary = primary_model.trim();
+        if !primary.is_empty() && seen.insert(primary.to_string()) {
+            chain.push(primary.to_string());
+        }
+
+        for model in self.resolve_fallback_models(provider, override_models) {
+            if seen.insert(model.clone()) {
+                chain.push(model);
+            }
+        }
+
+        chain
+    }
+
     /// Resolves an S3 storage configuration by connection name.
     /// If connection_name is None or empty:
     /// 1. Tries "default"
@@ -670,6 +924,15 @@ impl AppConfig {
     }
 
     pub fn load_from_config() -> Result<Self, ConfigError> {
+        let env_map: config::Map<String, String> = std::env::vars()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "FALLBACK_MODELS" | "FALL_BACK_MODELS" | "QWEN_FALLBACK_MODELS"
+                )
+            })
+            .collect();
+
         let builder = Config::builder()
             .set_default("provider", "gemini")?
             .set_default("gemini_api_key", "")?
@@ -700,7 +963,7 @@ impl AppConfig {
             .add_source(File::with_name("config/config").required(false))
             .add_source(File::with_name("config").required(false))
             .add_source(Environment::with_prefix("APP").separator("_"))
-            .add_source(Environment::default());
+            .add_source(Environment::default().source(Some(env_map)));
 
         let mut config: AppConfig = builder.build()?.try_deserialize()?;
 
@@ -720,6 +983,14 @@ impl AppConfig {
                 && !qm.trim().is_empty()
             {
                 config.qwen_model = qm.trim().to_string();
+            }
+            if config.fallback_models.is_empty()
+                && let Some(ref qwen_fallbacks) = qwen.fallback_models
+            {
+                let parsed = Self::parse_model_list(qwen_fallbacks);
+                if !parsed.is_empty() {
+                    config.fallback_models = parsed;
+                }
             }
         }
 
@@ -761,6 +1032,16 @@ impl AppConfig {
 
         if let Some(qm) = first_trimmed_env(&["QWEN_MODEL", "APP_QWEN_MODEL"]) {
             config.qwen_model = qm;
+        }
+
+        if let Some(raw_fallbacks) = first_trimmed_env(&[
+            "FALLBACK_MODELS",
+            "FALL_BACK_MODELS",
+            "QWEN_FALLBACK_MODELS",
+            "APP_FALLBACK_MODELS",
+            "APP_QWEN_FALLBACK_MODELS",
+        ]) {
+            config.fallback_models = Self::parse_model_list(&[raw_fallbacks]);
         }
 
         // If [exa] table was configured in TOML, apply non-empty values
@@ -1162,9 +1443,35 @@ impl AppConfig {
             count += 1;
         }
 
+        let extract_model_list_val = |val: &serde_json::Value| -> Option<Vec<String>> {
+            let parsed = match val {
+                serde_json::Value::String(s) => Self::parse_model_list(&[s]),
+                serde_json::Value::Array(arr) => {
+                    let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                    Self::parse_model_list(&items)
+                }
+                _ => Vec::new(),
+            };
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        };
+
         if let Some(url) = extract_str(&self.vault.keys.qwen_base_url) {
             self.qwen_base_url = url.trim().trim_end_matches('/').to_string();
             count += 1;
+        }
+
+        for key in &self.vault.keys.fallback_models {
+            if let Some(val) = secret_map.get(key)
+                && let Some(models) = extract_model_list_val(val)
+            {
+                self.fallback_models = models;
+                count += 1;
+                break;
+            }
         }
 
         let apply_nested_search_provider = |obj: &serde_json::Map<String, serde_json::Value>,
@@ -1479,6 +1786,23 @@ impl AppConfig {
             if let Some(url) = extract_nested(&self.vault.keys.qwen_base_url) {
                 self.qwen_base_url = url.trim().trim_end_matches('/').to_string();
                 count += 1;
+            }
+            for key in &self.vault.keys.fallback_models {
+                let bare_key = key
+                    .strip_prefix("qwen_")
+                    .or_else(|| key.strip_prefix("QWEN_"))
+                    .unwrap_or(key.as_str());
+                if let Some(val) = qwen_val.get(key).or_else(|| qwen_val.get(bare_key))
+                    && let Some(models) = extract_model_list_val(val)
+                {
+                    let qwen_entry = self.qwen.get_or_insert_with(Default::default);
+                    qwen_entry.fallback_models = Some(models.clone());
+                    if self.fallback_models.is_empty() {
+                        self.fallback_models = models;
+                    }
+                    count += 1;
+                    break;
+                }
             }
         }
 
@@ -2303,6 +2627,230 @@ base_url = "https://api.octen.ai/"
         assert_eq!(
             config_vault.resolve_octen_base_url(),
             "https://custom.octen.internal"
+        );
+    }
+
+    #[test]
+    fn test_deserialize_fallback_models_and_aliases() {
+        // 1. Top-level TOML array
+        let toml_arr = r#"
+provider = "qwen"
+fallback_models = ["qwen3.5-plus", "qwen3.5-flash", "qwen-turbo"]
+"#;
+        let cfg1: AppConfig = Config::builder()
+            .add_source(File::from_str(toml_arr, FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            cfg1.fallback_models,
+            vec!["qwen3.5-plus", "qwen3.5-flash", "qwen-turbo"]
+        );
+
+        // 2. Top-level fall_back_models alias as comma-separated string with whitespace and quotes
+        let toml_alias_str = r#"
+fall_back_models = " qwen3.5-plus , \"qwen-plus\", 'qwen-turbo', , qwen3.5-plus "
+"#;
+        let cfg2: AppConfig = Config::builder()
+            .add_source(File::from_str(toml_alias_str, FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            cfg2.fallback_models,
+            vec!["qwen3.5-plus", "qwen-plus", "qwen-turbo"]
+        );
+
+        // 3. [qwen].fallback_models and [local1].fall_back_models
+        let toml_nested = r#"
+provider = "qwen"
+
+[qwen]
+model = "qwen3.7-flash"
+fallback_models = ["qwen3.5-flash", "qwen-plus"]
+
+[local1]
+base_url = "http://localhost:8000/v1"
+model = "llama-primary"
+fall_back_models = "llama-backup-1, llama-backup-2"
+"#;
+        let cfg3: AppConfig = Config::builder()
+            .add_source(File::from_str(toml_nested, FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            cfg3.qwen.as_ref().and_then(|q| q.fallback_models.as_ref()),
+            Some(&vec!["qwen3.5-flash".to_string(), "qwen-plus".to_string()])
+        );
+        assert_eq!(
+            cfg3.local1
+                .as_ref()
+                .and_then(|l| l.fallback_models.as_ref()),
+            Some(&vec![
+                "llama-backup-1".to_string(),
+                "llama-backup-2".to_string()
+            ])
+        );
+
+        // 4. qwen_fallback_models alias with bracketed JSON-array string
+        let toml_qwen_alias = r#"
+qwen_fallback_models = '["qwen3.5-plus", "qwen-turbo"]'
+"#;
+        let cfg4: AppConfig = Config::builder()
+            .add_source(File::from_str(toml_qwen_alias, FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(cfg4.fallback_models, vec!["qwen3.5-plus", "qwen-turbo"]);
+    }
+
+    #[test]
+    fn test_parse_model_list_and_resolve_model_chain() {
+        let parsed = AppConfig::parse_model_list(&[
+            " [\"qwen3.7-flash\", \"qwen3.5-flash\"] ",
+            "qwen3.5-flash, qwen-plus, , 'qwen-turbo'",
+            "",
+        ]);
+        assert_eq!(
+            parsed,
+            vec!["qwen3.7-flash", "qwen3.5-flash", "qwen-plus", "qwen-turbo"]
+        );
+
+        let config = AppConfig {
+            provider: ModelProvider::Qwen,
+            model: "gemini-3.5-flash-lite".to_string(),
+            qwen_model: "qwen3.7-flash".to_string(),
+            fallback_models: vec!["qwen3.7-flash".to_string(), "qwen3.5-flash".to_string()],
+            qwen: Some(QwenConfig {
+                fallback_models: Some(vec!["qwen-turbo".to_string()]),
+                ..Default::default()
+            }),
+            local1: Some(LocalLlmConfig {
+                fallback_models: Some(vec!["local1-fb".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Top-level fallback_models deduplicated with primary
+        assert_eq!(
+            config.resolve_model_chain(ModelProvider::Qwen, "qwen3.7-flash", &[]),
+            vec!["qwen3.7-flash", "qwen3.5-flash"]
+        );
+
+        // Provider-specific [local1] overrides top-level fallback_models
+        assert_eq!(
+            config.resolve_model_chain(ModelProvider::Local1, "local1-main", &[]),
+            vec!["local1-main", "local1-fb"]
+        );
+
+        // Per-request override takes precedence over both top-level and provider-specific config
+        let overrides = vec![
+            "qwen-plus, qwen3.7-flash".to_string(),
+            "qwen-max".to_string(),
+        ];
+        assert_eq!(
+            config.resolve_fallback_models(ModelProvider::Qwen, &overrides),
+            vec!["qwen-plus", "qwen3.7-flash", "qwen-max"]
+        );
+        assert_eq!(
+            config.resolve_model_chain(ModelProvider::Qwen, "qwen3.7-flash", &overrides),
+            vec!["qwen3.7-flash", "qwen-plus", "qwen-max"]
+        );
+
+        // Empty top-level falls back to [qwen].fallback_models
+        let mut qwen_only_cfg = config.clone();
+        qwen_only_cfg.fallback_models.clear();
+        assert_eq!(
+            qwen_only_cfg.resolve_model_chain(ModelProvider::Qwen, "qwen3.7-flash", &[]),
+            vec!["qwen3.7-flash", "qwen-turbo"]
+        );
+    }
+
+    #[test]
+    fn test_load_from_config_fallback_models_env_overrides() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                unsafe {
+                    for k in [
+                        "FALLBACK_MODELS",
+                        "FALL_BACK_MODELS",
+                        "QWEN_FALLBACK_MODELS",
+                        "APP_FALLBACK_MODELS",
+                        "APP_QWEN_FALLBACK_MODELS",
+                    ] {
+                        std::env::remove_var(k);
+                    }
+                }
+            }
+        }
+        let _reset = EnvReset;
+
+        unsafe {
+            std::env::set_var("FALLBACK_MODELS", "[\"qwen3.5-plus\", \"qwen-turbo\"]");
+        }
+        let cfg = AppConfig::load_from_config().unwrap();
+        assert_eq!(cfg.fallback_models, vec!["qwen3.5-plus", "qwen-turbo"]);
+
+        unsafe {
+            std::env::remove_var("FALLBACK_MODELS");
+            std::env::set_var("QWEN_FALLBACK_MODELS", "qwen3.5-plus,qwen-plus");
+        }
+        let cfg_qwen = AppConfig::load_from_config().unwrap();
+        assert_eq!(cfg_qwen.fallback_models, vec!["qwen3.5-plus", "qwen-plus"]);
+
+        unsafe {
+            std::env::remove_var("QWEN_FALLBACK_MODELS");
+            std::env::set_var("FALL_BACK_MODELS", "qwen-plus,qwen-turbo");
+        }
+        let cfg_alias = AppConfig::load_from_config().unwrap();
+        assert_eq!(cfg_alias.fallback_models, vec!["qwen-plus", "qwen-turbo"]);
+
+        unsafe {
+            std::env::remove_var("FALL_BACK_MODELS");
+            std::env::set_var("APP_QWEN_FALLBACK_MODELS", "qwen3.5-flash, qwen-plus");
+        }
+        let cfg2 = AppConfig::load_from_config().unwrap();
+        assert_eq!(cfg2.fallback_models, vec!["qwen3.5-flash", "qwen-plus"]);
+    }
+
+    #[test]
+    fn test_apply_secret_data_extracts_fallback_models() {
+        let mut config = AppConfig::default();
+        let secret_json = serde_json::json!({
+            "fall_back_models": "qwen3.5-plus, qwen-turbo"
+        });
+        let count = config.apply_secret_data(secret_json.as_object().unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(config.fallback_models, vec!["qwen3.5-plus", "qwen-turbo"]);
+
+        let mut config_nested = AppConfig::default();
+        let nested_json = serde_json::json!({
+            "qwen": {
+                "fallback_models": ["qwen3.5-flash", "qwen-plus"]
+            }
+        });
+        let count_nested = config_nested.apply_secret_data(nested_json.as_object().unwrap());
+        assert_eq!(count_nested, 1);
+        assert_eq!(
+            config_nested.fallback_models,
+            vec!["qwen3.5-flash", "qwen-plus"]
+        );
+        assert_eq!(
+            config_nested
+                .qwen
+                .as_ref()
+                .and_then(|q| q.fallback_models.as_ref()),
+            Some(&vec!["qwen3.5-flash".to_string(), "qwen-plus".to_string()])
         );
     }
 }

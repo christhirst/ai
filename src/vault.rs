@@ -108,6 +108,13 @@ pub struct VaultKeysConfig {
     )]
     pub qwen_base_url: Vec<String>,
     #[serde(
+        default = "default_fallback_models_keys",
+        alias = "fall_back_models",
+        alias = "qwen_fallback_models",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub fallback_models: Vec<String>,
+    #[serde(
         default = "default_exa_api_key_keys",
         alias = "exa_key",
         alias = "exa",
@@ -182,6 +189,7 @@ impl Default for VaultKeysConfig {
             gemini_api_key: default_gemini_api_key_keys(),
             qwen_api_key: default_qwen_api_key_keys(),
             qwen_base_url: default_qwen_base_url_keys(),
+            fallback_models: default_fallback_models_keys(),
             exa_api_key: default_exa_api_key_keys(),
             octen_api_key: default_octen_api_key_keys(),
             ai_db_password: default_db_password_keys(),
@@ -220,6 +228,17 @@ pub fn default_qwen_base_url_keys() -> Vec<String> {
         "dashscope_url".to_string(),
         "QWEN_BASE_URL".to_string(),
         "DASHSCOPE_BASE_URL".to_string(),
+    ]
+}
+
+pub fn default_fallback_models_keys() -> Vec<String> {
+    vec![
+        "fallback_models".to_string(),
+        "fall_back_models".to_string(),
+        "qwen_fallback_models".to_string(),
+        "FALLBACK_MODELS".to_string(),
+        "FALL_BACK_MODELS".to_string(),
+        "QWEN_FALLBACK_MODELS".to_string(),
     ]
 }
 
@@ -850,8 +869,30 @@ mod tests {
         // Default fields should be populated
         assert_eq!(keys.qwen_api_key, default_qwen_api_key_keys());
         assert_eq!(keys.qwen_base_url, default_qwen_base_url_keys());
+        assert_eq!(keys.fallback_models, default_fallback_models_keys());
         assert_eq!(keys.octen_api_key, default_octen_api_key_keys());
         assert_eq!(keys.ai_db_username, default_db_username_keys());
+    }
+
+    #[test]
+    fn test_deserialize_vault_keys_fallback_models_override() {
+        let json_str = r#"{
+            "fall_back_models": "CUSTOM_FALLBACK_CHAIN"
+        }"#;
+        let keys: VaultKeysConfig = serde_json::from_str(json_str).unwrap();
+        assert_eq!(
+            keys.fallback_models,
+            vec!["CUSTOM_FALLBACK_CHAIN".to_string()]
+        );
+
+        let json_arr = r#"{
+            "qwen_fallback_models": ["CUSTOM_FB_1", "CUSTOM_FB_2"]
+        }"#;
+        let keys2: VaultKeysConfig = serde_json::from_str(json_arr).unwrap();
+        assert_eq!(
+            keys2.fallback_models,
+            vec!["CUSTOM_FB_1".to_string(), "CUSTOM_FB_2".to_string()]
+        );
     }
 
     #[test]
