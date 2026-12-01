@@ -7,8 +7,10 @@ pub mod prompt_typed;
 pub mod vault;
 
 pub use agents::{
-    AgentError, AgentRunOptions, AgentRunOutcome, ExhaustedModelTracker, FactCheckOutcome,
-    FactCheckerAgent, SearchToolsSelection, TableExtractorAgent,
+    AgentError, AgentRole, AgentRunOptions, AgentRunOutcome, ExhaustedModelTracker,
+    FactCheckOutcome, FactCheckerAgent, ManagerAgent, ManagerConfig, ManagerRunResult,
+    RoleExecutionRecord, RoleExecutor, RoleRegistry, RoleSpec, RoleTaskRequest,
+    SearchToolsSelection, TableExtractorAgent,
 };
 pub use config::{
     AppConfig, DatabaseConfig, ExecutionVariant, GrpcConfig, ModelProvider, PromptConfig,

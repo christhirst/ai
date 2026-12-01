@@ -1,6 +1,7 @@
 pub mod error;
 pub mod extractor;
 pub mod fact_checker;
+pub mod manager;
 pub mod prompt;
 pub mod prompt_typed;
 pub mod runtime;
@@ -15,6 +16,12 @@ pub use extractor::{
 pub use fact_checker::{
     FactCheckOutcome, FactCheckerAgent, fact_check_record, fact_check_record_with_exa,
     fact_check_record_with_search_tools, fact_check_record_with_search_tools_and_fallback,
+};
+pub use manager::{
+    AgentRole, ListRolesArgs, ListRolesOutput, ListRolesTool, LlmRoleExecutor, ManagerAgent,
+    ManagerConfig, ManagerRunResult, ManagerToolError, RoleExecutionOutput, RoleExecutionRecord,
+    RoleExecutor, RoleRegistry, RoleSpec, RoleSummary, RoleTaskRequest, SpawnCoordinator,
+    SpawnParallelArgs, SpawnParallelOutput, SpawnRoleAgentTool, SpawnRoleAgentsParallelTool,
 };
 pub use prompt_typed::{GdpRecord, Homecides};
 pub use runtime::{
