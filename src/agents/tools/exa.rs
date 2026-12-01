@@ -1,6 +1,9 @@
+use super::build_tool_http_client;
 use rig::tool::{PortableTool, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+const DEFAULT_EXA_BASE_URL: &str = "https://api.exa.ai";
 
 /// Error type for Exa.ai tool invocations.
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +16,21 @@ pub enum ExaToolError {
 
     #[error("Exa API returned HTTP {status}: {body}")]
     Api { status: u16, body: String },
+}
+
+fn map_exa_error(error: ExaToolError) -> ToolExecutionError {
+    match &error {
+        ExaToolError::InvalidArgs(msg) => {
+            ToolExecutionError::new(ToolErrorKind::InvalidArgs, msg.clone())
+        }
+        ExaToolError::Http(err) => {
+            ToolExecutionError::new(ToolErrorKind::Network, format!("Exa network error: {err}"))
+        }
+        ExaToolError::Api { status, body } => ToolExecutionError::new(
+            ToolErrorKind::Provider,
+            format!("Exa API error (HTTP {status}): {body}"),
+        ),
+    }
 }
 
 /// Arguments for the `exa_search` tool.
@@ -109,15 +127,41 @@ pub fn normalize_exa_date(date_str: &str, is_end: bool) -> Option<String> {
     }
 }
 
-fn build_exa_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "Failed to build configured Exa reqwest client, falling back to default");
-            reqwest::Client::new()
-        })
+fn normalize_exa_base_url(base_url: impl Into<String>) -> String {
+    let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+    if trimmed.is_empty() {
+        DEFAULT_EXA_BASE_URL.to_string()
+    } else {
+        trimmed
+    }
+}
+
+async fn post_exa_json(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    path: &str,
+    payload: &serde_json::Value,
+) -> Result<RawExaResponse, ExaToolError> {
+    let endpoint = format!("{base_url}{path}");
+    let resp = client
+        .post(&endpoint)
+        .header("x-api-key", api_key)
+        .header("Content-Type", "application/json")
+        .json(payload)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ExaToolError::Api {
+            status: status.as_u16(),
+            body,
+        });
+    }
+
+    Ok(resp.json::<RawExaResponse>().await?)
 }
 
 /// Rig tool that searches the web using Exa.ai (`/search`) and returns snippets, text, and highlights.
@@ -130,15 +174,10 @@ pub struct ExaSearchTool {
 
 impl ExaSearchTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         Self {
-            client: build_exa_http_client(),
+            client: build_tool_http_client("Exa"),
             api_key: api_key.into().trim().to_string(),
-            base_url: if base_url.is_empty() {
-                "https://api.exa.ai".to_string()
-            } else {
-                base_url
-            },
+            base_url: normalize_exa_base_url(base_url),
         }
     }
 }
@@ -200,18 +239,7 @@ impl PortableTool for ExaSearchTool {
     }
 
     fn map_error(&self, error: Self::Error) -> ToolExecutionError {
-        match &error {
-            ExaToolError::InvalidArgs(msg) => {
-                ToolExecutionError::new(ToolErrorKind::InvalidArgs, msg.clone())
-            }
-            ExaToolError::Http(err) => {
-                ToolExecutionError::new(ToolErrorKind::Network, format!("Exa network error: {err}"))
-            }
-            ExaToolError::Api { status, body } => ToolExecutionError::new(
-                ToolErrorKind::Provider,
-                format!("Exa API error (HTTP {status}): {body}"),
-            ),
-        }
+        map_exa_error(error)
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
@@ -277,72 +305,34 @@ impl PortableTool for ExaSearchTool {
             payload.insert("category".to_string(), json!(cat));
         }
 
-        let url = format!("{}/search", self.base_url);
         tracing::info!(
             query = %query,
             num_results = num_results,
             start_published_date = ?start_published_date,
             end_published_date = ?end_published_date,
             search_type = %search_type,
-            url = %url,
+            base_url = %self.base_url,
             "ExaSearchTool: executing web search"
         );
 
-        let resp = self
-            .client
-            .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let duration_ms = started_at.elapsed().as_millis() as u64;
-                tracing::warn!(
-                    query = %query,
-                    num_results = num_results,
-                    start_published_date = ?start_published_date,
-                    end_published_date = ?end_published_date,
-                    duration_ms = duration_ms,
-                    error = %err,
-                    "ExaSearchTool: HTTP request error"
-                );
-                ExaToolError::Http(err)
-            })?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let duration_ms = started_at.elapsed().as_millis() as u64;
+        let parsed = post_exa_json(
+            &self.client,
+            &self.base_url,
+            &self.api_key,
+            "/search",
+            &serde_json::Value::Object(payload),
+        )
+        .await
+        .inspect_err(|err| {
             tracing::warn!(
                 query = %query,
                 num_results = num_results,
-                start_published_date = ?start_published_date,
-                end_published_date = ?end_published_date,
-                status = status.as_u16(),
-                duration_ms = duration_ms,
-                body = %body,
-                "ExaSearchTool: API returned non-success status"
-            );
-            return Err(ExaToolError::Api {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let parsed: RawExaResponse = resp.json().await.map_err(|err| {
-            let duration_ms = started_at.elapsed().as_millis() as u64;
-            tracing::warn!(
-                query = %query,
-                num_results = num_results,
-                start_published_date = ?start_published_date,
-                end_published_date = ?end_published_date,
-                duration_ms = duration_ms,
+                duration_ms = started_at.elapsed().as_millis() as u64,
                 error = %err,
-                "ExaSearchTool: failed to parse response JSON"
+                "ExaSearchTool: search failed"
             );
-            ExaToolError::Http(err)
         })?;
+
         let duration_ms = started_at.elapsed().as_millis() as u64;
         tracing::info!(
             query = %query,
@@ -371,15 +361,10 @@ pub struct ExaContentsTool {
 
 impl ExaContentsTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
-        let base_url = base_url.into().trim().trim_end_matches('/').to_string();
         Self {
-            client: build_exa_http_client(),
+            client: build_tool_http_client("Exa"),
             api_key: api_key.into().trim().to_string(),
-            base_url: if base_url.is_empty() {
-                "https://api.exa.ai".to_string()
-            } else {
-                base_url
-            },
+            base_url: normalize_exa_base_url(base_url),
         }
     }
 }
@@ -415,18 +400,7 @@ impl PortableTool for ExaContentsTool {
     }
 
     fn map_error(&self, error: Self::Error) -> ToolExecutionError {
-        match &error {
-            ExaToolError::InvalidArgs(msg) => {
-                ToolExecutionError::new(ToolErrorKind::InvalidArgs, msg.clone())
-            }
-            ExaToolError::Http(err) => {
-                ToolExecutionError::new(ToolErrorKind::Network, format!("Exa network error: {err}"))
-            }
-            ExaToolError::Api { status, body } => ToolExecutionError::new(
-                ToolErrorKind::Provider,
-                format!("Exa API error (HTTP {status}): {body}"),
-            ),
-        }
+        map_exa_error(error)
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
@@ -452,61 +426,31 @@ impl PortableTool for ExaContentsTool {
             }
         });
 
-        let endpoint = format!("{}/contents", self.base_url);
         let urls_count = urls.len();
         tracing::info!(
             urls_count = urls_count,
             max_characters = max_chars,
-            endpoint = %endpoint,
+            base_url = %self.base_url,
             "ExaContentsTool: fetching URL contents"
         );
 
-        let resp = self
-            .client
-            .post(&endpoint)
-            .header("x-api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                let duration_ms = started_at.elapsed().as_millis() as u64;
-                tracing::warn!(
-                    urls_count = urls_count,
-                    duration_ms = duration_ms,
-                    error = %err,
-                    "ExaContentsTool: HTTP request error"
-                );
-                ExaToolError::Http(err)
-            })?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let duration_ms = started_at.elapsed().as_millis() as u64;
+        let parsed = post_exa_json(
+            &self.client,
+            &self.base_url,
+            &self.api_key,
+            "/contents",
+            &payload,
+        )
+        .await
+        .inspect_err(|err| {
             tracing::warn!(
                 urls_count = urls_count,
-                status = status.as_u16(),
-                duration_ms = duration_ms,
-                body = %body,
-                "ExaContentsTool: API returned non-success status"
-            );
-            return Err(ExaToolError::Api {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let parsed: RawExaResponse = resp.json().await.map_err(|err| {
-            let duration_ms = started_at.elapsed().as_millis() as u64;
-            tracing::warn!(
-                urls_count = urls_count,
-                duration_ms = duration_ms,
+                duration_ms = started_at.elapsed().as_millis() as u64,
                 error = %err,
-                "ExaContentsTool: failed to parse response JSON"
+                "ExaContentsTool: content retrieval failed"
             );
-            ExaToolError::Http(err)
         })?;
+
         let duration_ms = started_at.elapsed().as_millis() as u64;
         tracing::info!(
             urls_count = urls_count,
