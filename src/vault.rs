@@ -39,6 +39,9 @@ pub enum VaultError {
 
     #[error("OpenBao/Vault token renewal failed: {0}")]
     TokenRenewal(String),
+
+    #[error("Unsupported OpenBao/Vault KV engine version '{0}': expected 1 or 2")]
+    InvalidKvVersion(u32),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -454,24 +457,21 @@ pub async fn fetch_secrets(
     path: &str,
     kv_version: u32,
 ) -> Result<serde_json::Map<String, serde_json::Value>, VaultError> {
-    let secret_value: serde_json::Value = if kv_version == 1 {
-        vaultrs::kv1::get(client, mount, path)
+    let map_secret_err = |source: vaultrs::error::ClientError| VaultError::SecretRead {
+        mount: mount.to_string(),
+        path: path.to_string(),
+        kv_version,
+        source,
+    };
+
+    let secret_value: serde_json::Value = match kv_version {
+        1 => vaultrs::kv1::get(client, mount, path)
             .await
-            .map_err(|e| VaultError::SecretRead {
-                mount: mount.to_string(),
-                path: path.to_string(),
-                kv_version: 1,
-                source: e,
-            })?
-    } else {
-        vaultrs::kv2::read(client, mount, path)
+            .map_err(map_secret_err)?,
+        2 => vaultrs::kv2::read(client, mount, path)
             .await
-            .map_err(|e| VaultError::SecretRead {
-                mount: mount.to_string(),
-                path: path.to_string(),
-                kv_version: 2,
-                source: e,
-            })?
+            .map_err(map_secret_err)?,
+        other => return Err(VaultError::InvalidKvVersion(other)),
     };
 
     let secret_map =
@@ -566,6 +566,7 @@ pub fn calculate_sleep_duration(ttl_secs: u64, options: &TokenRenewalOptions) ->
 
 /// Handle to the background automated token renewal task.
 /// Supports RAII cleanup on drop, manual graceful stop, and detaching.
+#[derive(Debug)]
 pub struct RenewerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
@@ -625,7 +626,7 @@ pub fn spawn_token_renewer(client: VaultClient, options: TokenRenewalOptions) ->
         tracing::info!("Starting OpenBao/Vault automated token renewal task");
 
         // Step 1: Initial token lookup
-        let initial_ttl = match lookup_token(&client).await {
+        let mut next_sleep = match lookup_token(&client).await {
             Ok(lookup) => {
                 let renewable = lookup.renewable.unwrap_or(true);
                 if !renewable {
@@ -645,17 +646,17 @@ pub fn spawn_token_renewer(client: VaultClient, options: TokenRenewalOptions) ->
                     lookup.ttl,
                     lookup.creation_ttl
                 );
-                lookup.ttl
+                calculate_sleep_duration(lookup.ttl, &options)
             }
             Err(err) => {
                 tracing::warn!(
-                    "Failed to perform initial OpenBao/Vault token lookup: {err}. Attempting renewal with default intervals."
+                    "Failed to perform initial OpenBao/Vault token lookup: {err}. Retrying renewal in {}ms.",
+                    options.retry_interval.as_millis()
                 );
-                3600
+                options.retry_interval
             }
         };
 
-        let mut next_sleep = calculate_sleep_duration(initial_ttl, &options);
         let mut consecutive_failures = 0;
 
         loop {
@@ -684,6 +685,13 @@ pub fn spawn_token_renewer(client: VaultClient, options: TokenRenewalOptions) ->
                             if !auth_info.renewable {
                                 tracing::warn!(
                                     "OpenBao/Vault token indicates it is no longer renewable; stopping renewer."
+                                );
+                                break;
+                            }
+
+                            if lease == 0 {
+                                tracing::info!(
+                                    "OpenBao/Vault renewed token has no expiration (lease_duration=0); stopping renewer."
                                 );
                                 break;
                             }
@@ -915,5 +923,109 @@ mod tests {
             vault.keys.ai_grpc_oauth_secret,
             vec!["AI_GRPC_OAUTH_SECRET".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_secrets_rejects_invalid_kv_version() {
+        let client = create_vault_client(&VaultConfig {
+            enabled: true,
+            address: "http://127.0.0.1:1".to_string(),
+            token: Some("dummy_token".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for invalid_ver in [0, 3, 99] {
+            let err = fetch_secrets(&client, "secret", "ai", invalid_ver)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, VaultError::InvalidKvVersion(v) if v == invalid_ver),
+                "Expected InvalidKvVersion({invalid_ver}), got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_renewer_handle_implements_debug() {
+        let (tx, rx) = oneshot::channel();
+        let join_handle = tokio::spawn(async move {
+            let _ = rx.await;
+        });
+        let handle = RenewerHandle {
+            shutdown_tx: Some(tx),
+            join_handle: Some(join_handle),
+        };
+        let dbg = format!("{handle:?}");
+        assert!(dbg.contains("RenewerHandle"));
+    }
+
+    #[tokio::test]
+    async fn test_spawn_token_renewer_retries_on_lookup_failure_and_stops_on_zero_lease() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                paths.push(first_line);
+
+                let (status, reason, body) = if idx == 0 {
+                    (
+                        500,
+                        "Internal Server Error",
+                        r#"{"errors":["lookup temporarily unavailable"]}"#,
+                    )
+                } else {
+                    (
+                        200,
+                        "OK",
+                        r#"{"auth":{"client_token":"tok","accessor":"acc","policies":["default"],"token_policies":["default"],"metadata":null,"lease_duration":0,"renewable":true,"entity_id":"ent","token_type":"service","orphan":true}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+
+        let client = create_vault_client(&VaultConfig {
+            enabled: true,
+            address: format!("http://{addr}"),
+            token: Some("dummy_token".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let options = TokenRenewalOptions {
+            retry_interval: Duration::from_millis(50),
+            min_interval: Duration::from_millis(10),
+            max_retries: 2,
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let handle = spawn_token_renewer(client, options);
+        tokio::time::timeout(Duration::from_secs(2), handle.wait_for_completion())
+            .await
+            .expect("Renewer should retry quickly and exit on lease_duration=0")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].contains("/v1/auth/token/lookup-self"));
+        assert!(paths[1].contains("/v1/auth/token/renew-self"));
     }
 }

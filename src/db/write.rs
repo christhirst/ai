@@ -1,4 +1,7 @@
-use crate::db::{AppDb, TABLE_GDP, TABLE_HOMECIDES, escape_surreal_str};
+use crate::db::{
+    AppDb, TABLE_GDP, TABLE_HOMECIDES, decode_remote_records, escape_surreal_str,
+    format_surreal_ident,
+};
 use crate::prompt_typed::{GdpRecord, Homecides};
 use std::sync::LazyLock;
 use surrealdb::{Connection, Surreal};
@@ -36,6 +39,31 @@ pub trait DbWritable {
     > + Send;
 }
 
+fn ensure_finite_gdp(gdp: f64) -> Result<(), Box<dyn std::error::Error>> {
+    if !gdp.is_finite() {
+        return Err(format!("Invalid non-finite GDP value: {gdp}").into());
+    }
+    Ok(())
+}
+
+fn format_homecide_ql(record: &Homecides) -> String {
+    let date_str = record.Date.to_string();
+    let prison_str = record.Prison_time.to_string();
+    let citiy_escaped = escape_surreal_str(&record.citiy);
+    let citizenship_escaped = escape_surreal_str(&record.Citizenship);
+    let weapon_escaped = escape_surreal_str(&record.weapon);
+    let other_escaped = escape_surreal_str(&record.Other_sentence);
+    format!(
+        "{{ citiy: '{citiy_escaped}', Citizenship: '{citizenship_escaped}', Date: <datetime>'{date_str}', weapon: '{weapon_escaped}', Prison_time: <duration>'{prison_str}', Other_sentence: '{other_escaped}' }}"
+    )
+}
+
+fn format_gdp_ql(record: &GdpRecord) -> Result<String, Box<dyn std::error::Error>> {
+    ensure_finite_gdp(record.gdp)?;
+    let year_escaped = escape_surreal_str(&record.year);
+    Ok(format!("{{ year: '{year_escaped}', gdp: {} }}", record.gdp))
+}
+
 impl<C: Connection + Send + Sync> DbWritable for Surreal<C> {
     async fn create_homecide(
         &self,
@@ -49,6 +77,9 @@ impl<C: Connection + Send + Sync> DbWritable for Surreal<C> {
         &self,
         records: &[Homecides],
     ) -> Result<Vec<Homecides>, Box<dyn std::error::Error>> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
         let res = self
             .insert(TABLE_HOMECIDES)
             .content(records.to_vec())
@@ -60,6 +91,7 @@ impl<C: Connection + Send + Sync> DbWritable for Surreal<C> {
         &self,
         record: &GdpRecord,
     ) -> Result<Option<GdpRecord>, Box<dyn std::error::Error>> {
+        ensure_finite_gdp(record.gdp)?;
         let res = self.create(TABLE_GDP).content(record.clone()).await?;
         Ok(res)
     }
@@ -68,6 +100,12 @@ impl<C: Connection + Send + Sync> DbWritable for Surreal<C> {
         &self,
         records: &[GdpRecord],
     ) -> Result<Vec<GdpRecord>, Box<dyn std::error::Error>> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        for r in records {
+            ensure_finite_gdp(r.gdp)?;
+        }
         let res = self.insert(TABLE_GDP).content(records.to_vec()).await?;
         Ok(res)
     }
@@ -77,6 +115,7 @@ impl<C: Connection + Send + Sync> DbWritable for Surreal<C> {
         table: &str,
         records: &[serde_json::Value],
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let _ = format_surreal_ident(table)?;
         if records.is_empty() {
             return Ok(Vec::new());
         }
@@ -94,18 +133,10 @@ impl DbWritable for AppDb {
         match self {
             AppDb::Local(local) => local.create_homecide(record).await,
             AppDb::Remote(remote) => {
-                let date_str = record.Date.to_string();
-                let prison_str = record.Prison_time.to_string();
-                let citiy_escaped = escape_surreal_str(&record.citiy);
-                let citizenship_escaped = escape_surreal_str(&record.Citizenship);
-                let weapon_escaped = escape_surreal_str(&record.weapon);
-                let other_escaped = escape_surreal_str(&record.Other_sentence);
-
-                let sql = format!(
-                    "INSERT INTO homecides {{ citiy: '{citiy_escaped}', Citizenship: '{citizenship_escaped}', Date: <datetime>'{date_str}', weapon: '{weapon_escaped}', Prison_time: <duration>'{prison_str}', Other_sentence: '{other_escaped}' }};"
-                );
+                let row_ql = format_homecide_ql(record);
+                let sql = format!("INSERT INTO homecides {row_ql};");
                 let res = remote.query_raw(&sql).await?;
-                let items: Vec<Homecides> = serde_json::from_value(res)?;
+                let items: Vec<Homecides> = decode_remote_records(res, "create_homecide")?;
                 Ok(items.into_iter().next())
             }
         }
@@ -121,22 +152,10 @@ impl DbWritable for AppDb {
                 if records.is_empty() {
                     return Ok(Vec::new());
                 }
-                let mut values_ql = Vec::with_capacity(records.len());
-                for r in records {
-                    let date_str = r.Date.to_string();
-                    let prison_str = r.Prison_time.to_string();
-                    let citiy_escaped = escape_surreal_str(&r.citiy);
-                    let citizenship_escaped = escape_surreal_str(&r.Citizenship);
-                    let weapon_escaped = escape_surreal_str(&r.weapon);
-                    let other_escaped = escape_surreal_str(&r.Other_sentence);
-                    values_ql.push(format!(
-                        "{{ citiy: '{citiy_escaped}', Citizenship: '{citizenship_escaped}', Date: <datetime>'{date_str}', weapon: '{weapon_escaped}', Prison_time: <duration>'{prison_str}', Other_sentence: '{other_escaped}' }}"
-                    ));
-                }
+                let values_ql: Vec<String> = records.iter().map(format_homecide_ql).collect();
                 let sql = format!("INSERT INTO homecides [{}];", values_ql.join(", "));
                 let res = remote.query_raw(&sql).await?;
-                let items: Vec<Homecides> = serde_json::from_value(res)?;
-                Ok(items)
+                decode_remote_records(res, "create_homecides")
             }
         }
     }
@@ -148,13 +167,10 @@ impl DbWritable for AppDb {
         match self {
             AppDb::Local(local) => local.create_gdp(record).await,
             AppDb::Remote(remote) => {
-                let year_escaped = escape_surreal_str(&record.year);
-                let sql = format!(
-                    "INSERT INTO gdp_record {{ year: '{year_escaped}', gdp: {} }};",
-                    record.gdp
-                );
+                let row_ql = format_gdp_ql(record)?;
+                let sql = format!("INSERT INTO gdp_record {row_ql};");
                 let res = remote.query_raw(&sql).await?;
-                let items: Vec<GdpRecord> = serde_json::from_value(res)?;
+                let items: Vec<GdpRecord> = decode_remote_records(res, "create_gdp")?;
                 Ok(items.into_iter().next())
             }
         }
@@ -167,15 +183,16 @@ impl DbWritable for AppDb {
         match self {
             AppDb::Local(local) => local.create_gdps(records).await,
             AppDb::Remote(remote) => {
+                if records.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let mut values_ql = Vec::with_capacity(records.len());
                 for r in records {
-                    let year_escaped = escape_surreal_str(&r.year);
-                    values_ql.push(format!("{{ year: '{year_escaped}', gdp: {} }}", r.gdp));
+                    values_ql.push(format_gdp_ql(r)?);
                 }
                 let sql = format!("INSERT INTO gdp_record [{}];", values_ql.join(", "));
                 let res = remote.query_raw(&sql).await?;
-                let items: Vec<GdpRecord> = serde_json::from_value(res)?;
-                Ok(items)
+                decode_remote_records(res, "create_gdps")
             }
         }
     }
@@ -188,6 +205,7 @@ impl DbWritable for AppDb {
         match self {
             AppDb::Local(local) => local.create_dynamic_records(table, records).await,
             AppDb::Remote(remote) => {
+                let safe_table = format_surreal_ident(table)?;
                 if records.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -195,10 +213,9 @@ impl DbWritable for AppDb {
                     records.iter().map(strip_null_fields).collect();
                 let data_json = serde_json::to_string(&cleaned)?;
                 let coerced_json = coerce_surrealql_literals(&data_json);
-                let sql = format!("INSERT INTO {table} {coerced_json};");
+                let sql = format!("INSERT INTO {safe_table} {coerced_json};");
                 let res = remote.query_raw(&sql).await?;
-                let items: Vec<serde_json::Value> = serde_json::from_value(res).unwrap_or_default();
-                Ok(items)
+                decode_remote_records(res, "create_dynamic_records")
             }
         }
     }
@@ -270,4 +287,100 @@ pub async fn insert_dynamic_records<T: DbWritable>(
     records: &[serde_json::Value],
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
     db.create_dynamic_records(table, records).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DatabaseConfig;
+    use crate::db::HttpDbClient;
+    use crate::db::init_memory_db;
+    use crate::db::test_support::spawn_sequence_http_server;
+
+    fn remote_db(addr: std::net::SocketAddr) -> AppDb {
+        AppDb::Remote(HttpDbClient::new(&DatabaseConfig {
+            endpoint: format!("http://{addr}"),
+            namespace: "data".to_string(),
+            database: "ai".to_string(),
+            username: None,
+            password: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_create_gdps_empty_remote_skips_http_call() {
+        let db = AppDb::Remote(HttpDbClient::new(&DatabaseConfig {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            namespace: "data".to_string(),
+            database: "ai".to_string(),
+            username: None,
+            password: None,
+        }));
+        let res = create_gdp_records(&db, &[]).await.unwrap();
+        assert!(res.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_create_gdp_rejects_non_finite_values() {
+        let local_db = AppDb::Local(init_memory_db("gdp_nan_ns", "gdp_nan_db").await.unwrap());
+        let remote = AppDb::Remote(HttpDbClient::new(&DatabaseConfig {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            namespace: "data".to_string(),
+            database: "ai".to_string(),
+            username: None,
+            password: None,
+        }));
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rec = GdpRecord {
+                year: "2025".to_string(),
+                gdp: bad,
+            };
+            assert!(create_gdp_record(&local_db, &rec).await.is_err());
+            assert!(create_gdp_record(&remote, &rec).await.is_err());
+            assert!(
+                create_gdp_records(&remote, std::slice::from_ref(&rec))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_dynamic_records_quotes_hyphenated_table_and_handles_null_or_decode_error()
+    {
+        let (addr, server) = spawn_sequence_http_server(2, |idx, _req| match idx {
+            0 => (200, r#"[{"status":"OK","result":null}]"#.to_string()),
+            1 => (
+                200,
+                r#"[{"status":"OK","result":"not-an-array"}]"#.to_string(),
+            ),
+            _ => unreachable!(),
+        })
+        .await;
+
+        let db = remote_db(addr);
+        let invalid_err =
+            insert_dynamic_records(&db, "bad; DROP TABLE x", &[serde_json::json!({"a": 1})])
+                .await
+                .unwrap_err();
+        assert!(
+            invalid_err
+                .to_string()
+                .contains("Invalid SurrealQL identifier")
+        );
+
+        let empty = insert_dynamic_records(&db, "my-table", &[serde_json::json!({"a": 1})])
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        let decode_err = insert_dynamic_records(&db, "my-table", &[serde_json::json!({"a": 1})])
+            .await
+            .unwrap_err();
+        assert!(!decode_err.to_string().is_empty());
+
+        let reqs = server.await.unwrap();
+        assert!(reqs[0].contains("INSERT INTO `my-table`"));
+    }
 }
