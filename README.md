@@ -33,8 +33,14 @@ flowchart TD
     end
 
     subgraph CoreService["Tonic gRPC Server (TablePopulatorService)"]
-        PopService["TablePopulatorService<br/>- PopulateTable / Exa / Octen<br/>- Intervals (Batch & Stream)<br/>- Fact-Checking (Batch & Stream)<br/>- Schema Introspection & SurrealQL"]
+        PopService["TablePopulatorService<br/>- PopulateTable / Exa / Octen<br/>- RunManagerAgent (ManagerAgent)<br/>- Intervals (Batch & Stream)<br/>- Fact-Checking (Batch & Stream)<br/>- Schema Introspection & SurrealQL"]
         Reflection["gRPC Server Reflection (v1 & v1alpha)"]
+    end
+
+    subgraph AgentRuntime["Refactored Agent Runtime (src/agents/)"]
+        Manager["ManagerAgent<br/>(list_available_roles, spawn_role_agent,<br/>spawn_role_agents_parallel)"]
+        SpecializedAgents["Specialized Role Sub-Agents & Single Agents<br/>(researcher, fact_checker, extractor,<br/>analyst, reviewer, summarizer, custom)"]
+        SharedRuntime["Shared Runtime & Tools<br/>(Provider Dispatch, ExhaustedModelTracker,<br/>Exa & Octen PortableTools)"]
     end
 
     subgraph LLMProviders["Multi-Model LLM Providers"]
@@ -69,20 +75,40 @@ flowchart TD
     BasicAuth -->|Authenticated Identity| Reflection
     OAuth -->|Authenticated Identity| Reflection
 
-    PopService -->|Agent Dispatch| Gemini
-    PopService -->|Agent Dispatch| Qwen
-    PopService -->|Agent Dispatch| LocalLLM
+    PopService -->|Orchestrate / Extract / Verify| Manager
+    PopService -->|Single-Agent Dispatch| SpecializedAgents
+    Manager -->|Bounded Parallel Spawns| SpecializedAgents
+    Manager --> SharedRuntime
+    SpecializedAgents --> SharedRuntime
+    SharedRuntime -->|LLM Calls| Gemini
+    SharedRuntime -->|LLM Calls| Qwen
+    SharedRuntime -->|LLM Calls| LocalLLM
 
     Gemini & Qwen -.->|tool_search=none| GoogleGround
     Gemini & Qwen & LocalLLM <-->|tool_search: exa / both| ExaSearch
-    Gemini & Qwen & LocalLLM <-->|tool_search: exa / both| ExaContents
     Gemini & Qwen & LocalLLM <-->|tool_search: octen / both| OctenSearch
+    Gemini & Qwen & LocalLLM <-->|tool_search: exa / both| ExaContents
     Gemini & Qwen & LocalLLM <-->|tool_search: octen / both| OctenExtract
     PopService <-->|Fetch Documents| S3Storage
 
     PopService -->|Introspect & Insert Records| SurrealDB
     PopService -.->|Fetch & Renew Secrets| Vault
 ```
+
+### Agent Module Architecture (`src/agents/`)
+
+All LLM prompt execution, structured extraction, investigative fact-checking, search tools, and hierarchical orchestration are consolidated under `src/agents/`:
+
+| Module | Responsibility |
+| :--- | :--- |
+| `src/agents/error.rs` | Unified `Send + Sync + 'static` `AgentError` enum (`Config`, `UnsupportedModel`, `InvalidThinkingLevel`, `Provider`, `QuotaOrRateLimit`, `JsonParse`, `Tool`, `RoleNotFound`, `BudgetExceeded`, `Execution`). |
+| `src/agents/runtime.rs` | Shared provider clients (`build_gemini_client`, `build_qwen_client`, `build_local_client`), `AgentRunOptions`, `ExhaustedModelTracker`, quota/rate-limit detection, JSON response parsing, and `execute_agent_prompt_with_fallbacks`. |
+| `src/agents/schema.rs` | SurrealDB schema prompt formatting (`build_schema_prompt_section`), field parsing (`parse_field_info`), semantic hints, and example synthesis. |
+| `src/agents/extractor.rs` | `TableExtractorAgent` and backwards-compatible `extract_table_data*` entry points. |
+| `src/agents/fact_checker.rs` | `FactCheckerAgent`, `FactCheckOutcome`, and `fact_check_record*` entry points. |
+| `src/agents/prompt.rs` & `prompt_typed.rs` | Standalone unstructured and typed (`GdpRecord`, `Homecides`) agents built on the shared runtime. |
+| `src/agents/tools/{mod,exa,octen}.rs` | `SearchToolsSelection`, `ResolvedSearchTools`, `ExaSearchTool`, `ExaContentsTool`, `OctenSearchTool`, `OctenExtractTool`, and `build_agent_with_search_tools`. |
+| `src/agents/manager/{mod,roles,spawn_tool,orchestrator}.rs` | `ManagerAgent`, `ManagerConfig`, `RoleRegistry`, `RoleSpec`, `SpawnCoordinator`, and Rig `PortableTool` orchestration tools (`list_available_roles`, `spawn_role_agent`, `spawn_role_agents_parallel`). |
 
 ---
 
@@ -103,6 +129,18 @@ flowchart TD
   - **Octen.ai Tools**: `octen_search` (`POST /search` with `count` 1–25, `start_time`, `end_time`, `time_range`, `include_domains`, `exclude_domains`, highlights, and full content) and `octen_extract` (`POST /extract` with `urls`, `mode`, `format`, and optional `query`). Convenience RPCs: `PopulateTableOcten`, `PopulateTableIntervalOcten`, and `PopulateTableIntervalOctenStream`.
   - Multi-turn agent budget (`default_max_turns = 10`) across Gemini, Qwen, `local1`, and `local2`; whenever Exa or Octen tools are enabled, native `google_search` / `enable_search` is automatically disabled to avoid provider tool conflicts.
   - Flexible API key & base URL resolution: `config.toml` (`exa_api_key` / `[exa]`, `octen_api_key` / `[octen]`), environment variables (`EXA_API_KEY`, `OCTEN_API_KEY`, `OCTEN_BASE_URL`), OpenBao/Vault (`exa_api_key`, `octen_api_key`), or per-request gRPC overrides (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`).
+- **Hierarchical Multi-Agent Orchestration (`ManagerAgent` & Role-Spawning Sub-Agents)**:
+  - `ManagerAgent` decomposes complex objectives across specialized sub-agents using Rig `PortableTool`s (`list_available_roles`, `spawn_role_agent`, `spawn_role_agents_parallel`) via the `RunManagerAgent` gRPC RPC or `grpc_client --manager`.
+  - **6 Built-in Specialized Roles** (`RoleRegistry::with_defaults()`):
+    - `researcher`: Discovers primary sources and gathers factual evidence (search tools & grounding enabled).
+    - `fact_checker`: Independently verifies factual claims, dates, entities, and source URLs (search tools & grounding enabled).
+    - `extractor`: Maps unstructured findings into strict schema-conforming structured JSON records (search tools & grounding enabled).
+    - `analyst`: Compares evidence across sources, identifies anomalies/patterns, and reasons over findings.
+    - `reviewer`: Audits drafts for accuracy, completeness, and schema compliance.
+    - `summarizer`: Synthesizes verified multi-agent outputs into a concise final deliverable.
+  - **Custom Roles & Role Filtering**: Register custom `AgentRoleSpec` definitions (per-role `provider`, `model`, `temperature`, `thinking_level`, `enable_grounding`, `allow_search_tools`, `max_turns`) and restrict the active role set via `enabled_roles` (`--roles`).
+  - **Parallel Execution, Spawn Budgets & Concurrency Controls**: `SpawnCoordinator` enforces an atomic `max_spawns` budget (default `8`), bounds concurrent sub-agents with a Tokio `Semaphore` (`max_parallel`, default `4`), caps orchestrator turns (`max_manager_turns`, default `12`, clamped `>= 2`), prevents recursive sub-agent spawning, and shares one `ExhaustedModelTracker` across the manager and all spawned sub-agents.
+  - **Dual Execution Modes**: Run free-form analytical/research objectives, or pass `table_name` (with optional `define_table_sql` and `omit_fields`) to extract, sanitize, and persist structured records directly into SurrealDB via `ManagerAgent::run_for_table_extraction`.
 - **Automated Investigative Fact-Checking**:
   - `FactCheckEntries` and server-streaming `FactCheckEntriesStream` audit existing database records (filtered by `record_ids`, `start_date`/`end_date` on `incident_date` or `fetched_at` via `date_field`, `status_filter`, and `limit`) against real-time web sources.
   - Supports native grounding as well as `tool_search` (`exa`, `octen`, `both`, `none`), `tool_search_api_key`, `exa_api_key`/`enable_exa`, and `octen_api_key`/`enable_octen`.
@@ -189,7 +227,7 @@ gRPC Authentication: ACTIVE
 
 ## Using the CLI (`grpc_client`)
 
-The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), automatic model fallback (`--fallback-models`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
+The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), `ManagerAgent` orchestration (`--manager`), automatic model fallback (`--fallback-models`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
 
 ### 1. Basic Operations & Schema Inspection
 
@@ -345,6 +383,67 @@ grpcurl -plaintext \
 
 > [!NOTE]
 > In multi-step `FactCheckEntries` / `FactCheckEntriesStream` and `PopulateTableInterval*` requests, once a model exhausts its quota during an earlier step, subsequent steps remember it and start with the next non-exhausted model in the chain.
+
+### 7. Multi-Agent Orchestration (`grpc_client --manager` & `RunManagerAgent`)
+
+Invoke `ManagerAgent` to coordinate specialized sub-agents across research, extraction, verification, analysis, review, and synthesis:
+
+```bash
+# Free-form multi-agent objective with budget, concurrency, and role filtering
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --manager \
+  --max-spawns 6 \
+  --max-parallel 3 \
+  --max-manager-turns 10 \
+  --roles "researcher,analyst,fact_checker,summarizer" \
+  --tool-search both \
+  --prompt "Research Germany's 2024 renewable energy share, verify key statistics, and summarize the findings"
+
+# ManagerAgent table extraction mode (populates SurrealDB when --table is supplied)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --manager \
+  --provider qwen \
+  --model "qwen3.5-plus" \
+  --fallback-models "qwen3.5-flash,qwen-plus" \
+  --max-spawns 5 \
+  --max-parallel 2 \
+  --table "incident_source" \
+  -O status -O fetched_at \
+  --exa \
+  --prompt "Extract verified major rail disruptions in Germany in Q1 2024"
+
+# ManagerAgent over S3 document attachments (without --table)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --manager \
+  --s3-connection "default" \
+  -f "s3://company-documents/reports/2026-q1.csv" \
+  --prompt "Audit revenue anomalies across divisions and produce an executive summary"
+```
+
+Via `grpcurl` (including `custom_roles` and `enabled_roles`):
+
+```bash
+grpcurl -plaintext \
+  -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64)" \
+  -d '{
+    "objective": "Investigate and audit Q1 2024 energy grid incidents",
+    "provider": "qwen",
+    "max_spawns": 6,
+    "max_parallel": 3,
+    "max_manager_turns": 10,
+    "tool_search": "both",
+    "enabled_roles": ["researcher", "fact_checker", "grid_auditor", "summarizer"],
+    "custom_roles": [{
+      "role": "grid_auditor",
+      "description": "Evaluates grid reliability metrics and regulatory compliance",
+      "system_preamble": "You are a power grid reliability auditor. Verify MW capacity, outage duration, and official regulator citations.",
+      "temperature": 0.1,
+      "allow_search_tools": true,
+      "max_turns": 6
+    }]
+  }' \
+  127.0.0.1:50051 table_populator.TablePopulatorService/RunManagerAgent
+```
 
 ---
 
@@ -547,13 +646,27 @@ Defined in [proto/table_populator.proto](proto/table_populator.proto):
 | `PopulateTableIntervalOctenStream` | `PopulateTableIntervalRequest` | `stream IntervalIterationResult` | Streaming variant of `PopulateTableIntervalOcten`. |
 | `FactCheckEntries` | `FactCheckEntriesRequest` | `FactCheckEntriesResponse` | Audits existing database records against real-time web sources (native search or `tool_search`) and updates status. |
 | `FactCheckEntriesStream` | `FactCheckEntriesRequest` | `stream FactCheckResult` | Streams fact-checking results record-by-record as they are verified. |
+| `RunManagerAgent` | `RunManagerAgentRequest` | `RunManagerAgentResponse` | Runs the `ManagerAgent` orchestrator to delegate subtasks to built-in or custom role sub-agents (in parallel or sequentially) and optionally populate a SurrealDB table. |
 | `GetTableInfo` | `GetTableInfoRequest` | `GetTableInfoResponse` | Returns table field definitions, raw schema JSON, and prompt provenance comment. |
 | `ListTables` | `ListTablesRequest` | `ListTablesResponse` | Lists all defined tables in the SurrealDB database. |
 | `ExecuteSurrealQl` | `ExecuteSurrealQlRequest` | `ExecuteSurrealQlResponse` | Runs an arbitrary SurrealQL query and returns formatted JSON results. |
 
+### `RunManagerAgent` Proto Fields
+
+- **`RunManagerAgentRequest`**:
+  - Core & LLM: `objective`, `provider`, `model`, `temperature`, `preamble`, `enable_grounding`, `thinking_level`, `base_url`, `fallback_models`
+  - S3 & Search Tools: `s3_connection`, `file_names`, `s3_bucket`, `tool_search`, `tool_search_api_key`, `enable_exa`, `exa_api_key`, `enable_octen`, `octen_api_key`
+  - Orchestration Controls: `max_spawns`, `max_parallel`, `max_manager_turns`, `enabled_roles`, `repeated AgentRoleSpec custom_roles`
+  - Optional Table Extraction Mode: `table_name`, `namespace`, `database`, `define_table_sql`, `omit_fields`
+- **`AgentRoleSpec`**:
+  - `role`, `description`, `system_preamble`, `provider`, `model`, `temperature`, `thinking_level`, `enable_grounding`, `allow_search_tools`, `max_turns`
+- **`RunManagerAgentResponse` & `SpawnedRoleRun`**:
+  - Response: `success`, `final_response`, `manager_model`, `repeated SpawnedRoleRun spawned_runs`, `total_duration_ms`, `message`, plus optional `table_name`, `records_count`, and `data_json` when `table_name` was specified.
+  - Per-spawn trace (`SpawnedRoleRun`): `spawn_id`, `role`, `task`, `output`, `model_used`, `provider`, `duration_ms`, `success`, and optional `error`.
+
 ### External Search & Key Request Fields
 
-Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, and `FactCheckEntriesRequest`:
+Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckEntriesRequest`, and `RunManagerAgentRequest`:
 
 | Proto Field | CLI Flag (`grpc_client`) | Description |
 | :--- | :--- | :--- |
@@ -566,7 +679,7 @@ Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, and `FactCh
 
 ### Model Quota Fallback Request Fields
 
-Available via `repeated string fallback_models` on `PopulateTableRequest`, `PopulateTableIntervalRequest`, and `FactCheckEntriesRequest`:
+Available via `repeated string fallback_models` on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckEntriesRequest`, and `RunManagerAgentRequest`:
 
 | Proto Field | CLI Flag (`grpc_client`) | Description |
 | :--- | :--- | :--- |
