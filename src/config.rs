@@ -217,38 +217,23 @@ pub struct GrpcOauthConfig {
     pub check_on_startup: Option<bool>,
 }
 
+fn has_non_empty_str(opt: Option<&str>) -> bool {
+    opt.is_some_and(|s| !s.trim().is_empty())
+}
+
 impl GrpcOauthConfig {
     pub fn is_configured(&self) -> bool {
-        self.well_known_url
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-            || self
-                .jwks_url
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            || self
-                .jwt_secret
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            || self
-                .jwt_public_key
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            || self
-                .client_id
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            || self
-                .client_secret
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            || !self.static_tokens.is_empty()
+        [
+            self.well_known_url.as_deref(),
+            self.jwks_url.as_deref(),
+            self.jwt_secret.as_deref(),
+            self.jwt_public_key.as_deref(),
+            self.client_id.as_deref(),
+            self.client_secret.as_deref(),
+        ]
+        .into_iter()
+        .any(has_non_empty_str)
+            || self.static_tokens.iter().any(|t| !t.trim().is_empty())
     }
 }
 
@@ -274,14 +259,7 @@ impl GrpcAuthConfig {
     pub fn is_active(&self) -> bool {
         match self.enabled {
             Some(explicit) => explicit,
-            None => {
-                let has_admin_pw = self
-                    .admin_password
-                    .as_deref()
-                    .map(|p| !p.trim().is_empty())
-                    .unwrap_or(false);
-                has_admin_pw || self.oauth.is_configured()
-            }
+            None => has_non_empty_str(self.admin_password.as_deref()) || self.oauth.is_configured(),
         }
     }
 }
@@ -653,12 +631,84 @@ fn first_raw_env(keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| std::env::var(k).ok())
 }
 
-fn first_non_empty_env(keys: &[&str]) -> Option<String> {
-    first_raw_env(keys).filter(|v| !v.trim().is_empty())
+fn first_trimmed_env(keys: &[&str]) -> Option<String> {
+    first_raw_env(keys)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
-fn first_trimmed_env(keys: &[&str]) -> Option<String> {
-    first_non_empty_env(keys).map(|v| v.trim().to_string())
+fn non_empty_trimmed_value(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn apply_local_llm_env(
+    target: &mut Option<LocalLlmConfig>,
+    url_keys: &[&str],
+    key_keys: &[&str],
+    model_keys: &[&str],
+) {
+    if let Some(url) = first_trimmed_env(url_keys) {
+        let entry = target.get_or_insert_with(Default::default);
+        entry.base_url = Some(url.trim_end_matches('/').to_string());
+    }
+    if let Some(key) = first_trimmed_env(key_keys) {
+        let entry = target.get_or_insert_with(Default::default);
+        entry.api_key = Some(key);
+    }
+    if let Some(model) = first_trimmed_env(model_keys) {
+        let entry = target.get_or_insert_with(Default::default);
+        entry.model = Some(model);
+    }
+    if let Some(local) = target.as_mut()
+        && let Some(ref mut url) = local.base_url
+    {
+        *url = url.trim().trim_end_matches('/').to_string();
+    }
+}
+
+fn apply_local_llm_secrets(
+    secret_map: &serde_json::Map<String, serde_json::Value>,
+    target: &mut Option<LocalLlmConfig>,
+    url_keys: &[&str],
+    key_keys: &[&str],
+    model_keys: &[&str],
+) -> usize {
+    let mut updated = 0;
+    let first_val = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| non_empty_trimmed_value(secret_map.get(*k)))
+    };
+
+    if let Some(url) = first_val(url_keys) {
+        let normalized = url.trim_end_matches('/').to_string();
+        if !normalized.is_empty() {
+            target.get_or_insert_with(Default::default).base_url = Some(normalized);
+            updated += 1;
+        }
+    }
+    if let Some(key) = first_val(key_keys) {
+        target.get_or_insert_with(Default::default).api_key = Some(key);
+        updated += 1;
+    }
+    if let Some(model) = first_val(model_keys) {
+        target.get_or_insert_with(Default::default).model = Some(model);
+        updated += 1;
+    }
+    updated
+}
+
+fn should_fallback_oauth_jwt_secret(oauth: &GrpcOauthConfig) -> bool {
+    ![
+        oauth.jwt_secret.as_deref(),
+        oauth.jwt_public_key.as_deref(),
+        oauth.well_known_url.as_deref(),
+        oauth.jwks_url.as_deref(),
+    ]
+    .into_iter()
+    .any(has_non_empty_str)
 }
 
 fn parse_bool_flag(s: &str) -> bool {
@@ -728,24 +778,13 @@ impl AppConfig {
         }
 
         match provider {
-            ModelProvider::Local1 => {
-                if let Some(list) = self
-                    .local1
-                    .as_ref()
-                    .and_then(|c| c.fallback_models.as_deref())
-                {
-                    let parsed = Self::parse_model_list(list);
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
-                }
-            }
-            ModelProvider::Local2 => {
-                if let Some(list) = self
-                    .local2
-                    .as_ref()
-                    .and_then(|c| c.fallback_models.as_deref())
-                {
+            ModelProvider::Local1 | ModelProvider::Local2 => {
+                let local_cfg = match provider {
+                    ModelProvider::Local1 => self.local1.as_ref(),
+                    ModelProvider::Local2 => self.local2.as_ref(),
+                    _ => None,
+                };
+                if let Some(list) = local_cfg.and_then(|c| c.fallback_models.as_deref()) {
                     let parsed = Self::parse_model_list(list);
                     if !parsed.is_empty() {
                         return parsed;
@@ -1000,7 +1039,7 @@ impl AppConfig {
             config.provider = provider;
         }
 
-        if let Some(key) = first_non_empty_env(&["GEMINI_API_KEY"]) {
+        if let Some(key) = first_trimmed_env(&["GEMINI_API_KEY"]) {
             config.gemini_api_key = key;
         }
 
@@ -1103,65 +1142,31 @@ impl AppConfig {
             config.tool_search = Some(ts);
         }
 
-        // Environment variable overrides for local1
-        if let Some(url) = first_trimmed_env(&[
-            "LOCAL1_BASE_URL",
-            "APP_LOCAL1_BASE_URL",
-            "LOCAL1_URL",
-            "CUSTOM1_BASE_URL",
-        ]) {
-            let entry = config.local1.get_or_insert_with(Default::default);
-            entry.base_url = Some(url.trim_end_matches('/').to_string());
-        }
-        if let Some(key) =
-            first_trimmed_env(&["LOCAL1_API_KEY", "APP_LOCAL1_API_KEY", "CUSTOM1_API_KEY"])
-        {
-            let entry = config.local1.get_or_insert_with(Default::default);
-            entry.api_key = Some(key);
-        }
-        if let Some(model) =
-            first_trimmed_env(&["LOCAL1_MODEL", "APP_LOCAL1_MODEL", "CUSTOM1_MODEL"])
-        {
-            let entry = config.local1.get_or_insert_with(Default::default);
-            entry.model = Some(model);
-        }
+        // Environment variable overrides and base URL normalization for local1 / local2
+        apply_local_llm_env(
+            &mut config.local1,
+            &[
+                "LOCAL1_BASE_URL",
+                "APP_LOCAL1_BASE_URL",
+                "LOCAL1_URL",
+                "CUSTOM1_BASE_URL",
+            ],
+            &["LOCAL1_API_KEY", "APP_LOCAL1_API_KEY", "CUSTOM1_API_KEY"],
+            &["LOCAL1_MODEL", "APP_LOCAL1_MODEL", "CUSTOM1_MODEL"],
+        );
+        apply_local_llm_env(
+            &mut config.local2,
+            &[
+                "LOCAL2_BASE_URL",
+                "APP_LOCAL2_BASE_URL",
+                "LOCAL2_URL",
+                "CUSTOM2_BASE_URL",
+            ],
+            &["LOCAL2_API_KEY", "APP_LOCAL2_API_KEY", "CUSTOM2_API_KEY"],
+            &["LOCAL2_MODEL", "APP_LOCAL2_MODEL", "CUSTOM2_MODEL"],
+        );
 
-        // Environment variable overrides for local2
-        if let Some(url) = first_trimmed_env(&[
-            "LOCAL2_BASE_URL",
-            "APP_LOCAL2_BASE_URL",
-            "LOCAL2_URL",
-            "CUSTOM2_BASE_URL",
-        ]) {
-            let entry = config.local2.get_or_insert_with(Default::default);
-            entry.base_url = Some(url.trim_end_matches('/').to_string());
-        }
-        if let Some(key) =
-            first_trimmed_env(&["LOCAL2_API_KEY", "APP_LOCAL2_API_KEY", "CUSTOM2_API_KEY"])
-        {
-            let entry = config.local2.get_or_insert_with(Default::default);
-            entry.api_key = Some(key);
-        }
-        if let Some(model) =
-            first_trimmed_env(&["LOCAL2_MODEL", "APP_LOCAL2_MODEL", "CUSTOM2_MODEL"])
-        {
-            let entry = config.local2.get_or_insert_with(Default::default);
-            entry.model = Some(model);
-        }
-
-        // Normalize base URLs for local1 and local2
-        if let Some(ref mut l1) = config.local1
-            && let Some(ref mut url) = l1.base_url
-        {
-            *url = url.trim().trim_end_matches('/').to_string();
-        }
-        if let Some(ref mut l2) = config.local2
-            && let Some(ref mut url) = l2.base_url
-        {
-            *url = url.trim().trim_end_matches('/').to_string();
-        }
-
-        if let Some(pass) = first_non_empty_env(&[
+        if let Some(pass) = first_trimmed_env(&[
             "SURREAL_PASS",
             "SURREALDB_PASS",
             "APP_SURREALDB_PASS",
@@ -1172,7 +1177,7 @@ impl AppConfig {
             config.db.password = Some(pass);
         }
 
-        if let Some(user) = first_non_empty_env(&[
+        if let Some(user) = first_trimmed_env(&[
             "SURREAL_USER",
             "SURREALDB_USER",
             "APP_SURREALDB_USER",
@@ -1184,7 +1189,7 @@ impl AppConfig {
             config.db.username = Some(user);
         }
 
-        if let Some(endpoint) = first_non_empty_env(&[
+        if let Some(endpoint) = first_trimmed_env(&[
             "SURREAL_URL",
             "SURREALDB_URL",
             "DB_ENDPOINT",
@@ -1195,7 +1200,7 @@ impl AppConfig {
             config.db.endpoint = endpoint;
         }
 
-        if let Some(ns) = first_non_empty_env(&[
+        if let Some(ns) = first_trimmed_env(&[
             "SURREAL_NS",
             "SURREALDB_NS",
             "APP_SURREALDB_NS",
@@ -1206,7 +1211,7 @@ impl AppConfig {
             config.db.namespace = ns;
         }
 
-        if let Some(db) = first_non_empty_env(&[
+        if let Some(db) = first_trimmed_env(&[
             "SURREAL_DB",
             "SURREALDB_DB",
             "APP_SURREALDB_DB",
@@ -1217,11 +1222,11 @@ impl AppConfig {
             config.db.database = db;
         }
 
-        if let Some(host) = first_non_empty_env(&["GRPC_HOST", "APP_GRPC_HOST"]) {
+        if let Some(host) = first_trimmed_env(&["GRPC_HOST", "APP_GRPC_HOST"]) {
             config.grpc.host = host;
         }
 
-        if let Some(port_str) = first_raw_env(&["GRPC_PORT", "APP_GRPC_PORT"])
+        if let Some(port_str) = first_trimmed_env(&["GRPC_PORT", "APP_GRPC_PORT"])
             && let Ok(port) = port_str.parse::<u16>()
         {
             config.grpc.port = port;
@@ -1407,7 +1412,7 @@ impl AppConfig {
 
         if let Some(ps) = first_raw_env(&["AWS_S3_PATH_STYLE", "S3_PATH_STYLE"]) {
             let entry = config.s3.entry("default".to_string()).or_default();
-            entry.path_style = Some(ps.eq_ignore_ascii_case("true") || ps == "1");
+            entry.path_style = Some(parse_bool_flag(&ps));
         }
 
         Ok(config)
@@ -1422,15 +1427,8 @@ impl AppConfig {
         let mut count = 0;
 
         let extract_str = |keys: &[String]| -> Option<String> {
-            for key in keys {
-                if let Some(val) = secret_map.get(key)
-                    && let Some(s) = val.as_str()
-                    && !s.is_empty()
-                {
-                    return Some(s.to_string());
-                }
-            }
-            None
+            keys.iter()
+                .find_map(|key| non_empty_trimmed_value(secret_map.get(key)))
         };
 
         if let Some(key) = extract_str(&self.vault.keys.gemini_api_key) {
@@ -1535,67 +1533,20 @@ impl AppConfig {
             count += 1;
         }
 
-        if let Some(val) = secret_map
-            .get("local1_base_url")
-            .or_else(|| secret_map.get("custom1_base_url"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let entry = self.local1.get_or_insert_with(Default::default);
-            entry.base_url = Some(val.trim().trim_end_matches('/').to_string());
-            count += 1;
-        }
-        if let Some(val) = secret_map
-            .get("local1_api_key")
-            .or_else(|| secret_map.get("custom1_api_key"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let entry = self.local1.get_or_insert_with(Default::default);
-            entry.api_key = Some(val.trim().to_string());
-            count += 1;
-        }
-        if let Some(val) = secret_map
-            .get("local1_model")
-            .or_else(|| secret_map.get("custom1_model"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let entry = self.local1.get_or_insert_with(Default::default);
-            entry.model = Some(val.trim().to_string());
-            count += 1;
-        }
-
-        if let Some(val) = secret_map
-            .get("local2_base_url")
-            .or_else(|| secret_map.get("custom2_base_url"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let entry = self.local2.get_or_insert_with(Default::default);
-            entry.base_url = Some(val.trim().trim_end_matches('/').to_string());
-            count += 1;
-        }
-        if let Some(val) = secret_map
-            .get("local2_api_key")
-            .or_else(|| secret_map.get("custom2_api_key"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let entry = self.local2.get_or_insert_with(Default::default);
-            entry.api_key = Some(val.trim().to_string());
-            count += 1;
-        }
-        if let Some(val) = secret_map
-            .get("local2_model")
-            .or_else(|| secret_map.get("custom2_model"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            let entry = self.local2.get_or_insert_with(Default::default);
-            entry.model = Some(val.trim().to_string());
-            count += 1;
-        }
+        count += apply_local_llm_secrets(
+            secret_map,
+            &mut self.local1,
+            &["local1_base_url", "custom1_base_url"],
+            &["local1_api_key", "custom1_api_key"],
+            &["local1_model", "custom1_model"],
+        );
+        count += apply_local_llm_secrets(
+            secret_map,
+            &mut self.local2,
+            &["local2_base_url", "custom2_base_url"],
+            &["local2_api_key", "custom2_api_key"],
+            &["local2_model", "custom2_model"],
+        );
 
         if let Some(pass) = extract_str(&self.vault.keys.ai_db_password) {
             self.db.password = Some(pass);
@@ -1626,11 +1577,10 @@ impl AppConfig {
             let extract_nested = |keys: &[String]| -> Option<String> {
                 for key in keys {
                     let bare_key = key.strip_prefix("db_").unwrap_or(key.as_str());
-                    if let Some(val) = db_val.get(key).or_else(|| db_val.get(bare_key))
-                        && let Some(s) = val.as_str()
-                        && !s.is_empty()
+                    if let Some(s) =
+                        non_empty_trimmed_value(db_val.get(key).or_else(|| db_val.get(bare_key)))
                     {
-                        return Some(s.to_string());
+                        return Some(s);
                     }
                 }
                 None
@@ -1672,12 +1622,21 @@ impl AppConfig {
             count += 1;
         }
 
+        if let Some(pub_key) = [
+            "oauth_jwt_public_key",
+            "grpc_oauth_jwt_public_key",
+            "jwt_public_key",
+        ]
+        .iter()
+        .find_map(|k| non_empty_trimmed_value(secret_map.get(*k)))
+        {
+            self.grpc.auth.oauth.jwt_public_key = Some(pub_key);
+            count += 1;
+        }
+
         if let Some(oauth_secret) = extract_str(&self.vault.keys.ai_grpc_oauth_secret) {
             self.grpc.auth.oauth.client_secret = Some(oauth_secret.clone());
-            if self.grpc.auth.oauth.jwt_secret.is_none()
-                && self.grpc.auth.oauth.well_known_url.is_none()
-                && self.grpc.auth.oauth.jwks_url.is_none()
-            {
+            if should_fallback_oauth_jwt_secret(&self.grpc.auth.oauth) {
                 self.grpc.auth.oauth.jwt_secret = Some(oauth_secret);
             }
             count += 1;
@@ -1689,61 +1648,58 @@ impl AppConfig {
                 .and_then(|v| v.as_object())
                 .unwrap_or(grpc_val);
 
-            if self.grpc.auth.admin_password.is_none() {
+            if !has_non_empty_str(self.grpc.auth.admin_password.as_deref()) {
                 for key in &self.vault.keys.ai_grpc_admin_password {
                     let bare_key = key.strip_prefix("grpc_").unwrap_or(key.as_str());
-                    if let Some(p) = auth_val
-                        .get(key)
-                        .or_else(|| auth_val.get(bare_key))
-                        .and_then(|v| v.as_str())
-                        && !p.is_empty()
-                    {
-                        self.grpc.auth.admin_password = Some(p.to_string());
+                    if let Some(p) = non_empty_trimmed_value(
+                        auth_val.get(key).or_else(|| auth_val.get(bare_key)),
+                    ) {
+                        self.grpc.auth.admin_password = Some(p);
                         count += 1;
                         break;
                     }
                 }
             }
 
-            if self.grpc.auth.oauth.client_id.is_none() {
+            if !has_non_empty_str(self.grpc.auth.oauth.client_id.as_deref()) {
                 for key in &self.vault.keys.ai_grpc_oauth_client_id {
                     let bare_key = key
                         .strip_prefix("grpc_")
                         .or_else(|| key.strip_prefix("ai_grpc_"))
                         .or_else(|| key.strip_prefix("oauth_"))
                         .unwrap_or(key.as_str());
-                    if let Some(s) = auth_val
-                        .get(key)
-                        .or_else(|| auth_val.get(bare_key))
-                        .and_then(|v| v.as_str())
-                        && !s.is_empty()
-                    {
-                        self.grpc.auth.oauth.client_id = Some(s.to_string());
+                    if let Some(s) = non_empty_trimmed_value(
+                        auth_val.get(key).or_else(|| auth_val.get(bare_key)),
+                    ) {
+                        self.grpc.auth.oauth.client_id = Some(s);
                         count += 1;
                         break;
                     }
                 }
             }
 
-            if self.grpc.auth.oauth.client_secret.is_none() {
+            if !has_non_empty_str(self.grpc.auth.oauth.jwt_public_key.as_deref())
+                && let Some(pub_key) = ["oauth_jwt_public_key", "jwt_public_key"]
+                    .iter()
+                    .find_map(|k| non_empty_trimmed_value(auth_val.get(*k)))
+            {
+                self.grpc.auth.oauth.jwt_public_key = Some(pub_key);
+                count += 1;
+            }
+
+            if !has_non_empty_str(self.grpc.auth.oauth.client_secret.as_deref()) {
                 for key in &self.vault.keys.ai_grpc_oauth_secret {
                     let bare_key = key
                         .strip_prefix("grpc_")
                         .or_else(|| key.strip_prefix("ai_grpc_"))
                         .or_else(|| key.strip_prefix("oauth_"))
                         .unwrap_or(key.as_str());
-                    if let Some(s) = auth_val
-                        .get(key)
-                        .or_else(|| auth_val.get(bare_key))
-                        .and_then(|v| v.as_str())
-                        && !s.is_empty()
-                    {
-                        self.grpc.auth.oauth.client_secret = Some(s.to_string());
-                        if self.grpc.auth.oauth.jwt_secret.is_none()
-                            && self.grpc.auth.oauth.well_known_url.is_none()
-                            && self.grpc.auth.oauth.jwks_url.is_none()
-                        {
-                            self.grpc.auth.oauth.jwt_secret = Some(s.to_string());
+                    if let Some(s) = non_empty_trimmed_value(
+                        auth_val.get(key).or_else(|| auth_val.get(bare_key)),
+                    ) {
+                        self.grpc.auth.oauth.client_secret = Some(s.clone());
+                        if should_fallback_oauth_jwt_secret(&self.grpc.auth.oauth) {
+                            self.grpc.auth.oauth.jwt_secret = Some(s);
                         }
                         count += 1;
                         break;
@@ -1763,15 +1719,16 @@ impl AppConfig {
                         .strip_prefix("qwen_")
                         .or_else(|| key.strip_prefix("dashscope_"))
                         .unwrap_or(key.as_str());
-                    if let Some(val) = qwen_val
-                        .get(key)
-                        .or_else(|| qwen_val.get(bare_key))
-                        .or_else(|| bare_key.strip_prefix("api_").and_then(|k| qwen_val.get(k)))
-                        .or_else(|| bare_key.strip_prefix("base_").and_then(|k| qwen_val.get(k)))
-                        && let Some(s) = val.as_str()
-                        && !s.is_empty()
-                    {
-                        return Some(s.to_string());
+                    if let Some(s) = non_empty_trimmed_value(
+                        qwen_val
+                            .get(key)
+                            .or_else(|| qwen_val.get(bare_key))
+                            .or_else(|| bare_key.strip_prefix("api_").and_then(|k| qwen_val.get(k)))
+                            .or_else(|| {
+                                bare_key.strip_prefix("base_").and_then(|k| qwen_val.get(k))
+                            }),
+                    ) {
+                        return Some(s);
                     }
                 }
                 None
@@ -1784,7 +1741,7 @@ impl AppConfig {
                 count += 1;
             }
             if let Some(url) = extract_nested(&self.vault.keys.qwen_base_url) {
-                self.qwen_base_url = url.trim().trim_end_matches('/').to_string();
+                self.qwen_base_url = url.trim_end_matches('/').to_string();
                 count += 1;
             }
             for key in &self.vault.keys.fallback_models {
@@ -1808,58 +1765,45 @@ impl AppConfig {
 
         if let Some(s3_val) = secret_map.get("s3").and_then(|v| v.as_object()) {
             let entry = self.s3.entry("default".to_string()).or_default();
-            if let Some(endpoint) = s3_val
-                .get("endpoint")
-                .or_else(|| s3_val.get("url"))
-                .and_then(|v| v.as_str())
-                && !endpoint.is_empty()
+            if let Some(endpoint) =
+                non_empty_trimmed_value(s3_val.get("endpoint").or_else(|| s3_val.get("url")))
             {
-                entry.endpoint = Some(endpoint.to_string());
+                entry.endpoint = Some(endpoint);
                 count += 1;
             }
-            if let Some(bucket) = s3_val.get("bucket").and_then(|v| v.as_str())
-                && !bucket.is_empty()
-            {
-                entry.bucket = Some(bucket.to_string());
+            if let Some(bucket) = non_empty_trimmed_value(s3_val.get("bucket")) {
+                entry.bucket = Some(bucket);
                 count += 1;
             }
-            if let Some(key) = s3_val
-                .get("access_key")
-                .or_else(|| s3_val.get("key"))
-                .and_then(|v| v.as_str())
-                && !key.is_empty()
+            if let Some(key) =
+                non_empty_trimmed_value(s3_val.get("access_key").or_else(|| s3_val.get("key")))
             {
-                entry.access_key = Some(key.to_string());
+                entry.access_key = Some(key);
                 count += 1;
             }
-            if let Some(secret) = s3_val
-                .get("secret_key")
-                .or_else(|| s3_val.get("secret"))
-                .and_then(|v| v.as_str())
-                && !secret.is_empty()
+            if let Some(secret) =
+                non_empty_trimmed_value(s3_val.get("secret_key").or_else(|| s3_val.get("secret")))
             {
-                entry.secret_key = Some(secret.to_string());
+                entry.secret_key = Some(secret);
                 count += 1;
             }
         }
-        if let Some(key) = secret_map
-            .get("s3_access_key")
-            .or_else(|| secret_map.get("s3_key"))
-            .and_then(|v| v.as_str())
-            && !key.is_empty()
-        {
+        if let Some(key) = non_empty_trimmed_value(
+            secret_map
+                .get("s3_access_key")
+                .or_else(|| secret_map.get("s3_key")),
+        ) {
             let entry = self.s3.entry("default".to_string()).or_default();
-            entry.access_key = Some(key.to_string());
+            entry.access_key = Some(key);
             count += 1;
         }
-        if let Some(secret) = secret_map
-            .get("s3_secret_key")
-            .or_else(|| secret_map.get("s3_secret"))
-            .and_then(|v| v.as_str())
-            && !secret.is_empty()
-        {
+        if let Some(secret) = non_empty_trimmed_value(
+            secret_map
+                .get("s3_secret_key")
+                .or_else(|| secret_map.get("s3_secret")),
+        ) {
             let entry = self.s3.entry("default".to_string()).or_default();
-            entry.secret_key = Some(secret.to_string());
+            entry.secret_key = Some(secret);
             count += 1;
         }
 
@@ -2774,8 +2718,7 @@ qwen_fallback_models = '["qwen3.5-plus", "qwen-turbo"]'
 
     #[test]
     fn test_load_from_config_fallback_models_env_overrides() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         struct EnvReset;
         impl Drop for EnvReset {
@@ -2852,5 +2795,147 @@ qwen_fallback_models = '["qwen3.5-plus", "qwen-turbo"]'
                 .and_then(|q| q.fallback_models.as_ref()),
             Some(&vec!["qwen3.5-flash".to_string(), "qwen-plus".to_string()])
         );
+    }
+
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_load_from_config_trims_env_vars() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct EnvReset;
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                unsafe {
+                    for k in [
+                        "GEMINI_API_KEY",
+                        "SURREAL_URL",
+                        "SURREAL_NS",
+                        "SURREAL_DB",
+                        "SURREAL_USER",
+                        "SURREAL_PASS",
+                        "GRPC_HOST",
+                        "GRPC_PORT",
+                    ] {
+                        std::env::remove_var(k);
+                    }
+                }
+            }
+        }
+        let _reset = EnvReset;
+
+        unsafe {
+            std::env::set_var("GEMINI_API_KEY", "  gem-key\n");
+            std::env::set_var("SURREAL_URL", " http://127.0.0.1:8000 \n");
+            std::env::set_var("SURREAL_NS", "\tprod_ns ");
+            std::env::set_var("SURREAL_DB", " prod_db\n");
+            std::env::set_var("SURREAL_USER", " db_user ");
+            std::env::set_var("SURREAL_PASS", " db_pass\n");
+            std::env::set_var("GRPC_HOST", " 0.0.0.0 ");
+            std::env::set_var("GRPC_PORT", " 50099\n");
+        }
+
+        let cfg = AppConfig::load_from_config().unwrap();
+        assert_eq!(cfg.gemini_api_key, "gem-key");
+        assert_eq!(cfg.db.endpoint, "http://127.0.0.1:8000");
+        assert_eq!(cfg.db.namespace, "prod_ns");
+        assert_eq!(cfg.db.database, "prod_db");
+        assert_eq!(cfg.db.username.as_deref(), Some("db_user"));
+        assert_eq!(cfg.db.password.as_deref(), Some("db_pass"));
+        assert_eq!(cfg.grpc.host, "0.0.0.0");
+        assert_eq!(cfg.grpc.port, 50099);
+    }
+
+    #[test]
+    fn test_apply_secret_data_ignores_whitespace_and_handles_oauth_jwt_public_key() {
+        let mut config = AppConfig {
+            gemini_api_key: "existing-gemini".to_string(),
+            qwen_api_key: "existing-qwen".to_string(),
+            db: DatabaseConfig {
+                endpoint: "http://existing:8000".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let whitespace_json = serde_json::json!({
+            "gemini_api_key": "   \n\t ",
+            "qwen_api_key": "   ",
+            "local1_base_url": "  ",
+            "local2_api_key": "\t",
+            "db": { "endpoint": "   ", "password": "  " },
+            "s3": { "endpoint": " ", "bucket": " ", "access_key": " ", "secret_key": " " },
+            "s3_access_key": "  ",
+            "s3_secret_key": "\n"
+        });
+        assert_eq!(
+            config.apply_secret_data(whitespace_json.as_object().unwrap()),
+            0
+        );
+        assert_eq!(config.gemini_api_key, "existing-gemini");
+        assert_eq!(config.qwen_api_key, "existing-qwen");
+        assert_eq!(config.db.endpoint, "http://existing:8000");
+        assert!(config.local1.is_none());
+        assert!(config.local2.is_none());
+
+        // Whitespace-only well_known_url / jwks_url should NOT block client_secret -> jwt_secret fallback
+        let mut cfg_blank_urls = AppConfig::default();
+        cfg_blank_urls.grpc.auth.oauth.well_known_url = Some("   ".to_string());
+        cfg_blank_urls.grpc.auth.oauth.jwks_url = Some("\t".to_string());
+        let secret1 = serde_json::json!({
+            "oauth_secret": "  my-oauth-secret \n"
+        });
+        assert_eq!(
+            cfg_blank_urls.apply_secret_data(secret1.as_object().unwrap()),
+            1
+        );
+        assert_eq!(
+            cfg_blank_urls.grpc.auth.oauth.client_secret.as_deref(),
+            Some("my-oauth-secret")
+        );
+        assert_eq!(
+            cfg_blank_urls.grpc.auth.oauth.jwt_secret.as_deref(),
+            Some("my-oauth-secret")
+        );
+
+        // Configured jwt_public_key (or provided in secret_map) prevents fallback to jwt_secret
+        let mut cfg_pubkey = AppConfig::default();
+        cfg_pubkey.grpc.auth.oauth.jwt_public_key =
+            Some("-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----".to_string());
+        assert_eq!(
+            cfg_pubkey.apply_secret_data(secret1.as_object().unwrap()),
+            1
+        );
+        assert_eq!(
+            cfg_pubkey.grpc.auth.oauth.client_secret.as_deref(),
+            Some("my-oauth-secret")
+        );
+        assert_eq!(cfg_pubkey.grpc.auth.oauth.jwt_secret, None);
+
+        let mut cfg_secret_pubkey = AppConfig::default();
+        let secret_with_pubkey = serde_json::json!({
+            "jwt_public_key": "  PEM_KEY_DATA  ",
+            "oauth_secret": "client-sec"
+        });
+        assert_eq!(
+            cfg_secret_pubkey.apply_secret_data(secret_with_pubkey.as_object().unwrap()),
+            2
+        );
+        assert_eq!(
+            cfg_secret_pubkey.grpc.auth.oauth.jwt_public_key.as_deref(),
+            Some("PEM_KEY_DATA")
+        );
+        assert_eq!(cfg_secret_pubkey.grpc.auth.oauth.jwt_secret, None);
+    }
+
+    #[test]
+    fn test_grpc_oauth_is_configured_whitespace_static_tokens() {
+        let mut oauth = GrpcOauthConfig {
+            static_tokens: vec!["   ".to_string()],
+            ..Default::default()
+        };
+        assert!(!oauth.is_configured());
+        oauth.static_tokens = vec!["valid-token".to_string()];
+        assert!(oauth.is_configured());
     }
 }

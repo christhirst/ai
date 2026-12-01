@@ -1,5 +1,13 @@
-use crate::db::{AppDb, escape_surreal_str};
+use crate::db::{AppDb, escape_surreal_str, format_surreal_ident, quote_raw_surreal_ident};
 use surrealdb::{Connection, Surreal};
+
+fn extract_defined_table_names(info: &serde_json::Value) -> Vec<String> {
+    if let Some(tables_obj) = info.get("tables").and_then(|t| t.as_object()) {
+        tables_obj.keys().cloned().collect()
+    } else {
+        Vec::new()
+    }
+}
 
 pub trait SchemaIntrospectable {
     fn db_info(
@@ -29,18 +37,15 @@ impl<C: Connection + Send + Sync> SchemaIntrospectable for Surreal<C> {
         &self,
         table: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        let mut response = self.query(format!("INFO FOR TABLE {table}")).await?;
+        let safe_table = format_surreal_ident(table)?;
+        let mut response = self.query(format!("INFO FOR TABLE {safe_table}")).await?;
         let info: Option<serde_json::Value> = response.take(0)?;
         Ok(info.unwrap_or(serde_json::Value::Null))
     }
 
     async fn defined_tables(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let info = self.db_info().await?;
-        if let Some(tables_obj) = info.get("tables").and_then(|t| t.as_object()) {
-            Ok(tables_obj.keys().cloned().collect())
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(extract_defined_table_names(&info))
     }
 
     async fn execute_query(
@@ -72,17 +77,18 @@ impl SchemaIntrospectable for AppDb {
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         match self {
             AppDb::Local(local) => local.table_info(table).await,
-            AppDb::Remote(remote) => remote.query_raw(&format!("INFO FOR TABLE {table}")).await,
+            AppDb::Remote(remote) => {
+                let safe_table = format_surreal_ident(table)?;
+                remote
+                    .query_raw(&format!("INFO FOR TABLE {safe_table}"))
+                    .await
+            }
         }
     }
 
     async fn defined_tables(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let info = self.db_info().await?;
-        if let Some(tables_obj) = info.get("tables").and_then(|t| t.as_object()) {
-            Ok(tables_obj.keys().cloned().collect())
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(extract_defined_table_names(&info))
     }
 
     async fn execute_query(
@@ -187,8 +193,9 @@ pub fn build_preserve_table_comment_sql(
     escaped_comment: &str,
     existing_def: Option<&str>,
 ) -> String {
+    let safe_table = format_surreal_ident(table).unwrap_or_else(|_| quote_raw_surreal_ident(table));
     let Some(def) = existing_def.map(str::trim).filter(|s| !s.is_empty()) else {
-        return format!("DEFINE TABLE OVERWRITE {table} COMMENT '{escaped_comment}';");
+        return format!("DEFINE TABLE OVERWRITE {safe_table} COMMENT '{escaped_comment}';");
     };
 
     let masked = mask_quoted_segments(def);
@@ -277,7 +284,7 @@ pub fn build_preserve_table_comment_sql(
         }
     }
 
-    let mut parts = vec![format!("DEFINE TABLE OVERWRITE {table}")];
+    let mut parts = vec![format!("DEFINE TABLE OVERWRITE {safe_table}")];
     if let Some(t) = type_clause {
         parts.push(t);
     }
@@ -299,6 +306,7 @@ pub async fn set_table_comment<T: SchemaIntrospectable>(
     table: &str,
     comment: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = format_surreal_ident(table)?;
     let escaped = escape_surreal_str(comment);
     let db_info = db.db_info().await.ok();
     let existing_def = db_info
@@ -309,6 +317,38 @@ pub async fn set_table_comment<T: SchemaIntrospectable>(
     let sql = build_preserve_table_comment_sql(table, &escaped, existing_def);
     db.execute_query(&sql).await?;
     Ok(())
+}
+
+/// Extracts the string literal argument of an unquoted `COMMENT` clause from a table definition.
+fn extract_table_comment(def_str: &str) -> String {
+    let masked = mask_quoted_segments(def_str);
+    let upper = masked.to_ascii_uppercase();
+    let tokens = collect_upper_tokens(&upper);
+
+    for &(_start, end, tok) in &tokens {
+        if tok == "COMMENT" {
+            let after_kw = def_str[end..].trim_start();
+            let mut chars = after_kw.chars();
+            if let Some(quote) = chars.next().filter(|&c| c == '\'' || c == '"') {
+                let mut extracted = String::new();
+                let mut escaped = false;
+                for ch in chars {
+                    if escaped {
+                        extracted.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == quote {
+                        break;
+                    } else {
+                        extracted.push(ch);
+                    }
+                }
+                return extracted;
+            }
+        }
+    }
+    String::new()
 }
 
 /// Metadata summary for a table schema.
@@ -326,6 +366,7 @@ pub async fn get_table_schema_summary<T: SchemaIntrospectable>(
     db: &T,
     table: &str,
 ) -> Result<TableSchemaSummary, Box<dyn std::error::Error>> {
+    let _ = format_surreal_ident(table)?;
     let raw_info = db.table_info(table).await?;
     let db_info = db.db_info().await?;
 
@@ -342,33 +383,13 @@ pub async fn get_table_schema_summary<T: SchemaIntrospectable>(
         }
     }
 
-    let mut comment = String::new();
-    if let Some(tables_obj) = db_info.get("tables").and_then(|t| t.as_object())
-        && let Some(tbl_def) = tables_obj.get(table)
-    {
-        let def_str = tbl_def.as_str().unwrap_or_default();
-        if let Some(c_idx) = def_str.find("COMMENT ") {
-            let after_kw = def_str[c_idx + 8..].trim_start();
-            let mut chars = after_kw.chars();
-            if let Some(quote) = chars.next().filter(|&c| c == '\'' || c == '"') {
-                let mut extracted = String::new();
-                let mut escaped = false;
-                for ch in chars {
-                    if escaped {
-                        extracted.push(ch);
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == quote {
-                        break;
-                    } else {
-                        extracted.push(ch);
-                    }
-                }
-                comment = extracted;
-            }
-        }
-    }
+    let comment = db_info
+        .get("tables")
+        .and_then(|t| t.as_object())
+        .and_then(|tables_obj| tables_obj.get(table))
+        .and_then(|tbl_def| tbl_def.as_str())
+        .map(extract_table_comment)
+        .unwrap_or_default();
 
     Ok(TableSchemaSummary {
         table_name: table.to_string(),
@@ -377,4 +398,69 @@ pub async fn get_table_schema_summary<T: SchemaIntrospectable>(
         field_names,
         raw_info,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_memory_db;
+
+    #[test]
+    fn test_extract_table_comment_ignores_quoted_and_identifier_false_positives() {
+        let def = "DEFINE TABLE incident_source TYPE NORMAL SCHEMAFULL \
+                   COMMENT 'Real \\'prompt\\' text' \
+                   PERMISSIONS FOR select WHERE note = 'COMMENT \\'fake\\'' AND MY_COMMENT = 'ignored'";
+        assert_eq!(extract_table_comment(def), "Real 'prompt' text");
+
+        let comment_later = "DEFINE TABLE t SCHEMAFULL \
+                             PERMISSIONS FOR select WHERE comment = 'not this' \
+                             comment \"Double quoted\"";
+        assert_eq!(extract_table_comment(comment_later), "Double quoted");
+    }
+
+    #[test]
+    fn test_build_preserve_table_comment_sql_quotes_hyphenated_table() {
+        let sql = build_preserve_table_comment_sql("my-table", "Track events", None);
+        assert_eq!(
+            sql,
+            "DEFINE TABLE OVERWRITE `my-table` COMMENT 'Track events';"
+        );
+
+        let unsafe_sql = build_preserve_table_comment_sql("bad; DROP TABLE x", "hi", None);
+        assert_eq!(
+            unsafe_sql,
+            "DEFINE TABLE OVERWRITE `bad; DROP TABLE x` COMMENT 'hi';"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_schema_introspection_rejects_invalid_table_and_handles_hyphenated_table() {
+        let db = AppDb::Local(init_memory_db("schema_ns", "schema_db").await.unwrap());
+
+        assert!(get_table_info(&db, "bad; DROP TABLE x").await.is_err());
+        assert!(
+            set_table_comment(&db, "bad; DROP TABLE x", "hi")
+                .await
+                .is_err()
+        );
+        assert!(
+            get_table_schema_summary(&db, "bad; DROP TABLE x")
+                .await
+                .is_err()
+        );
+
+        execute_surrealql(
+            &db,
+            "DEFINE TABLE `my-table` SCHEMAFULL; DEFINE FIELD url ON TABLE `my-table` TYPE string;",
+        )
+        .await
+        .unwrap();
+        set_table_comment(&db, "my-table", "Hyphenated table comment")
+            .await
+            .unwrap();
+        let summary = get_table_schema_summary(&db, "my-table").await.unwrap();
+        assert_eq!(summary.table_name, "my-table");
+        assert_eq!(summary.comment, "Hyphenated table comment");
+        assert_eq!(summary.field_names, vec!["url".to_string()]);
+    }
 }

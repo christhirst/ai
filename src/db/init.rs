@@ -1,5 +1,7 @@
 use crate::config::DatabaseConfig;
+use crate::db::format_surreal_ident;
 use std::sync::Arc;
+use std::time::Duration;
 use surrealdb::engine::local::{Db, Mem};
 use surrealdb::{Result as SurrealResult, Surreal};
 use tokio::sync::RwLock;
@@ -39,14 +41,33 @@ pub struct HttpDbClient {
 
 impl HttpDbClient {
     pub fn new(config: &DatabaseConfig) -> Self {
+        Self::with_timeouts(config, Duration::from_secs(10), Duration::from_secs(60))
+    }
+
+    pub(crate) fn with_timeouts(
+        config: &DatabaseConfig,
+        connect_timeout: Duration,
+        timeout: Duration,
+    ) -> Self {
         let base_url = normalize_base_url(&config.endpoint);
+        let client = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to build configured reqwest client for HttpDbClient, falling back to default"
+                );
+                reqwest::Client::new()
+            });
         Self {
             endpoint: base_url,
             namespace: config.namespace.clone(),
             database: config.database.clone(),
             username: config.username.clone(),
             password: config.password.clone(),
-            client: reqwest::Client::new(),
+            client,
             auth_token: Arc::new(RwLock::new(None)),
         }
     }
@@ -151,8 +172,10 @@ impl HttpDbClient {
         &self,
         sql: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let safe_ns = format_surreal_ident(&self.namespace)?;
+        let safe_db = format_surreal_ident(&self.database)?;
         let url = format!("{}/sql", self.endpoint);
-        let full_query = format!("USE NS {} DB {}; {}", self.namespace, self.database, sql);
+        let full_query = format!("USE NS {safe_ns} DB {safe_db}; {sql}");
 
         let make_request = |token: Option<String>| {
             let mut req = self
@@ -179,13 +202,18 @@ impl HttpDbClient {
             && self.username.is_some()
             && self.password.is_some()
         {
-            let refreshed_token = {
-                let res = self.signin().await;
-                res.ok()
-            };
-            if let Some(new_token) = refreshed_token {
-                response = make_request(Some(new_token)).send().await?;
-            }
+            let new_token = self
+                .signin()
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to refresh SurrealDB auth token after 401 response"
+                    );
+                    format!("SurrealDB HTTP 401 Unauthorized and token refresh signin failed: {e}")
+                        .into()
+                })?;
+            response = make_request(Some(new_token)).send().await?;
         }
 
         let status = response.status();
@@ -263,4 +291,122 @@ pub async fn init_db_from_config(
     };
     db.check_auth().await?;
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::test_support::spawn_sequence_http_server;
+    use tokio::net::TcpListener;
+
+    fn remote_cfg(addr: std::net::SocketAddr, ns: &str, db: &str) -> DatabaseConfig {
+        DatabaseConfig {
+            endpoint: format!("http://{addr}"),
+            namespace: ns.to_string(),
+            database: db.to_string(),
+            username: Some("admin".to_string()),
+            password: Some("secret".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_401_refreshes_token_and_retries() {
+        let (addr, server) = spawn_sequence_http_server(3, |idx, req| match idx {
+            0 => {
+                assert!(req.starts_with("POST /sql "));
+                (401, "expired token".to_string())
+            }
+            1 => {
+                assert!(req.starts_with("POST /rpc "));
+                (200, r#"{"result":"fresh-jwt-token"}"#.to_string())
+            }
+            2 => {
+                assert!(req.starts_with("POST /sql "));
+                assert!(
+                    req.contains("Authorization: Bearer fresh-jwt-token")
+                        || req.contains("authorization: Bearer fresh-jwt-token")
+                );
+                (
+                    200,
+                    r#"[{"status":"OK","result":[{"ok":true}]}]"#.to_string(),
+                )
+            }
+            _ => unreachable!(),
+        })
+        .await;
+
+        let client = HttpDbClient::new(&remote_cfg(addr, "my-ns", "my_db"));
+        let res = client.query_raw("RETURN 1;").await.unwrap();
+        assert_eq!(res, serde_json::json!([{"ok": true}]));
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("USE NS `my-ns` DB my_db; RETURN 1;"));
+        assert_eq!(
+            client.auth_token.read().await.as_deref(),
+            Some("fresh-jwt-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_401_propagates_signin_error() {
+        let (addr, server) = spawn_sequence_http_server(2, |idx, _req| match idx {
+            0 => (401, "unauthorized".to_string()),
+            1 => (
+                403,
+                r#"{"error":{"message":"invalid credentials"}}"#.to_string(),
+            ),
+            _ => unreachable!(),
+        })
+        .await;
+
+        let client = HttpDbClient::new(&remote_cfg(addr, "data", "ai"));
+        let err = client.query_raw("INFO FOR DB").await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("token refresh signin failed") && msg.contains("403"),
+            "Expected signin error details to propagate, got: {msg}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_rejects_invalid_ns_or_db_identifier() {
+        let client = HttpDbClient::new(&DatabaseConfig {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            namespace: "bad; DROP TABLE users".to_string(),
+            database: "ai".to_string(),
+            username: None,
+            password: None,
+        });
+        let err = client.query_raw("INFO FOR DB").await.unwrap_err();
+        assert!(err.to_string().contains("Invalid SurrealQL identifier"));
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_enforces_request_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stalled = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let client = HttpDbClient::with_timeouts(
+            &remote_cfg(addr, "data", "ai"),
+            Duration::from_millis(200),
+            Duration::from_millis(100),
+        );
+        let started = std::time::Instant::now();
+        let err = client.query_raw("INFO FOR DB").await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Timeout should fire quickly, took {elapsed:?}"
+        );
+        let is_timeout = err
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|re| re.is_timeout());
+        assert!(is_timeout, "Expected reqwest timeout error, got: {err:?}");
+    }
 }
