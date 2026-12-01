@@ -1,12 +1,13 @@
 pub mod auth;
 pub mod client;
-pub mod exa_tool;
 pub mod extractor;
 pub mod file_attachment;
 pub mod intervals;
-pub mod octen_tool;
 pub mod s3_fetcher;
 pub mod service;
+
+pub use crate::agents::tools::exa as exa_tool;
+pub use crate::agents::tools::octen as octen_tool;
 
 pub mod pb {
     tonic::include_proto!("table_populator");

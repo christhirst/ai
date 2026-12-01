@@ -1,3 +1,4 @@
+use super::build_tool_http_client;
 use rig::tool::{PortableTool, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -215,17 +216,6 @@ pub fn parse_octen_results(raw: &Value) -> Vec<OctenResultItem> {
     }
 }
 
-fn build_octen_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "Failed to build configured Octen reqwest client, falling back to default");
-            reqwest::Client::new()
-        })
-}
-
 async fn post_octen_json(
     client: &reqwest::Client,
     base_url: &str,
@@ -271,7 +261,7 @@ pub struct OctenSearchTool {
 impl OctenSearchTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            client: build_octen_http_client(),
+            client: build_tool_http_client("Octen"),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
         }
@@ -427,7 +417,7 @@ impl PortableTool for OctenSearchTool {
             &Value::Object(payload),
         )
         .await
-        .map_err(|err| {
+        .inspect_err(|err| {
             let duration_ms = started_at.elapsed().as_millis() as u64;
             tracing::warn!(
                 query = %query,
@@ -436,7 +426,6 @@ impl PortableTool for OctenSearchTool {
                 error = %err,
                 "OctenSearchTool: web search failed"
             );
-            err
         })?;
 
         let results = parse_octen_results(&raw);
@@ -463,7 +452,7 @@ pub struct OctenExtractTool {
 impl OctenExtractTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            client: build_octen_http_client(),
+            client: build_tool_http_client("Octen"),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
         }
@@ -571,7 +560,7 @@ impl PortableTool for OctenExtractTool {
             &Value::Object(payload),
         )
         .await
-        .map_err(|err| {
+        .inspect_err(|err| {
             let duration_ms = started_at.elapsed().as_millis() as u64;
             tracing::warn!(
                 urls_count = urls_count,
@@ -579,7 +568,6 @@ impl PortableTool for OctenExtractTool {
                 error = %err,
                 "OctenExtractTool: content extraction failed"
             );
-            err
         })?;
 
         let results = parse_octen_results(&raw);

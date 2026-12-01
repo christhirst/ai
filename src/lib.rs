@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod config;
 pub mod db;
 pub mod grpc;
@@ -5,6 +6,10 @@ pub mod prompt;
 pub mod prompt_typed;
 pub mod vault;
 
+pub use agents::{
+    AgentError, AgentRunOptions, AgentRunOutcome, ExhaustedModelTracker, FactCheckOutcome,
+    FactCheckerAgent, SearchToolsSelection, TableExtractorAgent,
+};
 pub use config::{
     AppConfig, DatabaseConfig, ExecutionVariant, GrpcConfig, ModelProvider, PromptConfig,
     PromptTypedConfig,
@@ -19,6 +24,5 @@ use rig::providers::gemini;
 
 /// Creates a Gemini client configured with the given API key.
 pub fn create_gemini_client(api_key: &str) -> Result<gemini::Client, Box<dyn std::error::Error>> {
-    let client = gemini::Client::new(api_key)?;
-    Ok(client)
+    agents::runtime::build_gemini_client(api_key).map_err(Into::into)
 }

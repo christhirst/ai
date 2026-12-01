@@ -1,11 +1,11 @@
+use crate::agents::{
+    AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, SearchToolsSelection,
+    TableExtractorAgent,
+};
 use crate::config::{AppConfig, DatabaseConfig};
 use crate::db::{
     AppDb, escape_surreal_str, execute_surrealql, get_defined_tables, get_table_schema_summary,
     init_db_from_config, insert_dynamic_records, set_table_comment,
-};
-use crate::grpc::extractor::{
-    SearchToolsSelection, extract_table_data_with_search_tools_and_fallback,
-    fact_check_record_with_search_tools_and_fallback,
 };
 use crate::grpc::intervals::{
     DateIntervalStep, generate_interval_steps, inject_timeframe_into_prompt, parse_flexible_date,
@@ -95,20 +95,6 @@ struct PreparedIntervalRun {
 }
 
 #[derive(Clone)]
-struct LlmStepOverrides<'a> {
-    provider: Option<&'a str>,
-    model: Option<&'a str>,
-    temperature: Option<f64>,
-    preamble: Option<&'a str>,
-    enable_grounding: bool,
-    thinking_level: Option<&'a str>,
-    base_url: Option<&'a str>,
-    search_tools: SearchToolsSelection,
-    pub fallback_models: &'a [String],
-    pub exhausted_models: Option<&'a std::sync::Mutex<std::collections::HashSet<String>>>,
-}
-
-#[derive(Clone)]
 pub struct TablePopulatorServiceImpl {
     pub config: Arc<AppConfig>,
     pub db: Arc<AppDb>,
@@ -117,6 +103,46 @@ pub struct TablePopulatorServiceImpl {
 impl TablePopulatorServiceImpl {
     pub fn new(config: Arc<AppConfig>, db: Arc<AppDb>) -> Self {
         Self { config, db }
+    }
+
+    fn build_interval_run_options(
+        req: &PopulateTableIntervalRequest,
+        search_tools: SearchToolsSelection,
+    ) -> AgentRunOptions {
+        AgentRunOptions {
+            provider: req.provider.clone(),
+            model: req.model.clone(),
+            temperature: req.temperature,
+            preamble: req.preamble.clone(),
+            enable_grounding: req.enable_grounding.unwrap_or(true),
+            thinking_level: req.thinking_level.clone(),
+            base_url: req.base_url.clone(),
+            attachments: Vec::new(),
+            search_tools,
+            fallback_models: req.fallback_models.clone(),
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+        }
+    }
+
+    fn build_fact_check_run_options(
+        req: &FactCheckEntriesRequest,
+        search_tools: SearchToolsSelection,
+    ) -> AgentRunOptions {
+        AgentRunOptions {
+            provider: req.provider.clone(),
+            model: req.model.clone(),
+            temperature: req.temperature,
+            preamble: req.preamble.clone(),
+            enable_grounding: true,
+            thinking_level: req.thinking_level.clone(),
+            base_url: req.base_url.clone(),
+            attachments: Vec::new(),
+            search_tools,
+            fallback_models: req.fallback_models.clone(),
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+        }
     }
 
     fn resolve_request_search_tools(
@@ -266,7 +292,7 @@ impl TablePopulatorServiceImpl {
                 .fields
                 .into_iter()
                 .filter(|f| {
-                    let (name, _, _) = crate::grpc::extractor::parse_field_info(f);
+                    let (name, _, _) = crate::agents::schema::parse_field_info(f);
                     !omit_set.contains(name.as_str())
                 })
                 .collect()
@@ -315,7 +341,7 @@ impl TablePopulatorServiceImpl {
         template_prompt: &str,
         table_name: &str,
         prepared: &PreparedIntervalRun,
-        overrides: &LlmStepOverrides<'_>,
+        options: &AgentRunOptions,
     ) -> IntervalIterationResult {
         let step_start = std::time::Instant::now();
         let prompt = inject_timeframe_into_prompt(template_prompt, &step.timeframe_label);
@@ -325,24 +351,9 @@ impl TablePopulatorServiceImpl {
             "PopulateTableInterval starting step"
         );
 
-        let records = match extract_table_data_with_search_tools_and_fallback(
-            &self.config,
-            &prompt,
-            table_name,
-            &prepared.model_fields,
-            overrides.provider,
-            overrides.model,
-            overrides.temperature,
-            overrides.preamble,
-            overrides.enable_grounding,
-            overrides.thinking_level,
-            overrides.base_url,
-            &[],
-            overrides.search_tools.clone(),
-            overrides.fallback_models,
-            overrides.exhausted_models,
-        )
-        .await
+        let records = match TableExtractorAgent::new(&self.config)
+            .extract(table_name, &prompt, &prepared.model_fields, options)
+            .await
         {
             Ok(r) => {
                 tracing::info!(
@@ -595,7 +606,7 @@ impl TablePopulatorServiceImpl {
         table_name: &str,
         record: &serde_json::Value,
         update_db_status: bool,
-        overrides: &LlmStepOverrides<'_>,
+        options: &AgentRunOptions,
     ) -> FactCheckResult {
         let record_id = match record.get("id") {
             Some(serde_json::Value::String(s)) => s.clone(),
@@ -617,21 +628,9 @@ impl TablePopulatorServiceImpl {
         let record_json =
             serde_json::to_string_pretty(record).unwrap_or_else(|_| record.to_string());
 
-        let outcome = match fact_check_record_with_search_tools_and_fallback(
-            &self.config,
-            &record_json,
-            table_name,
-            overrides.provider,
-            overrides.model,
-            overrides.temperature,
-            overrides.preamble,
-            overrides.thinking_level,
-            overrides.base_url,
-            overrides.search_tools.clone(),
-            overrides.fallback_models,
-            overrides.exhausted_models,
-        )
-        .await
+        let outcome = match FactCheckerAgent::new(&self.config)
+            .check_record(table_name, &record_json, options)
+            .await
         {
             Ok(out) => out,
             Err(e) => {
@@ -860,7 +859,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 .fields
                 .iter()
                 .filter(|f| {
-                    let (name, _, _) = crate::grpc::extractor::parse_field_info(f);
+                    let (name, _, _) = crate::agents::schema::parse_field_info(f);
                     !omit_set.contains(name.as_str())
                 })
                 .cloned()
@@ -919,26 +918,25 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let mut disconnect_guard = CallerDisconnectGuard::new("PopulateTable", table_name.clone());
         let this = self.clone();
+        let options = AgentRunOptions {
+            provider: req.provider.clone(),
+            model: req.model.clone(),
+            temperature: req.temperature,
+            preamble: req.preamble.clone(),
+            enable_grounding,
+            thinking_level: req.thinking_level.clone(),
+            base_url: req.base_url.clone(),
+            attachments,
+            search_tools,
+            fallback_models: req.fallback_models.clone(),
+            exhausted_models: None,
+            max_turns: None,
+        };
 
         let handle = tokio::spawn(async move {
-            let records = match extract_table_data_with_search_tools_and_fallback(
-                &this.config,
-                &effective_prompt,
-                &table_name,
-                &model_fields,
-                req.provider.as_deref(),
-                req.model.as_deref(),
-                req.temperature,
-                req.preamble.as_deref(),
-                enable_grounding,
-                req.thinking_level.as_deref(),
-                req.base_url.as_deref(),
-                &attachments,
-                search_tools,
-                &req.fallback_models,
-                None,
-            )
-            .await
+            let records = match TableExtractorAgent::new(&this.config)
+                .extract(&table_name, &effective_prompt, &model_fields, &options)
+                .await
             {
                 Ok(r) => {
                     tracing::info!(
@@ -1170,21 +1168,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             CallerDisconnectGuard::new("PopulateTableInterval", table_name.clone());
         let this = self.clone();
 
-        let handle = tokio::spawn(async move {
-            let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
-            let overrides = LlmStepOverrides {
-                provider: req.provider.as_deref(),
-                model: req.model.as_deref(),
-                temperature: req.temperature,
-                preamble: req.preamble.as_deref(),
-                enable_grounding: req.enable_grounding.unwrap_or(true),
-                thinking_level: req.thinking_level.as_deref(),
-                base_url: req.base_url.as_deref(),
-                search_tools,
-                fallback_models: &req.fallback_models,
-                exhausted_models: Some(&exhausted_models),
-            };
+        let options = Self::build_interval_run_options(&req, search_tools);
 
+        let handle = tokio::spawn(async move {
             let total_steps = prepared.steps.len();
             let mut iterations = Vec::with_capacity(total_steps);
             let mut total_records_count = 0u64;
@@ -1197,7 +1183,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 }
 
                 let res = this
-                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &overrides)
+                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &options)
                     .await;
 
                 if res.success {
@@ -1271,29 +1257,16 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let this = self.clone();
+        let options = Self::build_interval_run_options(&req, search_tools);
 
         tokio::spawn(async move {
-            let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
-            let overrides = LlmStepOverrides {
-                provider: req.provider.as_deref(),
-                model: req.model.as_deref(),
-                temperature: req.temperature,
-                preamble: req.preamble.as_deref(),
-                enable_grounding: req.enable_grounding.unwrap_or(true),
-                thinking_level: req.thinking_level.as_deref(),
-                base_url: req.base_url.as_deref(),
-                search_tools,
-                fallback_models: &req.fallback_models,
-                exhausted_models: Some(&exhausted_models),
-            };
-
             for (i, step) in prepared.steps.iter().enumerate() {
                 if i > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
 
                 let res = this
-                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &overrides)
+                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &options)
                     .await;
 
                 if tx.send(Ok(res)).await.is_err() {
@@ -1332,19 +1305,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         );
 
         let update_db_status = req.update_db_status.unwrap_or(true);
-        let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
-        let overrides = LlmStepOverrides {
-            provider: req.provider.as_deref(),
-            model: req.model.as_deref(),
-            temperature: req.temperature,
-            preamble: req.preamble.as_deref(),
-            enable_grounding: true,
-            thinking_level: req.thinking_level.as_deref(),
-            base_url: req.base_url.as_deref(),
-            search_tools,
-            fallback_models: &req.fallback_models,
-            exhausted_models: Some(&exhausted_models),
-        };
+        let options = Self::build_fact_check_run_options(&req, search_tools);
 
         let mut results = Vec::with_capacity(total_found);
         let mut confirmed_count = 0u64;
@@ -1360,7 +1321,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             }
 
             let res = self
-                .execute_single_fact_check(&db, &table_name, record, update_db_status, &overrides)
+                .execute_single_fact_check(&db, &table_name, record, update_db_status, &options)
                 .await;
 
             if res.success {
@@ -1422,36 +1383,17 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
 
         let this = self.clone();
+        let update_db_status = req.update_db_status.unwrap_or(true);
+        let options = Self::build_fact_check_run_options(&req, search_tools);
 
         tokio::spawn(async move {
-            let update_db_status = req.update_db_status.unwrap_or(true);
-            let exhausted_models = std::sync::Mutex::new(std::collections::HashSet::new());
-            let overrides = LlmStepOverrides {
-                provider: req.provider.as_deref(),
-                model: req.model.as_deref(),
-                temperature: req.temperature,
-                preamble: req.preamble.as_deref(),
-                enable_grounding: true,
-                thinking_level: req.thinking_level.as_deref(),
-                base_url: req.base_url.as_deref(),
-                search_tools,
-                fallback_models: &req.fallback_models,
-                exhausted_models: Some(&exhausted_models),
-            };
-
             for (i, record) in records.iter().enumerate() {
                 if i > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
 
                 let res = this
-                    .execute_single_fact_check(
-                        &db,
-                        &table_name,
-                        record,
-                        update_db_status,
-                        &overrides,
-                    )
+                    .execute_single_fact_check(&db, &table_name, record, update_db_status, &options)
                     .await;
 
                 if tx.send(Ok(res)).await.is_err() {
