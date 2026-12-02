@@ -1,23 +1,29 @@
 use crate::agents::{
-    AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, SearchToolsSelection,
-    TableExtractorAgent,
+    AgentRole, AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent,
+    ManagerConfig, RoleExecutionRecord, RoleRegistry, RoleSpec, SearchToolsSelection,
+    TableExtractorAgent, normalize_thinking_level, resolve_provider_and_model,
 };
-use crate::config::{AppConfig, DatabaseConfig};
+use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
-    AppDb, escape_surreal_str, execute_surrealql, get_defined_tables, get_table_schema_summary,
-    init_db_from_config, insert_dynamic_records, set_table_comment,
+    AppDb, TableSchemaSummary, escape_surreal_str, execute_surrealql, format_surreal_ident,
+    get_defined_tables, get_table_schema_summary, init_db_from_config, insert_dynamic_records,
+    set_table_comment,
 };
+use crate::grpc::file_attachment::DocumentAttachment;
 use crate::grpc::intervals::{
     DateIntervalStep, generate_interval_steps, inject_timeframe_into_prompt, parse_flexible_date,
     parse_interval,
 };
 use crate::grpc::pb::table_populator_service_server::TablePopulatorService;
 use crate::grpc::pb::{
-    ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
+    AgentRoleSpec, ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
     FactCheckEntriesResponse, FactCheckResult, GetTableInfoRequest, GetTableInfoResponse,
     IntervalIterationResult, ListTablesRequest, ListTablesResponse, PopulateTableIntervalRequest,
     PopulateTableIntervalResponse, PopulateTableRequest, PopulateTableResponse,
+    RunManagerAgentRequest, RunManagerAgentResponse, SpawnedRoleRun,
 };
+use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -85,6 +91,12 @@ impl Drop for CallerDisconnectGuard {
     }
 }
 
+struct PreparedTableSchema {
+    schema_summary: TableSchemaSummary,
+    model_fields: Vec<String>,
+    target_field_names: Vec<String>,
+}
+
 struct PreparedIntervalRun {
     db: AppDb,
     steps: Vec<DateIntervalStep>,
@@ -92,6 +104,208 @@ struct PreparedIntervalRun {
     target_field_names: Vec<String>,
     effective_ns: String,
     effective_db: String,
+}
+
+trait HasSearchToolFields {
+    fn tool_search(&self) -> Option<&str>;
+    fn tool_search_api_key(&self) -> Option<&str>;
+    fn enable_exa(&self) -> Option<bool>;
+    fn exa_api_key(&self) -> Option<&str>;
+    fn enable_octen(&self) -> Option<bool>;
+    fn octen_api_key(&self) -> Option<&str>;
+}
+
+macro_rules! impl_has_search_tool_fields {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl HasSearchToolFields for $ty {
+                fn tool_search(&self) -> Option<&str> {
+                    self.tool_search.as_deref()
+                }
+                fn tool_search_api_key(&self) -> Option<&str> {
+                    self.tool_search_api_key.as_deref()
+                }
+                fn enable_exa(&self) -> Option<bool> {
+                    self.enable_exa
+                }
+                fn exa_api_key(&self) -> Option<&str> {
+                    self.exa_api_key.as_deref()
+                }
+                fn enable_octen(&self) -> Option<bool> {
+                    self.enable_octen
+                }
+                fn octen_api_key(&self) -> Option<&str> {
+                    self.octen_api_key.as_deref()
+                }
+            }
+        )+
+    };
+}
+
+impl_has_search_tool_fields!(
+    PopulateTableRequest,
+    PopulateTableIntervalRequest,
+    FactCheckEntriesRequest,
+    RunManagerAgentRequest,
+);
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn unwrap_surreal_delimiters(value: &str) -> (&str, bool) {
+    let trimmed = value.trim();
+    if let Some(inner) = trimmed.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        (inner, true)
+    } else if let Some(inner) = trimmed.strip_prefix('⟨').and_then(|r| r.strip_suffix('⟩')) {
+        (inner, true)
+    } else {
+        (trimmed, false)
+    }
+}
+
+/// Validates and safely quotes a SurrealDB record ID (`table:id` or bare `id` paired with `default_table`).
+fn format_surreal_record_id(raw_id: &str, default_table: &str) -> Result<String, String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return Err("Record ID must not be empty".to_string());
+    }
+
+    let (raw_table, raw_key) = match trimmed.split_once(':') {
+        Some((tb, id)) => (tb, id),
+        None => (default_table, trimmed),
+    };
+
+    let (table_inner, _) = unwrap_surreal_delimiters(raw_table);
+    let safe_table = format_surreal_ident(table_inner)?;
+
+    let (key_inner, key_was_delimited) = unwrap_surreal_delimiters(raw_key);
+    if !key_was_delimited && !key_inner.is_empty() && key_inner.chars().all(|c| c.is_ascii_digit())
+    {
+        // Preserve bare integer record IDs (e.g. `table:123`), since backticks denote string IDs.
+        return Ok(format!("{safe_table}:{key_inner}"));
+    }
+
+    let safe_key = format_surreal_ident(key_inner)?;
+    Ok(format!("{safe_table}:{safe_key}"))
+}
+
+fn build_table_comment(
+    base_prompt: &str,
+    s3_connection: Option<&str>,
+    attachments: &[DocumentAttachment],
+) -> String {
+    if attachments.is_empty() {
+        return base_prompt.to_string();
+    }
+    let files_summary = attachments
+        .iter()
+        .filter_map(|a| a.filename())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let conn = s3_connection.unwrap_or("default");
+    if base_prompt.is_empty() {
+        format!("Extracted from S3 [{conn}]: {files_summary}")
+    } else {
+        format!("{base_prompt} [Source: S3 ({conn}) {files_summary}]")
+    }
+}
+
+fn build_role_registry(
+    custom_roles: &[AgentRoleSpec],
+    enabled_roles: &[String],
+) -> Result<RoleRegistry, Status> {
+    let mut registry = RoleRegistry::with_defaults();
+
+    for custom in custom_roles {
+        let role = custom.role.parse::<AgentRole>().map_err(|e| {
+            Status::invalid_argument(format!("Invalid custom role '{}': {e}", custom.role))
+        })?;
+        let mut spec = RoleSpec::new(
+            role,
+            custom.description.clone(),
+            custom.system_preamble.clone(),
+        );
+
+        if let Some(provider) = non_empty_trimmed(custom.provider.as_deref()) {
+            provider
+                .parse::<ModelProvider>()
+                .map_err(Status::invalid_argument)?;
+            spec = spec.with_provider(provider);
+        }
+        if let Some(model) = non_empty_trimmed(custom.model.as_deref()) {
+            spec = spec.with_model(model);
+        }
+        if let Some(temp) = custom.temperature {
+            spec = spec.with_temperature(temp);
+        }
+        if let Some(thinking_level) = non_empty_trimmed(custom.thinking_level.as_deref()) {
+            let normalized = normalize_thinking_level(Some(&thinking_level))
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if let Some(level) = normalized {
+                spec = spec.with_thinking_level(level);
+            }
+        }
+        if let Some(enable_grounding) = custom.enable_grounding {
+            spec = spec.with_enable_grounding(enable_grounding);
+        }
+        if let Some(allow_search_tools) = custom.allow_search_tools {
+            spec = spec.with_allow_search_tools(allow_search_tools);
+        }
+        if let Some(max_turns) = custom.max_turns {
+            if max_turns == 0 {
+                return Err(Status::invalid_argument(format!(
+                    "custom_roles['{}'].max_turns must be greater than 0",
+                    custom.role.trim()
+                )));
+            }
+            spec = spec.with_max_turns(max_turns as usize);
+        }
+
+        registry.register(spec);
+    }
+
+    if enabled_roles.is_empty() {
+        return Ok(registry);
+    }
+
+    let mut filtered = RoleRegistry::empty();
+    for role_name in enabled_roles {
+        let trimmed = role_name.trim();
+        if trimmed.is_empty() {
+            return Err(Status::invalid_argument(
+                "enabled_roles must not contain empty role names",
+            ));
+        }
+        let spec = registry.get_by_name(trimmed).cloned().ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "Requested role '{trimmed}' in enabled_roles is not registered"
+            ))
+        })?;
+        filtered.register(spec);
+    }
+
+    Ok(filtered)
+}
+
+fn map_spawned_runs(records: Vec<RoleExecutionRecord>) -> Vec<SpawnedRoleRun> {
+    records
+        .into_iter()
+        .map(|rec| SpawnedRoleRun {
+            spawn_id: u32::try_from(rec.spawn_id).unwrap_or(u32::MAX),
+            role: rec.role,
+            task: rec.task,
+            output: rec.output,
+            model_used: rec.model_used,
+            provider: rec.provider,
+            duration_ms: rec.duration_ms,
+            success: rec.success,
+            error: rec.error,
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -145,24 +359,19 @@ impl TablePopulatorServiceImpl {
         }
     }
 
-    fn resolve_request_search_tools(
+    fn resolve_request_search_tools<R: HasSearchToolFields>(
         &self,
-        tool_search: Option<&str>,
-        tool_search_api_key: Option<&str>,
-        enable_exa: Option<bool>,
-        exa_api_key: Option<&str>,
-        enable_octen: Option<bool>,
-        octen_api_key: Option<&str>,
+        req: &R,
     ) -> Result<SearchToolsSelection, Status> {
         let (enable_exa, exa_api_key, enable_octen, octen_api_key) = self
             .config
             .resolve_search_tools(
-                tool_search,
-                tool_search_api_key,
-                enable_exa,
-                exa_api_key,
-                enable_octen,
-                octen_api_key,
+                req.tool_search(),
+                req.tool_search_api_key(),
+                req.enable_exa(),
+                req.exa_api_key(),
+                req.enable_octen(),
+                req.octen_api_key(),
             )
             .map_err(Status::invalid_argument)?;
 
@@ -171,6 +380,147 @@ impl TablePopulatorServiceImpl {
             exa_api_key,
             enable_octen,
             octen_api_key,
+        })
+    }
+
+    async fn fetch_request_attachments(
+        &self,
+        s3_connection: Option<&str>,
+        s3_bucket: Option<&str>,
+        file_names: &[String],
+        rpc_name: &str,
+    ) -> Result<Vec<DocumentAttachment>, Status> {
+        if file_names.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (conn_name, s3_cfg) =
+            self.config
+                .get_s3_connection(s3_connection)
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "S3 connection '{}' not found in configuration",
+                        s3_connection.unwrap_or("default")
+                    ))
+                })?;
+
+        tracing::info!(
+            rpc = rpc_name,
+            connection = %conn_name,
+            files_count = file_names.len(),
+            "Fetching documents from S3 storage"
+        );
+
+        crate::grpc::s3_fetcher::fetch_s3_documents(s3_cfg, s3_bucket, file_names)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("Failed to retrieve S3 documents: {e}")))
+    }
+
+    /// Executes optional DDL, sets the table provenance comment, introspects schema,
+    /// and applies `omit_fields` filtering.
+    async fn prepare_table_and_schema(
+        &self,
+        db: &AppDb,
+        table_name: &str,
+        define_table_sql: Option<&str>,
+        comment_str: &str,
+        omit_fields: &[String],
+    ) -> Result<PreparedTableSchema, Status> {
+        if let Some(ddl) = define_table_sql {
+            let trimmed_ddl = ddl.trim();
+            if !trimmed_ddl.is_empty() {
+                if !should_execute_ddl(trimmed_ddl, table_name) {
+                    tracing::warn!(
+                        table = %table_name,
+                        ddl = %trimmed_ddl,
+                        "Ignoring invalid or bare table name in define_table_sql; skipping SurrealQL execution"
+                    );
+                } else {
+                    tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB");
+                    if let Err(e) = execute_surrealql(db, trimmed_ddl).await {
+                        tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
+                        return Err(Status::invalid_argument(format!(
+                            "Failed to execute DDL in SurrealDB: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = set_table_comment(db, table_name, comment_str).await {
+            tracing::warn!(table = %table_name, error = %e, "Failed to set table comment");
+        }
+
+        let schema_summary = match get_table_schema_summary(db, table_name).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(table = %table_name, error = %e, "Could not introspect table schema");
+                TableSchemaSummary {
+                    table_name: table_name.to_string(),
+                    comment: comment_str.to_string(),
+                    fields: Vec::new(),
+                    field_names: Vec::new(),
+                    raw_info: serde_json::Value::Null,
+                }
+            }
+        };
+
+        let omit_set: HashSet<&str> = omit_fields
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if !omit_set.is_empty() {
+            tracing::info!(
+                table = %table_name,
+                omitted_fields = ?omit_fields,
+                "Omitting requested fields from LLM schema prompt and insertion payload"
+            );
+        }
+
+        let model_fields: Vec<String> = if omit_set.is_empty() {
+            schema_summary.fields.clone()
+        } else {
+            schema_summary
+                .fields
+                .iter()
+                .filter(|f| {
+                    let (name, _, _) = crate::agents::schema::parse_field_info(f);
+                    !omit_set.contains(name.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+
+        tracing::info!(
+            table = %table_name,
+            fields_count = model_fields.len(),
+            fields = ?model_fields,
+            "Introspected table schema for extraction"
+        );
+        if model_fields.is_empty() {
+            tracing::warn!(
+                table = %table_name,
+                "Introspected table schema has no fields; extraction will proceed without SCHEMAFULL field definitions"
+            );
+        }
+
+        let target_field_names: Vec<String> = if omit_set.is_empty() {
+            schema_summary.field_names.clone()
+        } else {
+            schema_summary
+                .field_names
+                .iter()
+                .filter(|name| !omit_set.contains(name.as_str()))
+                .cloned()
+                .collect()
+        };
+
+        Ok(PreparedTableSchema {
+            schema_summary,
+            model_fields,
+            target_field_names,
         })
     }
 
@@ -232,94 +582,19 @@ impl TablePopulatorServiceImpl {
         let db_override = req.database.as_deref();
         let db = self.get_db_for_request(ns_override, db_override).await?;
 
-        // 1. If DDL statement is provided, execute once before intervals
-        if let Some(ddl) = req.define_table_sql.as_deref() {
-            let trimmed_ddl = ddl.trim();
-            if !trimmed_ddl.is_empty() {
-                if !should_execute_ddl(trimmed_ddl, table_name) {
-                    tracing::warn!(
-                        table = %table_name,
-                        ddl = %trimmed_ddl,
-                        "Ignoring invalid or bare table name in define_table_sql; skipping SurrealQL execution"
-                    );
-                } else {
-                    tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB before intervals");
-                    if let Err(e) = execute_surrealql(&db, trimmed_ddl).await {
-                        tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
-                        return Err(Status::invalid_argument(format!(
-                            "Failed to execute DDL in SurrealDB: {e}"
-                        )));
-                    }
-                }
-            }
-        }
-
-        // 2. Set table comment reflecting base prompt and date interval
         let comment_str = format!(
             "{prompt} (Interval: {}, {} to {})",
             req.interval, req.start_date, req.end_date
         );
-        if let Err(e) = set_table_comment(&db, table_name, &comment_str).await {
-            tracing::warn!(table = %table_name, error = %e, "Failed to set table comment");
-        }
-
-        // 3. Introspect schema
-        let schema_summary = match get_table_schema_summary(&db, table_name).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(table = %table_name, error = %e, "Could not introspect table schema");
-                crate::db::TableSchemaSummary {
-                    table_name: table_name.to_string(),
-                    comment: comment_str,
-                    fields: Vec::new(),
-                    field_names: Vec::new(),
-                    raw_info: serde_json::Value::Null,
-                }
-            }
-        };
-
-        let omit_set: std::collections::HashSet<&str> = req
-            .omit_fields
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let model_fields: Vec<String> = if omit_set.is_empty() {
-            schema_summary.fields
-        } else {
-            schema_summary
-                .fields
-                .into_iter()
-                .filter(|f| {
-                    let (name, _, _) = crate::agents::schema::parse_field_info(f);
-                    !omit_set.contains(name.as_str())
-                })
-                .collect()
-        };
-
-        tracing::info!(
-            table = %table_name,
-            fields_count = model_fields.len(),
-            fields = ?model_fields,
-            "Introspected table schema for extraction"
-        );
-        if model_fields.is_empty() {
-            tracing::warn!(
-                table = %table_name,
-                "Introspected table schema has no fields; extraction will proceed without SCHEMAFULL field definitions"
-            );
-        }
-
-        let target_field_names: Vec<String> = if omit_set.is_empty() {
-            schema_summary.field_names
-        } else {
-            schema_summary
-                .field_names
-                .into_iter()
-                .filter(|name| !omit_set.contains(name.as_str()))
-                .collect()
-        };
+        let prepared = self
+            .prepare_table_and_schema(
+                &db,
+                table_name,
+                req.define_table_sql.as_deref(),
+                &comment_str,
+                &req.omit_fields,
+            )
+            .await?;
 
         let effective_ns = ns_override.unwrap_or(&self.config.db.namespace).to_string();
         let effective_db = db_override.unwrap_or(&self.config.db.database).to_string();
@@ -327,8 +602,8 @@ impl TablePopulatorServiceImpl {
         Ok(PreparedIntervalRun {
             db,
             steps,
-            model_fields,
-            target_field_names,
+            model_fields: prepared.model_fields,
+            target_field_names: prepared.target_field_names,
             effective_ns,
             effective_db,
         })
@@ -445,23 +720,13 @@ impl TablePopulatorServiceImpl {
         if table_name.is_empty() {
             return Err(Status::invalid_argument("Table name must not be empty"));
         }
+        let safe_table = format_surreal_ident(table_name).map_err(Status::invalid_argument)?;
 
         let has_ids = !req.record_ids.is_empty();
-        let has_date = req
-            .start_date
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-            || req
-                .end_date
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-        let has_status = req
-            .status_filter
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+        let has_date = non_empty_trimmed(req.start_date.as_deref()).is_some()
+            || non_empty_trimmed(req.end_date.as_deref()).is_some();
+        let status_filter = non_empty_trimmed(req.status_filter.as_deref());
+        let has_status = status_filter.is_some();
 
         if !has_ids && !has_date && !has_status {
             return Err(Status::invalid_argument(
@@ -477,50 +742,34 @@ impl TablePopulatorServiceImpl {
 
         // 1. Record IDs filter
         if has_ids {
-            let normalized_ids: Vec<String> = req
-                .record_ids
-                .iter()
-                .map(|id| {
-                    let trimmed = id.trim();
-                    if trimmed.contains(':') {
-                        trimmed.to_string()
-                    } else {
-                        format!("{table_name}:{trimmed}")
-                    }
-                })
-                .collect();
+            let mut normalized_ids = Vec::with_capacity(req.record_ids.len());
+            for id in &req.record_ids {
+                let formatted =
+                    format_surreal_record_id(id, table_name).map_err(Status::invalid_argument)?;
+                normalized_ids.push(formatted);
+            }
             where_clauses.push(format!("id IN [{}]", normalized_ids.join(", ")));
         }
 
         // 2. Date range filter
         if has_date {
-            let date_field = req
-                .date_field
-                .as_deref()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("incident_date");
+            let date_field = non_empty_trimmed(req.date_field.as_deref())
+                .unwrap_or_else(|| "incident_date".to_string());
+            let safe_date_field =
+                format_surreal_ident(&date_field).map_err(Status::invalid_argument)?;
 
-            let start_opt = if let Some(ref s) = req.start_date {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    Some(parse_flexible_date(trimmed, false).map_err(Status::invalid_argument)?)
-                } else {
-                    None
+            let start_opt = match non_empty_trimmed(req.start_date.as_deref()) {
+                Some(trimmed) => {
+                    Some(parse_flexible_date(&trimmed, false).map_err(Status::invalid_argument)?)
                 }
-            } else {
-                None
+                None => None,
             };
 
-            let end_opt = if let Some(ref e) = req.end_date {
-                let trimmed = e.trim();
-                if !trimmed.is_empty() {
-                    Some(parse_flexible_date(trimmed, true).map_err(Status::invalid_argument)?)
-                } else {
-                    None
+            let end_opt = match non_empty_trimmed(req.end_date.as_deref()) {
+                Some(trimmed) => {
+                    Some(parse_flexible_date(&trimmed, true).map_err(Status::invalid_argument)?)
                 }
-            } else {
-                None
+                None => None,
             };
 
             match (start_opt, end_opt) {
@@ -528,19 +777,19 @@ impl TablePopulatorServiceImpl {
                     let start_str = start_d.format("%Y-%m-%d").to_string();
                     let end_str = end_d.format("%Y-%m-%d").to_string();
                     where_clauses.push(format!(
-                        "(({date_field} >= <datetime>'{start_str}T00:00:00Z' AND {date_field} <= <datetime>'{end_str}T23:59:59Z') OR ({date_field} >= '{start_str}' AND {date_field} <= '{end_str}'))"
+                        "(({safe_date_field} >= <datetime>'{start_str}T00:00:00Z' AND {safe_date_field} <= <datetime>'{end_str}T23:59:59Z') OR ({safe_date_field} >= '{start_str}' AND {safe_date_field} <= '{end_str}'))"
                     ));
                 }
                 (Some(start_d), None) => {
                     let start_str = start_d.format("%Y-%m-%d").to_string();
                     where_clauses.push(format!(
-                        "({date_field} >= <datetime>'{start_str}T00:00:00Z' OR {date_field} >= '{start_str}')"
+                        "({safe_date_field} >= <datetime>'{start_str}T00:00:00Z' OR {safe_date_field} >= '{start_str}')"
                     ));
                 }
                 (None, Some(end_d)) => {
                     let end_str = end_d.format("%Y-%m-%d").to_string();
                     where_clauses.push(format!(
-                        "({date_field} <= <datetime>'{end_str}T23:59:59Z' OR {date_field} <= '{end_str}')"
+                        "({safe_date_field} <= <datetime>'{end_str}T23:59:59Z' OR {safe_date_field} <= '{end_str}')"
                     ));
                 }
                 (None, None) => {}
@@ -548,15 +797,12 @@ impl TablePopulatorServiceImpl {
         }
 
         // 3. Status filter
-        if let Some(ref st) = req.status_filter {
-            let trimmed = st.trim();
-            if !trimmed.is_empty() {
-                let escaped = escape_surreal_str(trimmed);
-                where_clauses.push(format!("status = '{escaped}'"));
-            }
+        if let Some(trimmed) = status_filter {
+            let escaped = escape_surreal_str(&trimmed);
+            where_clauses.push(format!("status = '{escaped}'"));
         }
 
-        let mut query = format!("SELECT * FROM {table_name}");
+        let mut query = format!("SELECT * FROM {safe_table}");
         if !where_clauses.is_empty() {
             query.push_str(" WHERE ");
             query.push_str(&where_clauses.join(" AND "));
@@ -612,11 +858,13 @@ impl TablePopulatorServiceImpl {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(serde_json::Value::Object(o)) => {
                 if let (Some(tb), Some(id)) = (o.get("tb"), o.get("id")) {
-                    format!(
-                        "{}:{}",
-                        tb.as_str().unwrap_or_default(),
-                        id.as_str().unwrap_or_default()
-                    )
+                    let tb_str = tb.as_str().unwrap_or_default();
+                    let id_str = match id {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        other => other.to_string().trim_matches('"').to_string(),
+                    };
+                    format!("{tb_str}:{id_str}")
                 } else {
                     serde_json::to_string(o).unwrap_or_default()
                 }
@@ -656,28 +904,37 @@ impl TablePopulatorServiceImpl {
 
         let mut db_updated = false;
         if update_db_status && !record_id.is_empty() {
-            let full_id = if record_id.contains(':') {
-                record_id.clone()
-            } else {
-                format!("{table_name}:{record_id}")
-            };
-            let update_sql = format!("UPDATE {full_id} SET status = '{}';", outcome.status);
-            match execute_surrealql(db, &update_sql).await {
-                Ok(_) => {
-                    tracing::info!(
-                        table = %table_name,
-                        record_id = %full_id,
-                        status = %outcome.status,
-                        "Record status updated in SurrealDB"
-                    );
-                    db_updated = true;
+            match format_surreal_record_id(&record_id, table_name) {
+                Ok(safe_record_id) => {
+                    let escaped_status = escape_surreal_str(&outcome.status);
+                    let update_sql =
+                        format!("UPDATE {safe_record_id} SET status = '{escaped_status}';");
+                    match execute_surrealql(db, &update_sql).await {
+                        Ok(_) => {
+                            tracing::info!(
+                                table = %table_name,
+                                record_id = %safe_record_id,
+                                status = %outcome.status,
+                                "Record status updated in SurrealDB"
+                            );
+                            db_updated = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                table = %table_name,
+                                record_id = %safe_record_id,
+                                error = %e,
+                                "Failed to update record status in SurrealDB"
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
                         table = %table_name,
-                        record_id = %full_id,
+                        record_id = %record_id,
                         error = %e,
-                        "Failed to update record status in SurrealDB"
+                        "Skipping SurrealDB status update due to invalid record ID"
                     );
                 }
             }
@@ -695,6 +952,55 @@ impl TablePopulatorServiceImpl {
             db_updated,
         }
     }
+
+    async fn run_interval_iterations<F, Fut>(
+        &self,
+        prepared: &PreparedIntervalRun,
+        prompt: &str,
+        table_name: &str,
+        options: &AgentRunOptions,
+        mut on_result: F,
+    ) where
+        F: FnMut(usize, &DateIntervalStep, IntervalIterationResult) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        for (i, step) in prepared.steps.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            let res = self
+                .execute_single_interval_step(step, prompt, table_name, prepared, options)
+                .await;
+            if !on_result(i, step, res).await {
+                break;
+            }
+        }
+    }
+
+    async fn run_fact_check_iterations<F, Fut>(
+        &self,
+        db: &AppDb,
+        table_name: &str,
+        records: &[serde_json::Value],
+        update_db_status: bool,
+        options: &AgentRunOptions,
+        mut on_result: F,
+    ) where
+        F: FnMut(FactCheckResult) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        for (i, record) in records.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            let res = self
+                .execute_single_fact_check(db, table_name, record, update_db_status, options)
+                .await;
+            if !on_result(res).await {
+                break;
+            }
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -707,57 +1013,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let prompt = req.prompt.trim().to_string();
         let table_name = req.table_name.trim().to_string();
 
-        let attachments = if !req.file_names.is_empty() {
-            let (conn_name, s3_cfg) = self
-                .config
-                .get_s3_connection(req.s3_connection.as_deref())
-                .ok_or_else(|| {
-                    Status::invalid_argument(format!(
-                        "S3 connection '{}' not found in configuration",
-                        req.s3_connection.as_deref().unwrap_or("default")
-                    ))
-                })?;
-
-            tracing::info!(
-                connection = %conn_name,
-                files_count = req.file_names.len(),
-                "PopulateTable: fetching documents from S3 storage"
-            );
-
-            crate::grpc::s3_fetcher::fetch_s3_documents(
-                s3_cfg,
-                req.s3_bucket.as_deref(),
-                &req.file_names,
-            )
-            .await
-            .map_err(|e| {
-                Status::invalid_argument(format!("Failed to retrieve S3 documents: {e}"))
-            })?
-        } else {
-            Vec::new()
-        };
-
-        let effective_model = req.model.as_deref().unwrap_or(&self.config.model);
-        let effective_provider = req
-            .provider
-            .as_deref()
-            .unwrap_or(match self.config.provider {
-                crate::config::ModelProvider::Gemini => "gemini",
-                crate::config::ModelProvider::Qwen => "qwen",
-                crate::config::ModelProvider::Local1 => "local1",
-                crate::config::ModelProvider::Local2 => "local2",
-            });
-        tracing::info!(
-            table = %table_name,
-            provider = %effective_provider,
-            model = %effective_model,
-            has_attachments = !attachments.is_empty(),
-            namespace = ?req.namespace,
-            database = ?req.database,
-            "Received request on server: PopulateTable"
-        );
-
-        if prompt.is_empty() && attachments.is_empty() {
+        if prompt.is_empty() && req.file_names.is_empty() {
             tracing::warn!("PopulateTable request rejected: prompt or S3 files must be provided");
             return Err(Status::invalid_argument(
                 "Either prompt or S3 file_names must be provided",
@@ -767,6 +1023,30 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             tracing::warn!("PopulateTable request rejected: table name must not be empty");
             return Err(Status::invalid_argument("Table name must not be empty"));
         }
+
+        let (resolved_provider, effective_model) =
+            resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let effective_provider = resolved_provider.to_string();
+
+        let attachments = self
+            .fetch_request_attachments(
+                req.s3_connection.as_deref(),
+                req.s3_bucket.as_deref(),
+                &req.file_names,
+                "PopulateTable",
+            )
+            .await?;
+
+        tracing::info!(
+            table = %table_name,
+            provider = %effective_provider,
+            model = %effective_model,
+            has_attachments = !attachments.is_empty(),
+            namespace = ?req.namespace,
+            database = ?req.database,
+            "Received request on server: PopulateTable"
+        );
 
         let effective_prompt = if prompt.is_empty() {
             "Extract all relevant records matching the table schema from the attached S3 document(s)."
@@ -779,131 +1059,20 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
             .await?;
 
-        // 1. If DDL statement is provided, execute it first
-        if let Some(ddl) = &req.define_table_sql {
-            let trimmed_ddl = ddl.trim();
-            if !trimmed_ddl.is_empty() {
-                if !should_execute_ddl(trimmed_ddl, &table_name) {
-                    tracing::warn!(
-                        table = %table_name,
-                        ddl = %trimmed_ddl,
-                        "Ignoring invalid or bare table name in define_table_sql; skipping SurrealQL execution"
-                    );
-                } else {
-                    tracing::info!(table = %table_name, ddl = %trimmed_ddl, "Executing provided DDL in SurrealDB");
-                    if let Err(e) = execute_surrealql(&db, trimmed_ddl).await {
-                        tracing::error!(table = %table_name, error = %e, "Failed to execute DDL in SurrealDB");
-                        return Err(Status::invalid_argument(format!(
-                            "Failed to execute DDL in SurrealDB: {e}"
-                        )));
-                    }
-                }
-            }
-        }
+        let comment_str = build_table_comment(&prompt, req.s3_connection.as_deref(), &attachments);
+        let prepared = self
+            .prepare_table_and_schema(
+                &db,
+                &table_name,
+                req.define_table_sql.as_deref(),
+                &comment_str,
+                &req.omit_fields,
+            )
+            .await?;
 
-        // 2. Set the prompt / provenance as the table COMMENT
-        let comment_str = if !attachments.is_empty() {
-            let files_summary = attachments
-                .iter()
-                .filter_map(|a| a.filename())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let conn = req.s3_connection.as_deref().unwrap_or("default");
-            if prompt.is_empty() {
-                format!("Extracted from S3 [{conn}]: {files_summary}")
-            } else {
-                format!("{prompt} [Source: S3 ({conn}) {files_summary}]")
-            }
-        } else {
-            prompt.clone()
-        };
-        if let Err(e) = set_table_comment(&db, &table_name, &comment_str).await {
-            tracing::warn!(table = %table_name, error = %e, "Failed to set table comment");
-        }
-
-        // 3. Introspect table schema to extract fields
-        let schema_summary = match get_table_schema_summary(&db, &table_name).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(table = %table_name, error = %e, "Could not introspect table schema");
-                crate::db::TableSchemaSummary {
-                    table_name: table_name.clone(),
-                    comment: comment_str.clone(),
-                    fields: Vec::new(),
-                    field_names: Vec::new(),
-                    raw_info: serde_json::Value::Null,
-                }
-            }
-        };
-
-        // Filter out any fields specified in req.omit_fields from model instructions and DB payload
-        let omit_set: std::collections::HashSet<&str> = req
-            .omit_fields
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        if !omit_set.is_empty() {
-            tracing::info!(
-                table = %table_name,
-                omitted_fields = ?req.omit_fields,
-                "Omitting requested fields from LLM schema prompt and insertion payload"
-            );
-        }
-
-        let model_fields: Vec<String> = if omit_set.is_empty() {
-            schema_summary.fields.clone()
-        } else {
-            schema_summary
-                .fields
-                .iter()
-                .filter(|f| {
-                    let (name, _, _) = crate::agents::schema::parse_field_info(f);
-                    !omit_set.contains(name.as_str())
-                })
-                .cloned()
-                .collect()
-        };
-
-        tracing::info!(
-            table = %table_name,
-            fields_count = model_fields.len(),
-            fields = ?model_fields,
-            "Introspected table schema for extraction"
-        );
-        if model_fields.is_empty() {
-            tracing::warn!(
-                table = %table_name,
-                "Introspected table schema has no fields; extraction will proceed without SCHEMAFULL field definitions"
-            );
-        }
-
-        let target_field_names: Vec<String> = if omit_set.is_empty() {
-            schema_summary.field_names.clone()
-        } else {
-            schema_summary
-                .field_names
-                .iter()
-                .filter(|name| !omit_set.contains(name.as_str()))
-                .cloned()
-                .collect()
-        };
-
-        // 4. Extract structured data using Rig / Gemini / Qwen / Local1 / Local2
         // Grounding defaults to false if S3 attachments were provided (unless explicitly requested), else true
         let enable_grounding = req.enable_grounding.unwrap_or(attachments.is_empty());
-        let search_tools = self.resolve_request_search_tools(
-            req.tool_search.as_deref(),
-            req.tool_search_api_key.as_deref(),
-            req.enable_exa,
-            req.exa_api_key.as_deref(),
-            req.enable_octen,
-            req.octen_api_key.as_deref(),
-        )?;
-
-        let effective_model = effective_model.to_string();
-        let effective_provider = effective_provider.to_string();
+        let search_tools = self.resolve_request_search_tools(&req)?;
 
         tracing::info!(
             table = %table_name,
@@ -935,7 +1104,12 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let handle = tokio::spawn(async move {
             let records = match TableExtractorAgent::new(&this.config)
-                .extract(&table_name, &effective_prompt, &model_fields, &options)
+                .extract(
+                    &table_name,
+                    &effective_prompt,
+                    &prepared.model_fields,
+                    &options,
+                )
                 .await
             {
                 Ok(r) => {
@@ -956,10 +1130,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 }
             };
 
-            // 5. Sanitize records to strictly conform to target schema and prune omitted fields
-            let sanitized_records = sanitize_and_map_records(records, &target_field_names);
+            let sanitized_records = sanitize_and_map_records(records, &prepared.target_field_names);
 
-            // 6. Insert structured records into SurrealDB
             tracing::info!(
                 table = %table_name,
                 records_count = sanitized_records.len(),
@@ -990,7 +1162,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             let records_count = inserted.len() as u64;
             let data_json =
                 serde_json::to_string_pretty(&inserted).unwrap_or_else(|_| "[]".to_string());
-            let table_schema_json = serde_json::to_string_pretty(&schema_summary.raw_info)
+            let table_schema_json = serde_json::to_string_pretty(&prepared.schema_summary.raw_info)
                 .unwrap_or_else(|_| "{}".to_string());
 
             let effective_ns = req
@@ -1004,7 +1176,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 table_name: table_name.clone(),
                 records_count,
                 data_json,
-                table_comment: schema_summary.comment,
+                table_comment: prepared.schema_summary.comment,
                 table_schema_json,
                 message: format!(
                     "Successfully populated table '{table_name}' in namespace '{effective_ns}', database '{effective_db}' with {records_count} records."
@@ -1151,14 +1323,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let prompt = req.prompt.trim().to_string();
         let table_name = req.table_name.trim().to_string();
 
-        let search_tools = self.resolve_request_search_tools(
-            req.tool_search.as_deref(),
-            req.tool_search_api_key.as_deref(),
-            req.enable_exa,
-            req.exa_api_key.as_deref(),
-            req.enable_octen,
-            req.octen_api_key.as_deref(),
-        )?;
+        let search_tools = self.resolve_request_search_tools(&req)?;
 
         let prepared = self
             .prepare_interval_run(&req, &prompt, &table_name)
@@ -1177,35 +1342,35 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             let mut completed_iterations = 0u32;
             let mut failed_iterations = 0u32;
 
-            for (i, step) in prepared.steps.iter().enumerate() {
-                if i > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
+            this.run_interval_iterations(
+                &prepared,
+                &prompt,
+                &table_name,
+                &options,
+                |i, step, res| {
+                    if res.success {
+                        completed_iterations += 1;
+                        total_records_count += res.records_count;
+                    } else {
+                        failed_iterations += 1;
+                    }
 
-                let res = this
-                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &options)
-                    .await;
+                    tracing::info!(
+                        table = %table_name,
+                        step = i + 1,
+                        total_steps = total_steps,
+                        timeframe = %step.timeframe_label,
+                        success = res.success,
+                        records = res.records_count,
+                        total_records_so_far = total_records_count,
+                        "PopulateTableInterval step iteration finished"
+                    );
 
-                if res.success {
-                    completed_iterations += 1;
-                    total_records_count += res.records_count;
-                } else {
-                    failed_iterations += 1;
-                }
-
-                tracing::info!(
-                    table = %table_name,
-                    step = i + 1,
-                    total_steps = total_steps,
-                    timeframe = %step.timeframe_label,
-                    success = res.success,
-                    records = res.records_count,
-                    total_records_so_far = total_records_count,
-                    "PopulateTableInterval step iteration finished"
-                );
-
-                iterations.push(res);
-            }
+                    iterations.push(res);
+                    std::future::ready(true)
+                },
+            )
+            .await;
 
             let effective_ns = &prepared.effective_ns;
             let effective_db = &prepared.effective_db;
@@ -1242,14 +1407,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let prompt = req.prompt.trim().to_string();
         let table_name = req.table_name.trim().to_string();
 
-        let search_tools = self.resolve_request_search_tools(
-            req.tool_search.as_deref(),
-            req.tool_search_api_key.as_deref(),
-            req.enable_exa,
-            req.exa_api_key.as_deref(),
-            req.enable_octen,
-            req.octen_api_key.as_deref(),
-        )?;
+        let search_tools = self.resolve_request_search_tools(&req)?;
 
         let prepared = self
             .prepare_interval_run(&req, &prompt, &table_name)
@@ -1260,19 +1418,11 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let options = Self::build_interval_run_options(&req, search_tools);
 
         tokio::spawn(async move {
-            for (i, step) in prepared.steps.iter().enumerate() {
-                if i > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-
-                let res = this
-                    .execute_single_interval_step(step, &prompt, &table_name, &prepared, &options)
-                    .await;
-
-                if tx.send(Ok(res)).await.is_err() {
-                    break;
-                }
-            }
+            this.run_interval_iterations(&prepared, &prompt, &table_name, &options, |_, _, res| {
+                let tx = tx.clone();
+                async move { tx.send(Ok(res)).await.is_ok() }
+            })
+            .await;
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -1285,14 +1435,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let req = request.into_inner();
         let table_name = req.table_name.trim().to_string();
 
-        let search_tools = self.resolve_request_search_tools(
-            req.tool_search.as_deref(),
-            req.tool_search_api_key.as_deref(),
-            req.enable_exa,
-            req.exa_api_key.as_deref(),
-            req.enable_octen,
-            req.octen_api_key.as_deref(),
-        )?;
+        let search_tools = self.resolve_request_search_tools(&req)?;
 
         let (db, records) = self.fetch_records_for_fact_check(&req).await?;
         let total_found = records.len();
@@ -1315,31 +1458,32 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let mut checked_status_count = 0u64;
         let mut discarded_status_count = 0u64;
 
-        for (i, record) in records.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            }
-
-            let res = self
-                .execute_single_fact_check(&db, &table_name, record, update_db_status, &options)
-                .await;
-
-            if res.success {
-                match res.verdict.as_str() {
-                    "confirmed" => confirmed_count += 1,
-                    "disputed" => disputed_count += 1,
-                    _ => unverifiable_count += 1,
+        self.run_fact_check_iterations(
+            &db,
+            &table_name,
+            &records,
+            update_db_status,
+            &options,
+            |res| {
+                if res.success {
+                    match res.verdict.as_str() {
+                        "confirmed" => confirmed_count += 1,
+                        "disputed" => disputed_count += 1,
+                        _ => unverifiable_count += 1,
+                    }
+                    match res.status.as_str() {
+                        "Checked" => checked_status_count += 1,
+                        _ => discarded_status_count += 1,
+                    }
+                } else {
+                    failed_count += 1;
                 }
-                match res.status.as_str() {
-                    "Checked" => checked_status_count += 1,
-                    _ => discarded_status_count += 1,
-                }
-            } else {
-                failed_count += 1;
-            }
 
-            results.push(res);
-        }
+                results.push(res);
+                std::future::ready(true)
+            },
+        )
+        .await;
 
         let total_checked = results.len() as u64;
         let response = FactCheckEntriesResponse {
@@ -1370,14 +1514,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let req = request.into_inner();
         let table_name = req.table_name.trim().to_string();
 
-        let search_tools = self.resolve_request_search_tools(
-            req.tool_search.as_deref(),
-            req.tool_search_api_key.as_deref(),
-            req.enable_exa,
-            req.exa_api_key.as_deref(),
-            req.enable_octen,
-            req.octen_api_key.as_deref(),
-        )?;
+        let search_tools = self.resolve_request_search_tools(&req)?;
 
         let (db, records) = self.fetch_records_for_fact_check(&req).await?;
         let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -1387,19 +1524,18 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let options = Self::build_fact_check_run_options(&req, search_tools);
 
         tokio::spawn(async move {
-            for (i, record) in records.iter().enumerate() {
-                if i > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                }
-
-                let res = this
-                    .execute_single_fact_check(&db, &table_name, record, update_db_status, &options)
-                    .await;
-
-                if tx.send(Ok(res)).await.is_err() {
-                    break;
-                }
-            }
+            this.run_fact_check_iterations(
+                &db,
+                &table_name,
+                &records,
+                update_db_status,
+                &options,
+                |res| {
+                    let tx = tx.clone();
+                    async move { tx.send(Ok(res)).await.is_ok() }
+                },
+            )
+            .await;
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -1464,6 +1600,214 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         req.enable_octen = Some(true);
         self.populate_table_interval_stream(Request::new(req)).await
     }
+
+    async fn run_manager_agent(
+        &self,
+        request: Request<RunManagerAgentRequest>,
+    ) -> Result<Response<RunManagerAgentResponse>, Status> {
+        let req = request.into_inner();
+        let objective = req.objective.trim().to_string();
+
+        if objective.is_empty() && req.file_names.is_empty() {
+            return Err(Status::invalid_argument(
+                "Either objective or S3 file_names must be provided",
+            ));
+        }
+        if req.max_spawns == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_spawns must be greater than 0",
+            ));
+        }
+        if req.max_parallel == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_parallel must be greater than 0",
+            ));
+        }
+        if req.max_manager_turns == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_manager_turns must be greater than 0",
+            ));
+        }
+
+        let (resolved_provider, effective_model) =
+            resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let effective_provider = resolved_provider.to_string();
+
+        normalize_thinking_level(req.thinking_level.as_deref())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let roles = build_role_registry(&req.custom_roles, &req.enabled_roles)?;
+        let mut manager_config = ManagerConfig::new().with_roles(roles);
+        if let Some(max_spawns) = req.max_spawns {
+            manager_config = manager_config.with_max_spawns(max_spawns as usize);
+        }
+        if let Some(max_parallel) = req.max_parallel {
+            manager_config = manager_config.with_max_parallel(max_parallel as usize);
+        }
+        if let Some(max_turns) = req.max_manager_turns {
+            manager_config = manager_config.with_max_manager_turns(max_turns as usize);
+        }
+        if let Some(preamble) = non_empty_trimmed(req.preamble.as_deref()) {
+            manager_config = manager_config.with_manager_preamble(preamble);
+        }
+
+        let search_tools = self.resolve_request_search_tools(&req)?;
+        let attachments = self
+            .fetch_request_attachments(
+                req.s3_connection.as_deref(),
+                req.s3_bucket.as_deref(),
+                &req.file_names,
+                "RunManagerAgent",
+            )
+            .await?;
+
+        let target_table = non_empty_trimmed(req.table_name.as_deref());
+        let effective_objective = if !objective.is_empty() {
+            objective.clone()
+        } else if target_table.is_some() {
+            "Extract all relevant records matching the table schema from the attached S3 document(s)."
+                .to_string()
+        } else {
+            "Analyze the attached S3 document(s) and fulfill the requested objective.".to_string()
+        };
+
+        let table_ctx = if let Some(ref table_name) = target_table {
+            let db = self
+                .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+                .await?;
+            let comment_str =
+                build_table_comment(&objective, req.s3_connection.as_deref(), &attachments);
+            let prepared = self
+                .prepare_table_and_schema(
+                    &db,
+                    table_name,
+                    req.define_table_sql.as_deref(),
+                    &comment_str,
+                    &req.omit_fields,
+                )
+                .await?;
+            Some((table_name.clone(), db, prepared))
+        } else {
+            None
+        };
+
+        let enable_grounding = req.enable_grounding.unwrap_or(attachments.is_empty());
+        tracing::info!(
+            provider = %effective_provider,
+            model = %effective_model,
+            table = ?target_table,
+            max_spawns = manager_config.max_spawns,
+            max_parallel = manager_config.max_parallel,
+            max_manager_turns = manager_config.max_manager_turns,
+            roles_count = manager_config.roles.list().len(),
+            grounding = enable_grounding,
+            exa = search_tools.enable_exa,
+            octen = search_tools.enable_octen,
+            has_attachments = !attachments.is_empty(),
+            "RunManagerAgent starting orchestration"
+        );
+
+        let guard_label = target_table.unwrap_or_else(|| "<manager>".to_string());
+        let mut disconnect_guard = CallerDisconnectGuard::new("RunManagerAgent", guard_label);
+        let this = self.clone();
+        let options = AgentRunOptions {
+            provider: req.provider,
+            model: req.model,
+            temperature: req.temperature,
+            preamble: req.preamble,
+            enable_grounding,
+            thinking_level: req.thinking_level,
+            base_url: req.base_url,
+            attachments,
+            search_tools,
+            fallback_models: req.fallback_models,
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+        };
+
+        let handle = tokio::spawn(async move {
+            let manager = ManagerAgent::with_config(Arc::clone(&this.config), manager_config);
+
+            if let Some((table_name, db, prepared)) = table_ctx {
+                let (records, run_result) = manager
+                    .run_for_table_extraction(
+                        &table_name,
+                        &effective_objective,
+                        &prepared.model_fields,
+                        &options,
+                    )
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(table = %table_name, error = %e, "RunManagerAgent table extraction failed");
+                        Status::internal(format!("ManagerAgent table extraction failed: {e}"))
+                    })?;
+
+                let sanitized_records =
+                    sanitize_and_map_records(records, &prepared.target_field_names);
+                let inserted = insert_dynamic_records(&db, &table_name, &sanitized_records)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(table = %table_name, error = %e, "RunManagerAgent DB insertion failed");
+                        Status::internal(format!(
+                            "Failed to insert records into SurrealDB table '{table_name}': {e}"
+                        ))
+                    })?;
+
+                let records_count = inserted.len() as u64;
+                let data_json =
+                    serde_json::to_string_pretty(&inserted).unwrap_or_else(|_| "[]".to_string());
+                let spawned_runs = map_spawned_runs(run_result.spawned_runs);
+                let spawned_count = spawned_runs.len();
+
+                Ok(Response::new(RunManagerAgentResponse {
+                    success: true,
+                    final_response: run_result.final_response,
+                    manager_model: run_result.manager_model,
+                    spawned_runs,
+                    total_duration_ms: run_result.total_duration_ms,
+                    message: format!(
+                        "ManagerAgent populated table '{table_name}' with {records_count} records across {spawned_count} spawned role runs."
+                    ),
+                    table_name: Some(table_name),
+                    records_count,
+                    data_json,
+                }))
+            } else {
+                let run_result =
+                    manager
+                        .run(&effective_objective, &options)
+                        .await
+                        .map_err(|e| {
+                            tracing::error!(error = %e, "RunManagerAgent failed");
+                            Status::internal(format!("ManagerAgent execution failed: {e}"))
+                        })?;
+
+                let spawned_runs = map_spawned_runs(run_result.spawned_runs);
+                let spawned_count = spawned_runs.len();
+
+                Ok(Response::new(RunManagerAgentResponse {
+                    success: true,
+                    final_response: run_result.final_response,
+                    manager_model: run_result.manager_model,
+                    spawned_runs,
+                    total_duration_ms: run_result.total_duration_ms,
+                    message: format!(
+                        "ManagerAgent completed successfully with {spawned_count} spawned role runs."
+                    ),
+                    table_name: None,
+                    records_count: 0,
+                    data_json: String::new(),
+                }))
+            }
+        });
+
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!("RunManagerAgent background task failed: {e}"))
+        })?;
+        disconnect_guard.mark_completed();
+        result
+    }
 }
 
 /// Maps known alias fields and filters out unpermitted fields according to the introspected table schema.
@@ -1481,68 +1825,57 @@ pub fn sanitize_and_map_records(
         .chain(std::iter::once("id"))
         .collect();
 
+    const FIELD_ALIASES: &[(&str, &[&str])] = &[
+        ("incident_date", &["date", "crime_date"]),
+        ("url", &["link", "source_url"]),
+        ("discovery_query", &["query"]),
+    ];
+
     records
         .into_iter()
         .map(|record| {
             if let serde_json::Value::Object(mut map) = record {
-                // 1. Alias date / crime_date -> incident_date if allowed and missing
-                if allowed_keys.contains("incident_date") && !map.contains_key("incident_date")
-                    && let Some(val) = map.remove("date").or_else(|| map.remove("crime_date")) {
-                        map.insert("incident_date".to_string(), val);
+                for &(target, aliases) in FIELD_ALIASES {
+                    if allowed_keys.contains(target)
+                        && !map.contains_key(target)
+                        && let Some(val) = aliases.iter().find_map(|alias| map.remove(*alias))
+                    {
+                        map.insert(target.to_string(), val);
                     }
-
-                // 2. Alias link / source_url -> url if allowed and missing
-                if allowed_keys.contains("url") && !map.contains_key("url")
-                    && let Some(val) = map.remove("link").or_else(|| map.remove("source_url")) {
-                        map.insert("url".to_string(), val);
-                    }
-
-                // 3. Alias query -> discovery_query if allowed and missing
-                if allowed_keys.contains("discovery_query") && !map.contains_key("discovery_query")
-                    && let Some(val) = map.remove("query") {
-                        map.insert("discovery_query".to_string(), val);
-                    }
-
-                // 4. Merge title / incident_title / headline into raw_text if raw_text is allowed but title is not
-                if allowed_keys.contains("raw_text") {
-                    let title_val = if !allowed_keys.contains("incident_title") {
-                        map.remove("incident_title")
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        if !allowed_keys.contains("title") {
-                            map.remove("title")
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        if !allowed_keys.contains("headline") {
-                            map.remove("headline")
-                        } else {
-                            None
-                        }
-                    });
-
-                    if let Some(title) = title_val
-                        && let Some(title_str) = title.as_str() {
-                            if let Some(existing_raw) = map.get_mut("raw_text") {
-                                if let Some(raw_str) = existing_raw.as_str()
-                                    && !raw_str.contains(title_str) {
-                                        *existing_raw =
-                                            serde_json::json!(format!("{}: {}", title_str, raw_str));
-                                    }
-                            } else {
-                                map.insert(
-                                    "raw_text".to_string(),
-                                    serde_json::Value::String(title_str.to_string()),
-                                );
-                            }
-                        }
                 }
 
-                // 5. Filter only allowed keys
+                // Merge title / incident_title / headline into raw_text if raw_text is allowed but title is not
+                if allowed_keys.contains("raw_text") {
+                    let title_val = ["incident_title", "title", "headline"]
+                        .into_iter()
+                        .find_map(|key| {
+                            if !allowed_keys.contains(key) {
+                                map.remove(key)
+                            } else {
+                                None
+                            }
+                        });
+
+                    if let Some(title) = title_val
+                        && let Some(title_str) = title.as_str()
+                    {
+                        if let Some(existing_raw) = map.get_mut("raw_text") {
+                            if let Some(raw_str) = existing_raw.as_str()
+                                && !raw_str.contains(title_str)
+                            {
+                                *existing_raw =
+                                    serde_json::json!(format!("{}: {}", title_str, raw_str));
+                            }
+                        } else {
+                            map.insert(
+                                "raw_text".to_string(),
+                                serde_json::Value::String(title_str.to_string()),
+                            );
+                        }
+                    }
+                }
+
+                // Filter only allowed keys
                 let mut filtered = serde_json::Map::new();
                 for (k, v) in map {
                     if allowed_keys.contains(k.as_str()) {
@@ -1560,4 +1893,79 @@ pub fn sanitize_and_map_records(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_surreal_record_id_handles_bare_uuid_numeric_and_rejects_injection() {
+        assert_eq!(
+            format_surreal_record_id("abc123", "entries").unwrap(),
+            "entries:abc123"
+        );
+        assert_eq!(
+            format_surreal_record_id("entries:abc123", "entries").unwrap(),
+            "entries:abc123"
+        );
+        assert_eq!(
+            format_surreal_record_id("entries:01JXYZ99ABC", "entries").unwrap(),
+            "entries:`01JXYZ99ABC`"
+        );
+        assert_eq!(
+            format_surreal_record_id("entries:550e8400-e29b-41d4-a716-446655440000", "entries")
+                .unwrap(),
+            "entries:`550e8400-e29b-41d4-a716-446655440000`"
+        );
+        assert_eq!(
+            format_surreal_record_id("my-table:my-id", "entries").unwrap(),
+            "`my-table`:`my-id`"
+        );
+        assert_eq!(
+            format_surreal_record_id("entries:⟨123⟩", "entries").unwrap(),
+            "entries:`123`"
+        );
+        assert_eq!(
+            format_surreal_record_id("entries:123", "entries").unwrap(),
+            "entries:123"
+        );
+
+        assert!(format_surreal_record_id("", "entries").is_err());
+        assert!(format_surreal_record_id("entries:", "entries").is_err());
+        assert!(format_surreal_record_id(":abc", "entries").is_err());
+        assert!(format_surreal_record_id("entries:bad; DROP TABLE x", "entries").is_err());
+        assert!(format_surreal_record_id("entries:a:b", "entries").is_err());
+    }
+
+    #[test]
+    fn test_build_role_registry_custom_and_enabled_filtering() {
+        let custom = vec![AgentRoleSpec {
+            role: "legal_auditor".to_string(),
+            description: "Audits statutory citations".to_string(),
+            system_preamble: "Verify statutory references.".to_string(),
+            provider: Some("local1".to_string()),
+            model: Some("legal-v1".to_string()),
+            temperature: Some(0.2),
+            thinking_level: Some("low".to_string()),
+            enable_grounding: Some(false),
+            allow_search_tools: Some(false),
+            max_turns: Some(4),
+        }];
+        let enabled = vec!["researcher".to_string(), "legal_auditor".to_string()];
+
+        let registry = build_role_registry(&custom, &enabled).unwrap();
+        let names: Vec<&str> = registry.list().iter().map(|s| s.role.as_str()).collect();
+        assert_eq!(names, vec!["researcher", "legal_auditor"]);
+
+        let err = build_role_registry(&custom, &["unknown_role".to_string()]).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let empty_custom = vec![AgentRoleSpec {
+            role: "   ".to_string(),
+            ..Default::default()
+        }];
+        let err = build_role_registry(&empty_custom, &[]).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
 }

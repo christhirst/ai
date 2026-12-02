@@ -45,6 +45,9 @@ service TablePopulatorService {
 
   // Streaming variant of PopulateTableIntervalOcten that streams each iteration result as it completes.
   rpc PopulateTableIntervalOctenStream (PopulateTableIntervalRequest) returns (stream IntervalIterationResult);
+
+  // Runs the ManagerAgent orchestrator to coordinate specialized role sub-agents (and optionally populate a table).
+  rpc RunManagerAgent (RunManagerAgentRequest) returns (RunManagerAgentResponse);
 }
 
 message PopulateTableRequest {
@@ -307,4 +310,77 @@ message FactCheckEntriesResponse {
   repeated FactCheckResult results = 10;
   string message = 11;
 }
+
+// Configuration for a specialized sub-agent role registered with ManagerAgent.
+message AgentRoleSpec {
+  string role = 1;
+  string description = 2;
+  string system_preamble = 3;
+  optional string provider = 4;
+  optional string model = 5;
+  optional double temperature = 6;
+  optional string thinking_level = 7;
+  optional bool enable_grounding = 8;
+  optional bool allow_search_tools = 9;
+  optional uint32 max_turns = 10;
+}
+
+// Request to execute the ManagerAgent orchestrator over an objective (and optional target SurrealDB table).
+message RunManagerAgentRequest {
+  string objective = 1;
+  optional string provider = 2;
+  optional string model = 3;
+  optional double temperature = 4;
+  optional string preamble = 5;
+  optional bool enable_grounding = 6;
+  optional string thinking_level = 7;
+  optional string base_url = 8;
+  optional string s3_connection = 9;
+  repeated string file_names = 10;
+  optional string s3_bucket = 11;
+  optional string exa_api_key = 12;
+  optional bool enable_exa = 13;
+  optional string tool_search = 14;
+  optional string tool_search_api_key = 15;
+  optional string octen_api_key = 16;
+  optional bool enable_octen = 17;
+  repeated string fallback_models = 18;
+  optional uint32 max_spawns = 19;
+  optional uint32 max_parallel = 20;
+  optional uint32 max_manager_turns = 21;
+  repeated string enabled_roles = 22;
+  repeated AgentRoleSpec custom_roles = 23;
+  optional string table_name = 24;
+  optional string namespace = 25;
+  optional string database = 26;
+  optional string define_table_sql = 27;
+  repeated string omit_fields = 28;
+}
+
+// Execution trace for a single spawned sub-agent invocation within a ManagerAgent run.
+message SpawnedRoleRun {
+  uint32 spawn_id = 1;
+  string role = 2;
+  string task = 3;
+  string output = 4;
+  string model_used = 5;
+  string provider = 6;
+  uint64 duration_ms = 7;
+  bool success = 8;
+  optional string error = 9;
+}
+
+// Response returned by RunManagerAgent.
+message RunManagerAgentResponse {
+  bool success = 1;
+  string final_response = 2;
+  string manager_model = 3;
+  repeated SpawnedRoleRun spawned_runs = 4;
+  uint64 total_duration_ms = 5;
+  string message = 6;
+  optional string table_name = 7;
+  uint64 records_count = 8;
+  string data_json = 9;
+}
+
 

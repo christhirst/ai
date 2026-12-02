@@ -1,7 +1,9 @@
+use ai::agents::resolve_provider_and_model;
 use ai::config::AppConfig;
 use ai::grpc::{
-    ClientAuth, ExecuteSurrealQlRequest, GetTableInfoRequest, ListTablesRequest,
-    PopulateTableIntervalRequest, PopulateTableRequest, connect_client_with_auth,
+    AgentGrpcClient, ClientAuth, ExecuteSurrealQlRequest, GetTableInfoRequest, ListTablesRequest,
+    PopulateTableIntervalRequest, PopulateTableRequest, RunManagerAgentRequest,
+    RunManagerAgentResponse, connect_client_with_auth,
 };
 use clap::Parser;
 
@@ -17,7 +19,7 @@ struct Cli {
     #[arg(short = 'P', long = "password")]
     password: Option<String>,
 
-    /// Admin username for Basic Auth (defaults to "admin", can also be set via ADMIN_USER env var)
+    /// Admin username for Basic Auth (defaults to "admin", can also be set via ADMIN_USER / GRPC_ADMIN_USER env var)
     #[arg(short = 'u', long = "user")]
     user: Option<String>,
 
@@ -25,11 +27,11 @@ struct Cli {
     #[arg(short = 'T', long = "token")]
     token: Option<String>,
 
-    /// Target SurrealDB table name
+    /// Target SurrealDB table name (optional in --manager mode)
     #[arg(short, long)]
     table: Option<String>,
 
-    /// Prompt for structured extraction
+    /// Prompt for structured extraction, or objective when --manager is set
     #[arg(short, long)]
     prompt: Option<String>,
 
@@ -61,7 +63,7 @@ struct Cli {
     #[arg(long = "s3-connection")]
     s3_connection: Option<String>,
 
-    /// S3 URIs (e.g. "s3://my-bucket/reports/2026-10-18.csv") or object keys to fetch and populate table from
+    /// S3 URIs (e.g. "s3://my-bucket/reports/2026-10-18.csv") or object keys to fetch and supply to the agent
     #[arg(short = 'f', long = "file")]
     files: Vec<String>,
 
@@ -129,37 +131,302 @@ struct Cli {
     #[arg(long = "octen-api-key")]
     octen_api_key: Option<String>,
 
+    /// Run ManagerAgent orchestration (RunManagerAgent RPC) instead of single-agent table population
+    #[arg(long = "manager")]
+    manager: bool,
+
+    /// Maximum total sub-agent spawns allowed per ManagerAgent run
+    #[arg(long = "max-spawns")]
+    max_spawns: Option<u32>,
+
+    /// Maximum parallel sub-agents executed concurrently by ManagerAgent
+    #[arg(long = "max-parallel")]
+    max_parallel: Option<u32>,
+
+    /// Maximum tool-calling turns allowed for the ManagerAgent orchestrator
+    #[arg(long = "max-manager-turns")]
+    max_manager_turns: Option<u32>,
+
+    /// Comma-separated or repeated subset of specialized roles enabled for ManagerAgent
+    #[arg(long = "roles", value_delimiter = ',')]
+    roles: Vec<String>,
+
     /// Execute arbitrary SurrealQL query
     #[arg(short = 'q', long)]
     query: Option<String>,
+}
+
+struct ResolvedSearchFlags {
+    has_tool_search: bool,
+    use_exa: bool,
+    use_octen: bool,
+    enable_exa: Option<bool>,
+    enable_octen: Option<bool>,
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn first_trimmed_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| non_empty_trimmed(Some(&v)))
+    })
+}
+
+fn parse_role_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        for part in item.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_client_auth(cli: &Cli, config: &AppConfig) -> Option<ClientAuth> {
+    if let Some(token) = non_empty_trimmed(cli.token.as_deref())
+        .or_else(|| first_trimmed_env(&["OAUTH_TOKEN", "BEARER_TOKEN"]))
+    {
+        return Some(ClientAuth::Bearer(token));
+    }
+
+    let pass = non_empty_trimmed(cli.password.as_deref())
+        .or_else(|| non_empty_trimmed(config.grpc.auth.admin_password.as_deref()))
+        .or_else(|| first_trimmed_env(&["ADMIN_PASSWORD", "GRPC_ADMIN_PASSWORD"]));
+
+    pass.map(|pass| {
+        let user = non_empty_trimmed(cli.user.as_deref())
+            .or_else(|| first_trimmed_env(&["ADMIN_USER", "GRPC_ADMIN_USER"]))
+            .or_else(|| non_empty_trimmed(Some(&config.grpc.auth.admin_user)))
+            .unwrap_or_else(|| "admin".to_string());
+        ClientAuth::Basic { user, pass }
+    })
+}
+
+fn resolve_search_flags(cli: &Cli) -> ResolvedSearchFlags {
+    let has_tool_search = non_empty_trimmed(cli.tool_search.as_deref()).is_some();
+    let use_exa = cli.exa || non_empty_trimmed(cli.exa_api_key.as_deref()).is_some();
+    let use_octen = cli.octen || non_empty_trimmed(cli.octen_api_key.as_deref()).is_some();
+    ResolvedSearchFlags {
+        has_tool_search,
+        use_exa,
+        use_octen,
+        enable_exa: use_exa.then_some(true),
+        enable_octen: use_octen.then_some(true),
+    }
+}
+
+struct RunBannerContext<'a> {
+    target_ns: &'a str,
+    target_db: &'a str,
+    effective_provider: &'a str,
+    effective_model: &'a str,
+    cli: &'a Cli,
+    search_flags: &'a ResolvedSearchFlags,
+    fallback_models: &'a [String],
+}
+
+impl RunBannerContext<'_> {
+    fn print_banner(&self, title: &str, table: Option<&str>) {
+        println!("=== {title} ===");
+        println!("Target Namespace: {}", self.target_ns);
+        println!("Target Database: {}", self.target_db);
+        if let Some(tbl) = table {
+            println!("Target Table: {tbl}");
+        }
+        println!("Provider: {}", self.effective_provider);
+        println!("Model: {}", self.effective_model);
+        if let Some(ref bu) = self.cli.base_url {
+            println!("Base URL: {bu}");
+        }
+        if !self.cli.omit_fields.is_empty() {
+            println!("Omit Fields: {:?}", self.cli.omit_fields);
+        }
+        if let Some(ref tl) = self.cli.thinking_level {
+            println!("Thinking Level: {tl}");
+        }
+        if let Some(ref ddl) = self.cli.ddl {
+            println!("Provided DDL: {ddl}");
+        }
+        if !self.cli.files.is_empty() {
+            if let Some(ref conn) = self.cli.s3_connection {
+                println!("S3 Connection: {conn}");
+            }
+            if let Some(ref bucket) = self.cli.s3_bucket {
+                println!("S3 Bucket: {bucket}");
+            }
+            println!("S3 Files ({}): {:?}", self.cli.files.len(), self.cli.files);
+        }
+        if let Some(ts) = non_empty_trimmed(self.cli.tool_search.as_deref()) {
+            println!("Tool Search: {ts}");
+        }
+        if self.search_flags.use_exa {
+            println!("Exa.ai Research Tools: ENABLED");
+        }
+        if self.search_flags.use_octen {
+            println!("Octen.ai Research Tools: ENABLED");
+        }
+        if !self.fallback_models.is_empty() {
+            println!("Fallback Models: {:?}", self.fallback_models);
+        }
+    }
+}
+
+fn summarize_text(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        let truncated: String = normalized.chars().take(max_chars).collect();
+        format!("{truncated}...")
+    }
+}
+
+fn print_manager_response(resp: &RunManagerAgentResponse) {
+    println!("\n=== Manager Agent Response ===");
+    println!("Success: {}", resp.success);
+    println!("Manager Model: {}", resp.manager_model);
+    println!("Total Duration: {} ms", resp.total_duration_ms);
+    println!("Message: {}", resp.message);
+    println!("Spawned Role Runs ({}):", resp.spawned_runs.len());
+    for run in &resp.spawned_runs {
+        let model_label = match (run.provider.trim(), run.model_used.trim()) {
+            ("", "") => "unknown".to_string(),
+            ("", m) => m.to_string(),
+            (p, "") => p.to_string(),
+            (p, m) => format!("{p}/{m}"),
+        };
+        let detail = if run.success {
+            summarize_text(&run.output, 200)
+        } else {
+            run.error
+                .as_deref()
+                .map(|e| format!("error: {e}"))
+                .unwrap_or_else(|| "error: unknown failure".to_string())
+        };
+        println!(
+            "  - [#{}] role={} ({}) duration={}ms success={} | {}",
+            run.spawn_id, run.role, model_label, run.duration_ms, run.success, detail
+        );
+    }
+    if let Some(ref tbl) = resp.table_name {
+        println!("\nTable: {tbl}");
+        println!("Records Inserted: {}", resp.records_count);
+        println!("Inserted Records Data:\n{}", resp.data_json);
+    }
+    println!("\nFinal Response:\n{}", resp.final_response);
+}
+
+fn build_manager_request(
+    cli: &Cli,
+    search_flags: &ResolvedSearchFlags,
+    fallback_models: Vec<String>,
+) -> Result<RunManagerAgentRequest, Box<dyn std::error::Error>> {
+    if cli.interval.is_some() {
+        return Err("--manager cannot be combined with --interval".into());
+    }
+
+    let objective = non_empty_trimmed(cli.prompt.as_deref()).unwrap_or_default();
+    let has_files = !cli.files.is_empty();
+    if objective.is_empty() && !has_files {
+        return Err("--prompt or --file is required when --manager is set".into());
+    }
+
+    let enabled_roles = parse_role_list(&cli.roles);
+    let table_name = non_empty_trimmed(cli.table.as_deref());
+
+    Ok(RunManagerAgentRequest {
+        objective,
+        provider: cli.provider.clone(),
+        model: cli.model.clone(),
+        temperature: None,
+        preamble: None,
+        enable_grounding: if has_files { None } else { Some(true) },
+        thinking_level: cli.thinking_level.clone(),
+        base_url: cli.base_url.clone(),
+        s3_connection: cli.s3_connection.clone(),
+        file_names: cli.files.clone(),
+        s3_bucket: cli.s3_bucket.clone(),
+        exa_api_key: cli.exa_api_key.clone(),
+        enable_exa: search_flags.enable_exa,
+        tool_search: cli.tool_search.clone(),
+        tool_search_api_key: cli.tool_search_api_key.clone(),
+        octen_api_key: cli.octen_api_key.clone(),
+        enable_octen: search_flags.enable_octen,
+        fallback_models,
+        max_spawns: cli.max_spawns,
+        max_parallel: cli.max_parallel,
+        max_manager_turns: cli.max_manager_turns,
+        enabled_roles,
+        custom_roles: Vec::new(),
+        table_name,
+        namespace: cli.namespace.clone(),
+        database: cli.database.clone(),
+        define_table_sql: cli.ddl.clone(),
+        omit_fields: cli.omit_fields.clone(),
+    })
+}
+
+async fn dispatch_populate_table(
+    client: &mut AgentGrpcClient,
+    req: PopulateTableRequest,
+    flags: &ResolvedSearchFlags,
+) -> Result<ai::grpc::PopulateTableResponse, tonic::Status> {
+    if flags.has_tool_search {
+        client.populate_table(req).await
+    } else if flags.use_octen && !flags.use_exa {
+        client.populate_table_octen(req).await
+    } else if flags.use_exa && !flags.use_octen {
+        client.populate_table_exa(req).await
+    } else {
+        client.populate_table(req).await
+    }
+    .map(|r| r.into_inner())
+}
+
+async fn dispatch_populate_table_interval(
+    client: &mut AgentGrpcClient,
+    req: PopulateTableIntervalRequest,
+    flags: &ResolvedSearchFlags,
+) -> Result<ai::grpc::PopulateTableIntervalResponse, tonic::Status> {
+    if flags.has_tool_search {
+        client.populate_table_interval(req).await
+    } else if flags.use_octen && !flags.use_exa {
+        client.populate_table_interval_octen(req).await
+    } else if flags.use_exa && !flags.use_octen {
+        client.populate_table_interval_exa(req).await
+    } else {
+        client.populate_table_interval(req).await
+    }
+    .map(|r| r.into_inner())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
-    let config = AppConfig::load().await.unwrap_or_default();
-
-    let auth = if let Some(token) = cli
-        .token
-        .or_else(|| std::env::var("OAUTH_TOKEN").ok())
-        .or_else(|| std::env::var("BEARER_TOKEN").ok())
-    {
-        Some(ClientAuth::Bearer(token))
-    } else if let Some(pass) = cli
-        .password
-        .or_else(|| config.grpc.auth.admin_password.clone())
-        .or_else(|| std::env::var("ADMIN_PASSWORD").ok())
-        .or_else(|| std::env::var("GRPC_ADMIN_PASSWORD").ok())
-    {
-        let user = cli
-            .user
-            .or_else(|| std::env::var("ADMIN_USER").ok())
-            .unwrap_or_else(|| config.grpc.auth.admin_user.clone());
-        Some(ClientAuth::Basic { user, pass })
-    } else {
-        None
+    let config = match AppConfig::load().await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to load AppConfig in grpc_client; falling back to defaults"
+            );
+            AppConfig::default()
+        }
     };
+
+    let auth = resolve_client_auth(&cli, &config);
 
     println!("Connecting to gRPC server at {}...", cli.addr);
     if let Some(ref a) = auth {
@@ -225,104 +492,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Default operation: PopulateTable
-    let table = cli.table.unwrap_or_else(|| "homecides".to_string());
-
-    let has_files = !cli.files.is_empty();
-    let prompt = cli.prompt.unwrap_or_else(|| {
-        if has_files {
-            String::new()
-        } else {
-            config.prompt_typed.query.clone()
-        }
-    });
-
-    let effective_provider = cli.provider.as_deref().unwrap_or(match config.provider {
-        ai::config::ModelProvider::Gemini => "gemini",
-        ai::config::ModelProvider::Qwen => "qwen",
-        ai::config::ModelProvider::Local1 => "local1",
-        ai::config::ModelProvider::Local2 => "local2",
-    });
-
-    let model = cli.model.as_deref().unwrap_or(match effective_provider {
-        "qwen" => {
-            if config.model.contains("gemini") {
-                &config.qwen_model
-            } else {
-                &config.model
-            }
-        }
-        "local1" => config
-            .local1
-            .as_ref()
-            .and_then(|c| c.model.as_deref())
-            .unwrap_or(&config.model),
-        "local2" => config
-            .local2
-            .as_ref()
-            .and_then(|c| c.model.as_deref())
-            .unwrap_or(&config.model),
-        _ => &config.model,
-    });
+    let (resolved_provider, effective_model) =
+        resolve_provider_and_model(&config, cli.provider.as_deref(), cli.model.as_deref())?;
+    let effective_provider = resolved_provider.to_string();
 
     let target_ns = cli.namespace.as_deref().unwrap_or(&config.db.namespace);
     let target_db = cli.database.as_deref().unwrap_or(&config.db.database);
+    let search_flags = resolve_search_flags(&cli);
+    let fallback_models = AppConfig::parse_model_list(&cli.fallback_models);
+    let banner_ctx = RunBannerContext {
+        target_ns,
+        target_db,
+        effective_provider: &effective_provider,
+        effective_model: &effective_model,
+        cli: &cli,
+        search_flags: &search_flags,
+        fallback_models: &fallback_models,
+    };
 
-    if let Some(interval) = cli.interval {
+    if cli.manager {
+        let req = build_manager_request(&cli, &search_flags, fallback_models.clone())?;
+        banner_ctx.print_banner("Running ManagerAgent via gRPC", req.table_name.as_deref());
+        if let Some(max_spawns) = req.max_spawns {
+            println!("Max Spawns: {max_spawns}");
+        }
+        if let Some(max_parallel) = req.max_parallel {
+            println!("Max Parallel: {max_parallel}");
+        }
+        if let Some(max_turns) = req.max_manager_turns {
+            println!("Max Manager Turns: {max_turns}");
+        }
+        if !req.enabled_roles.is_empty() {
+            println!("Enabled Roles: {:?}", req.enabled_roles);
+        }
+
+        let resp = client.run_manager_agent(req).await?.into_inner();
+        print_manager_response(&resp);
+        return Ok(());
+    }
+
+    let table = cli.table.clone().unwrap_or_else(|| "homecides".to_string());
+
+    if let Some(interval) = cli.interval.clone() {
+        if !cli.files.is_empty() {
+            return Err(
+                "--file cannot be combined with --interval; interval stepping operates on prompt templates only"
+                    .into(),
+            );
+        }
+
         let start_date = cli
             .start_date
+            .clone()
             .ok_or("--start-date is required when --interval is specified")?;
         let end_date = cli
             .end_date
+            .clone()
             .ok_or("--end-date is required when --interval is specified")?;
+        let prompt = non_empty_trimmed(cli.prompt.as_deref())
+            .unwrap_or_else(|| config.prompt_typed.query.clone());
 
-        println!("=== Populating SurrealDB Table iteratively over Intervals ===");
-        println!("Target Namespace: {target_ns}");
-        println!("Target Database: {target_db}");
-        println!("Target Table: {table}");
-        println!("Provider: {effective_provider}");
-        println!("Model: {model}");
-        if let Some(ref bu) = cli.base_url {
-            println!("Base URL: {bu}");
-        }
+        banner_ctx.print_banner(
+            "Populating SurrealDB Table iteratively over Intervals",
+            Some(&table),
+        );
         println!("Interval: {interval}");
         println!("Date Range: {start_date} to {end_date}");
-        if !cli.omit_fields.is_empty() {
-            println!("Omit Fields: {:?}", cli.omit_fields);
-        }
-        if let Some(ddl) = &cli.ddl {
-            println!("Provided DDL: {ddl}");
-        }
-
-        let has_tool_search = cli
-            .tool_search
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let use_exa = cli.exa
-            || cli
-                .exa_api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty());
-        let use_octen = cli.octen
-            || cli
-                .octen_api_key
-                .as_deref()
-                .is_some_and(|k| !k.trim().is_empty());
-        if let Some(ref ts) = cli.tool_search
-            && !ts.trim().is_empty()
-        {
-            println!("Tool Search: {ts}");
-        }
-        if use_exa {
-            println!("Exa.ai Research Tools: ENABLED");
-        }
-        if use_octen {
-            println!("Octen.ai Research Tools: ENABLED");
-        }
-        let fallback_models = AppConfig::parse_model_list(&cli.fallback_models);
-        if !fallback_models.is_empty() {
-            println!("Fallback Models: {:?}", fallback_models);
-        }
 
         let req = PopulateTableIntervalRequest {
             prompt,
@@ -337,34 +572,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             temperature: None,
             preamble: None,
             enable_grounding: Some(true),
-            omit_fields: cli.omit_fields.clone(),
-            thinking_level: cli.thinking_level.clone(),
+            omit_fields: cli.omit_fields,
+            thinking_level: cli.thinking_level,
             provider: cli.provider,
-            base_url: cli.base_url.clone(),
-            s3_connection: cli.s3_connection.clone(),
-            file_names: cli.files.clone(),
-            s3_bucket: cli.s3_bucket.clone(),
-            exa_api_key: cli.exa_api_key.clone(),
-            enable_exa: if use_exa { Some(true) } else { None },
-            tool_search: cli.tool_search.clone(),
-            tool_search_api_key: cli.tool_search_api_key.clone(),
-            octen_api_key: cli.octen_api_key.clone(),
-            enable_octen: if use_octen { Some(true) } else { None },
+            base_url: cli.base_url,
+            s3_connection: cli.s3_connection,
+            file_names: Vec::new(),
+            s3_bucket: cli.s3_bucket,
+            exa_api_key: cli.exa_api_key,
+            enable_exa: search_flags.enable_exa,
+            tool_search: cli.tool_search,
+            tool_search_api_key: cli.tool_search_api_key,
+            octen_api_key: cli.octen_api_key,
+            enable_octen: search_flags.enable_octen,
             fallback_models,
         };
 
-        let resp = if has_tool_search {
-            client.populate_table_interval(req).await?.into_inner()
-        } else if use_octen && !use_exa {
-            client
-                .populate_table_interval_octen(req)
-                .await?
-                .into_inner()
-        } else if use_exa && !use_octen {
-            client.populate_table_interval_exa(req).await?.into_inner()
-        } else {
-            client.populate_table_interval(req).await?.into_inner()
-        };
+        let resp = dispatch_populate_table_interval(&mut client, req, &search_flags).await?;
 
         println!("\n=== Interval Iterations Completed ===");
         println!("Success: {}", resp.success);
@@ -394,63 +618,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    println!("=== Populating SurrealDB Table via gRPC ===");
-    println!("Target Namespace: {target_ns}");
-    println!("Target Database: {target_db}");
-    println!("Target Table: {table}");
-    println!("Provider: {effective_provider}");
-    println!("Model: {model}");
-    if let Some(ref bu) = cli.base_url {
-        println!("Base URL: {bu}");
-    }
-    if !cli.omit_fields.is_empty() {
-        println!("Omit Fields: {:?}", cli.omit_fields);
-    }
-    if let Some(tl) = &cli.thinking_level {
-        println!("Thinking Level: {tl}");
-    }
-    if let Some(ddl) = &cli.ddl {
-        println!("Provided DDL: {ddl}");
-    }
-    if has_files {
-        if let Some(ref conn) = cli.s3_connection {
-            println!("S3 Connection: {conn}");
+    let has_files = !cli.files.is_empty();
+    let prompt = cli.prompt.clone().unwrap_or_else(|| {
+        if has_files {
+            String::new()
+        } else {
+            config.prompt_typed.query.clone()
         }
-        if let Some(ref b) = cli.s3_bucket {
-            println!("S3 Bucket: {b}");
-        }
-        println!("S3 Files ({}): {:?}", cli.files.len(), cli.files);
-    }
+    });
 
-    let has_tool_search = cli
-        .tool_search
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let use_exa = cli.exa
-        || cli
-            .exa_api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
-    let use_octen = cli.octen
-        || cli
-            .octen_api_key
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty());
-    if let Some(ref ts) = cli.tool_search
-        && !ts.trim().is_empty()
-    {
-        println!("Tool Search: {ts}");
-    }
-    if use_exa {
-        println!("Exa.ai Research Tools: ENABLED");
-    }
-    if use_octen {
-        println!("Octen.ai Research Tools: ENABLED");
-    }
-    let fallback_models = AppConfig::parse_model_list(&cli.fallback_models);
-    if !fallback_models.is_empty() {
-        println!("Fallback Models: {:?}", fallback_models);
-    }
+    banner_ctx.print_banner("Populating SurrealDB Table via gRPC", Some(&table));
 
     let req = PopulateTableRequest {
         prompt,
@@ -470,23 +647,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_names: cli.files,
         s3_bucket: cli.s3_bucket,
         exa_api_key: cli.exa_api_key,
-        enable_exa: if use_exa { Some(true) } else { None },
+        enable_exa: search_flags.enable_exa,
         tool_search: cli.tool_search,
         tool_search_api_key: cli.tool_search_api_key,
         octen_api_key: cli.octen_api_key,
-        enable_octen: if use_octen { Some(true) } else { None },
+        enable_octen: search_flags.enable_octen,
         fallback_models,
     };
 
-    let resp = if has_tool_search {
-        client.populate_table(req).await?.into_inner()
-    } else if use_octen && !use_exa {
-        client.populate_table_octen(req).await?.into_inner()
-    } else if use_exa && !use_octen {
-        client.populate_table_exa(req).await?.into_inner()
-    } else {
-        client.populate_table(req).await?.into_inner()
-    };
+    let resp = dispatch_populate_table(&mut client, req, &search_flags).await?;
 
     println!("\n=== Response ===");
     println!("Success: {}", resp.success);
@@ -501,6 +670,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn base_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
         let mut args = vec!["grpc_client", "--table", "events", "--prompt", "extract"];
@@ -536,5 +707,152 @@ mod tests {
             AppConfig::parse_model_list(&cli.fallback_models),
             vec!["qwen3.5-flash", "qwen-plus"]
         );
+    }
+
+    #[test]
+    fn test_cli_parses_manager_flags_and_roles() {
+        let cli = Cli::try_parse_from([
+            "grpc_client",
+            "--manager",
+            "--prompt",
+            "Research and verify 2024 incidents",
+            "--max-spawns",
+            "6",
+            "--max-parallel",
+            "3",
+            "--max-manager-turns",
+            "10",
+            "--roles",
+            "researcher, fact_checker",
+            "--roles",
+            "summarizer",
+        ])
+        .expect("Failed to parse --manager flags");
+
+        assert!(cli.manager);
+        assert_eq!(cli.max_spawns, Some(6));
+        assert_eq!(cli.max_parallel, Some(3));
+        assert_eq!(cli.max_manager_turns, Some(10));
+        assert!(cli.table.is_none());
+
+        let flags = resolve_search_flags(&cli);
+        let req = build_manager_request(&cli, &flags, Vec::new())
+            .expect("build_manager_request should succeed");
+        assert_eq!(req.objective, "Research and verify 2024 incidents");
+        assert_eq!(req.table_name, None);
+        assert_eq!(req.max_spawns, Some(6));
+        assert_eq!(req.max_parallel, Some(3));
+        assert_eq!(req.max_manager_turns, Some(10));
+        assert_eq!(
+            req.enabled_roles,
+            vec!["researcher", "fact_checker", "summarizer"]
+        );
+    }
+
+    #[test]
+    fn test_build_manager_request_requires_prompt_or_file_and_optional_table() {
+        let cli_missing = Cli::try_parse_from(["grpc_client", "--manager"])
+            .expect("CLI should parse missing prompt");
+        let flags = resolve_search_flags(&cli_missing);
+        let err = build_manager_request(&cli_missing, &flags, Vec::new()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--prompt or --file is required when --manager is set")
+        );
+
+        let cli_with_file = Cli::try_parse_from([
+            "grpc_client",
+            "--manager",
+            "--file",
+            "s3://bucket/data.csv",
+            "--table",
+            "events",
+        ])
+        .expect("CLI should parse file + table");
+        let req = build_manager_request(
+            &cli_with_file,
+            &resolve_search_flags(&cli_with_file),
+            vec![],
+        )
+        .expect("build_manager_request with --file should succeed");
+        assert_eq!(req.objective, "");
+        assert_eq!(req.file_names, vec!["s3://bucket/data.csv"]);
+        assert_eq!(req.table_name.as_deref(), Some("events"));
+    }
+
+    #[test]
+    fn test_resolve_client_auth_trims_env_vars_and_supports_grpc_admin_user() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(&str, Option<String>)> = [
+            "OAUTH_TOKEN",
+            "BEARER_TOKEN",
+            "ADMIN_PASSWORD",
+            "GRPC_ADMIN_PASSWORD",
+            "ADMIN_USER",
+            "GRPC_ADMIN_USER",
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var(k).ok()))
+        .collect();
+
+        unsafe {
+            std::env::set_var("OAUTH_TOKEN", "   \n");
+            std::env::set_var("BEARER_TOKEN", "  tok-123  \n");
+            std::env::remove_var("ADMIN_PASSWORD");
+            std::env::remove_var("GRPC_ADMIN_PASSWORD");
+            std::env::remove_var("ADMIN_USER");
+            std::env::remove_var("GRPC_ADMIN_USER");
+        }
+
+        let cli = Cli::try_parse_from(["grpc_client", "-l"]).unwrap();
+        let cfg = AppConfig::default();
+        match resolve_client_auth(&cli, &cfg) {
+            Some(ClientAuth::Bearer(tok)) => assert_eq!(tok, "tok-123"),
+            other => panic!("Expected trimmed Bearer token, got: {other:?}"),
+        }
+
+        unsafe {
+            std::env::set_var("BEARER_TOKEN", "   ");
+            std::env::set_var("ADMIN_PASSWORD", "  pw-secret \n");
+            std::env::set_var("ADMIN_USER", "   ");
+            std::env::set_var("GRPC_ADMIN_USER", "  ops_admin \t");
+        }
+
+        match resolve_client_auth(&cli, &cfg) {
+            Some(ClientAuth::Basic { user, pass }) => {
+                assert_eq!(user, "ops_admin");
+                assert_eq!(pass, "pw-secret");
+            }
+            other => panic!("Expected trimmed Basic auth, got: {other:?}"),
+        }
+
+        for (k, v) in saved {
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_provider_and_model_local_default_fallback() {
+        let cfg = AppConfig::default();
+        let (provider, model) =
+            resolve_provider_and_model(&cfg, Some("local1"), None).expect("local1 resolves");
+        assert_eq!(provider.to_string(), "local1");
+        assert_eq!(model, "default");
+
+        let (provider2, model2) =
+            resolve_provider_and_model(&cfg, Some("local2"), None).expect("local2 resolves");
+        assert_eq!(provider2.to_string(), "local2");
+        assert_eq!(model2, "default");
+    }
+
+    #[test]
+    fn test_summarize_text_utf8_safe() {
+        let sample = "Überblick   für   Berlin — 2024";
+        assert_eq!(summarize_text(sample, 10), "Überblick ...");
     }
 }

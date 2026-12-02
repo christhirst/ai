@@ -3574,3 +3574,743 @@ async fn test_populate_table_interval_qwen_quota_fallback_chain() {
     assert_eq!(counts.get("qwen3.5-flash").copied().unwrap_or(0), 2);
     assert_eq!(counts.get("qwen-plus").copied().unwrap_or(0), 2);
 }
+
+fn mock_chat_completion_text(id: &str, model: &str, content: &str) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": 1700000300,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": content
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 25,
+            "completion_tokens": 12,
+            "total_tokens": 37
+        }
+    })
+    .to_string()
+}
+
+fn mock_chat_completion_tool_call(
+    id: &str,
+    model: &str,
+    tool_call_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": 1700000300,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": serde_json::to_string(&arguments).unwrap()
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {
+            "prompt_tokens": 30,
+            "completion_tokens": 18,
+            "total_tokens": 48
+        }
+    })
+    .to_string()
+}
+
+fn req_has_manager_tools(req_json: &serde_json::Value) -> bool {
+    req_json["tools"].as_array().is_some_and(|tools| {
+        tools.iter().any(|tool| {
+            let name = tool["function"]["name"]
+                .as_str()
+                .or_else(|| tool["name"].as_str())
+                .unwrap_or("");
+            name == "spawn_role_agent" || name == "spawn_role_agents_parallel"
+        })
+    })
+}
+
+fn req_tool_message_count(req_json: &serde_json::Value) -> usize {
+    req_json["messages"]
+        .as_array()
+        .map(|msgs| msgs.iter().filter(|m| m["role"] == "tool").count())
+        .unwrap_or(0)
+}
+
+fn req_messages_dump(req_json: &serde_json::Value) -> String {
+    req_json["messages"]
+        .as_array()
+        .map(|msgs| {
+            msgs.iter()
+                .map(|m| m.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn test_file_descriptor_set_contains_manager_agent_symbols() {
+    let descriptor_bytes = ai::grpc::FILE_DESCRIPTOR_SET;
+    for symbol in [
+        "RunManagerAgent",
+        "RunManagerAgentRequest",
+        "RunManagerAgentResponse",
+        "SpawnedRoleRun",
+        "AgentRoleSpec",
+    ] {
+        assert!(
+            descriptor_bytes
+                .windows(symbol.len())
+                .any(|window| window == symbol.as_bytes()),
+            "FILE_DESCRIPTOR_SET missing expected symbol '{symbol}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_run_manager_agent_validation_errors() {
+    use ai::grpc::{AgentRoleSpec, RunManagerAgentRequest};
+
+    let db = init_memory_db("mgr_val_ns", "mgr_val_db").await.unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+    let config = Arc::new(AppConfig::default());
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+
+    // 1. Empty objective without files -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "   ".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+        err.message()
+            .contains("Either objective or S3 file_names must be provided")
+    );
+
+    // 2. max_spawns == 0 -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Analyze data".to_string(),
+            max_spawns: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("max_spawns"));
+
+    // 3. max_parallel == 0 -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Analyze data".to_string(),
+            max_parallel: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("max_parallel"));
+
+    // 4. max_manager_turns == 0 -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Analyze data".to_string(),
+            max_manager_turns: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("max_manager_turns"));
+
+    // 5. Unknown role in enabled_roles -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Analyze data".to_string(),
+            enabled_roles: vec!["nonexistent_specialist".to_string()],
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("nonexistent_specialist"));
+
+    // 6. Empty role name in custom_roles -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Analyze data".to_string(),
+            custom_roles: vec![AgentRoleSpec {
+                role: "   ".to_string(),
+                description: "Blank".to_string(),
+                system_preamble: "Blank".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("Invalid custom role"));
+
+    // 7. Unsupported provider -> InvalidArgument
+    let err = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Analyze data".to_string(),
+            provider: Some("unknown_provider".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn test_run_manager_agent_end_to_end_live_grpc_with_local1_mock() {
+    use ai::config::{GrpcAuthConfig, LocalLlmConfig};
+    use ai::grpc::{
+        AgentRoleSpec, ClientAuth, RunManagerAgentRequest, connect_client_with_auth,
+        create_auth_layer,
+    };
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    // 1. Mock OpenAI-compatible HTTP server for local1 (manager + parallel + sequential sub-agents)
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let llm_server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = llm_listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = accept_res.unwrap();
+            tokio::spawn(async move {
+                let req_str = read_full_http_request(&mut stream).await;
+                let body_str = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let req_json: serde_json::Value =
+                    serde_json::from_str(body_str).expect("Expected JSON body");
+                let model = req_json["model"]
+                    .as_str()
+                    .unwrap_or("local1-mgr-model")
+                    .to_string();
+                let dump = req_messages_dump(&req_json);
+
+                let resp_body = if req_has_manager_tools(&req_json) {
+                    // Verify enabled_roles filtering took effect in manager prompt
+                    assert!(
+                        dump.contains("compliance_reviewer"),
+                        "Manager prompt should advertise custom role compliance_reviewer: {dump}"
+                    );
+                    assert!(
+                        !dump.contains("- `summarizer`"),
+                        "Manager prompt should NOT advertise filtered-out role summarizer: {dump}"
+                    );
+
+                    match req_tool_message_count(&req_json) {
+                        0 => mock_chat_completion_tool_call(
+                            "chatcmpl-grpc-mgr-1",
+                            &model,
+                            "call_parallel_grpc_1",
+                            "spawn_role_agents_parallel",
+                            json!({
+                                "requests": [
+                                    {
+                                        "role": "researcher",
+                                        "task": "Gather Berlin 2024 transit facts"
+                                    },
+                                    {
+                                        "role": "analyst",
+                                        "task": "Analyze Berlin 2024 ridership trend"
+                                    }
+                                ]
+                            }),
+                        ),
+                        1 => {
+                            assert!(
+                                dump.contains("Transit fact: U-Bahn expansion approved"),
+                                "Turn 2 should include researcher result: {dump}"
+                            );
+                            assert!(
+                                dump.contains("Trend analysis: ridership up 6.4%"),
+                                "Turn 2 should include analyst result: {dump}"
+                            );
+                            mock_chat_completion_tool_call(
+                                "chatcmpl-grpc-mgr-2",
+                                &model,
+                                "call_single_grpc_2",
+                                "spawn_role_agent",
+                                json!({
+                                    "role": "compliance_reviewer",
+                                    "task": "Audit transit findings for compliance",
+                                    "context": "U-Bahn expansion approved; ridership up 6.4%"
+                                }),
+                            )
+                        }
+                        _ => {
+                            assert!(
+                                dump.contains("Compliance audit: passed statutory checks"),
+                                "Turn 3 should include compliance_reviewer result: {dump}"
+                            );
+                            mock_chat_completion_text(
+                                "chatcmpl-grpc-mgr-3",
+                                &model,
+                                "Synthesized Manager Report: Berlin transit ridership rose 6.4% with U-Bahn expansion approved and compliance verified.",
+                            )
+                        }
+                    }
+                } else if dump.contains("Gather Berlin 2024 transit facts") {
+                    mock_chat_completion_text(
+                        "chatcmpl-grpc-res",
+                        &model,
+                        "Transit fact: U-Bahn expansion approved.",
+                    )
+                } else if dump.contains("Analyze Berlin 2024 ridership trend") {
+                    mock_chat_completion_text(
+                        "chatcmpl-grpc-ana",
+                        &model,
+                        "Trend analysis: ridership up 6.4% YoY.",
+                    )
+                } else if dump.contains("Audit transit findings for compliance") {
+                    assert_eq!(model, "compliance-specialist-v1");
+                    assert!(
+                        dump.contains("Check municipal transit compliance rules"),
+                        "Custom role preamble must be sent to sub-agent: {dump}"
+                    );
+                    mock_chat_completion_text(
+                        "chatcmpl-grpc-comp",
+                        &model,
+                        "Compliance audit: passed statutory checks.",
+                    )
+                } else {
+                    panic!("Unexpected LLM request in mock server: {dump}");
+                };
+
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    // 2. Start live Tonic server with Basic Auth middleware
+    let db = init_memory_db("mgr_e2e_ns", "mgr_e2e_db").await.unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    drop(grpc_listener);
+
+    let auth_config = GrpcAuthConfig {
+        enabled: Some(true),
+        admin_user: "admin".to_string(),
+        admin_password: Some("mgr-secret-pw".to_string()),
+        ..Default::default()
+    };
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("local-test-key".to_string()),
+            model: Some("local1-mgr-model".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "mgr_e2e_ns".to_string(),
+            database: "mgr_e2e_db".to_string(),
+            username: None,
+            password: None,
+        },
+        grpc: GrpcConfig {
+            host: grpc_addr.ip().to_string(),
+            port: grpc_addr.port(),
+            auth: auth_config.clone(),
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+    let server = TablePopulatorServiceServer::new(service);
+    let auth_layer = create_auth_layer(&auth_config).expect("Auth layer");
+
+    tokio::spawn(async move {
+        Server::builder()
+            .layer(auth_layer)
+            .add_service(server)
+            .serve(grpc_addr)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+
+    let mut client = connect_client_with_auth(
+        &format!("http://{grpc_addr}"),
+        Some(ClientAuth::Basic {
+            user: "admin".to_string(),
+            pass: "mgr-secret-pw".to_string(),
+        }),
+    )
+    .await
+    .expect("Failed to connect authenticated gRPC client");
+
+    let resp = client
+        .run_manager_agent(RunManagerAgentRequest {
+            objective: "Research, analyze, and audit Berlin 2024 transit developments.".to_string(),
+            provider: Some("local1".to_string()),
+            max_spawns: Some(5),
+            max_parallel: Some(2),
+            max_manager_turns: Some(8),
+            enabled_roles: vec![
+                "researcher".to_string(),
+                "analyst".to_string(),
+                "compliance_reviewer".to_string(),
+            ],
+            custom_roles: vec![AgentRoleSpec {
+                role: "compliance_reviewer".to_string(),
+                description: "Reviews transit compliance findings".to_string(),
+                system_preamble: "Check municipal transit compliance rules.".to_string(),
+                model: Some("compliance-specialist-v1".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .expect("RunManagerAgent RPC failed")
+        .into_inner();
+
+    let _ = shutdown_tx.send(());
+    llm_server.await.unwrap();
+
+    assert!(resp.success);
+    assert_eq!(resp.manager_model, "local1-mgr-model");
+    assert_eq!(resp.table_name, None);
+    assert_eq!(resp.records_count, 0);
+    assert!(resp.data_json.is_empty());
+    assert!(
+        resp.final_response.contains("Synthesized Manager Report"),
+        "Unexpected final_response: {}",
+        resp.final_response
+    );
+
+    assert_eq!(resp.spawned_runs.len(), 3);
+    assert_eq!(resp.spawned_runs[0].spawn_id, 1);
+    assert_eq!(resp.spawned_runs[0].role, "researcher");
+    assert_eq!(resp.spawned_runs[0].provider, "local1");
+    assert_eq!(resp.spawned_runs[0].model_used, "local1-mgr-model");
+    assert!(resp.spawned_runs[0].success);
+    assert_eq!(resp.spawned_runs[0].error, None);
+
+    assert_eq!(resp.spawned_runs[1].spawn_id, 2);
+    assert_eq!(resp.spawned_runs[1].role, "analyst");
+    assert!(resp.spawned_runs[1].success);
+
+    assert_eq!(resp.spawned_runs[2].spawn_id, 3);
+    assert_eq!(resp.spawned_runs[2].role, "compliance_reviewer");
+    assert_eq!(resp.spawned_runs[2].provider, "local1");
+    assert_eq!(resp.spawned_runs[2].model_used, "compliance-specialist-v1");
+    assert!(resp.spawned_runs[2].success);
+    assert!(
+        resp.spawned_runs[2]
+            .output
+            .contains("passed statutory checks")
+    );
+}
+
+#[tokio::test]
+async fn test_run_manager_agent_table_extraction_end_to_end_live_grpc() {
+    use ai::config::LocalLlmConfig;
+    use ai::grpc::{RunManagerAgentRequest, connect_client_with_auth};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let llm_server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = llm_listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = accept_res.unwrap();
+            tokio::spawn(async move {
+                let req_str = read_full_http_request(&mut stream).await;
+                let body_str = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let req_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                let model = req_json["model"]
+                    .as_str()
+                    .unwrap_or("local1-ext")
+                    .to_string();
+                let dump = req_messages_dump(&req_json);
+
+                let resp_body = if req_has_manager_tools(&req_json) {
+                    assert!(
+                        dump.contains(
+                            "STRICT SCHEMA CONFORMANCE REQUIRED FOR TABLE 'mgr_incidents'"
+                        ),
+                        "Expected table schema prompt in manager objective: {dump}"
+                    );
+                    match req_tool_message_count(&req_json) {
+                        0 => mock_chat_completion_tool_call(
+                            "chatcmpl-tbl-1",
+                            &model,
+                            "call_ext_tbl_1",
+                            "spawn_role_agent",
+                            json!({
+                                "role": "extractor",
+                                "task": "Extract structured incident rows"
+                            }),
+                        ),
+                        _ => mock_chat_completion_text(
+                            "chatcmpl-tbl-2",
+                            &model,
+                            r#"[{"url":"https://example.org/mgr-row","date":"2024-05-10","raw_text":"Manager extracted event","status":"ShouldBeOmitted"}]"#,
+                        ),
+                    }
+                } else {
+                    mock_chat_completion_text(
+                        "chatcmpl-tbl-role",
+                        &model,
+                        "Row candidate: 2024-05-10 https://example.org/mgr-row",
+                    )
+                };
+
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let db = init_memory_db("mgr_tbl_ns", "mgr_tbl_db").await.unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    drop(grpc_listener);
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("local1-ext".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "mgr_tbl_ns".to_string(),
+            database: "mgr_tbl_db".to_string(),
+            username: None,
+            password: None,
+        },
+        grpc: GrpcConfig {
+            host: grpc_addr.ip().to_string(),
+            port: grpc_addr.port(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db.clone());
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(TablePopulatorServiceServer::new(service))
+            .serve(grpc_addr)
+            .await
+            .unwrap();
+    });
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
+    let mut client = connect_client_with_auth(&format!("http://{grpc_addr}"), None)
+        .await
+        .expect("connect_client_with_auth failed");
+
+    let ddl = "DEFINE TABLE mgr_incidents SCHEMAFULL; \
+               DEFINE FIELD url ON TABLE mgr_incidents TYPE string; \
+               DEFINE FIELD incident_date ON TABLE mgr_incidents TYPE string; \
+               DEFINE FIELD raw_text ON TABLE mgr_incidents TYPE string; \
+               DEFINE FIELD status ON TABLE mgr_incidents TYPE string DEFAULT 'Pending';";
+
+    let resp = client
+        .run_manager_agent(RunManagerAgentRequest {
+            objective: "Extract May 2024 incidents".to_string(),
+            provider: Some("local1".to_string()),
+            table_name: Some("mgr_incidents".to_string()),
+            define_table_sql: Some(ddl.to_string()),
+            omit_fields: vec!["status".to_string()],
+            ..Default::default()
+        })
+        .await
+        .expect("RunManagerAgent table extraction failed")
+        .into_inner();
+
+    let _ = shutdown_tx.send(());
+    llm_server.await.unwrap();
+
+    assert!(resp.success);
+    assert_eq!(resp.table_name.as_deref(), Some("mgr_incidents"));
+    assert_eq!(resp.records_count, 1);
+    assert_eq!(resp.spawned_runs.len(), 1);
+    assert_eq!(resp.spawned_runs[0].role, "extractor");
+
+    let rows = execute_surrealql(&*app_db, "SELECT * FROM mgr_incidents;")
+        .await
+        .unwrap();
+    let arr = rows.as_array().expect("Expected array of rows");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["url"], "https://example.org/mgr-row");
+    assert_eq!(arr[0]["incident_date"], "2024-05-10");
+    assert_eq!(arr[0]["status"], "Pending");
+}
+
+#[tokio::test]
+async fn test_fact_check_entries_quotes_uuid_digit_and_numeric_record_ids() {
+    use ai::config::LocalLlmConfig;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let llm_server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = llm_listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = accept_res.unwrap();
+            let _req = read_full_http_request(&mut stream).await;
+            let body = mock_chat_completion_text(
+                "chatcmpl-fc-ids",
+                "local-fc",
+                r#"{"verdict":"confirmed","explanation":"Verified","sources":["https://example.org"]}"#,
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let db = init_memory_db("fc_ids_ns", "fc_ids_db").await.unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+
+    execute_surrealql(
+        &*app_db,
+        "DEFINE TABLE `my-events` SCHEMAFULL; \
+         DEFINE FIELD title ON TABLE `my-events` TYPE string; \
+         DEFINE FIELD status ON TABLE `my-events` TYPE string DEFAULT 'Pending'; \
+         CREATE `my-events`:`550e8400-e29b-41d4-a716-446655440000` SET title = 'UUID Event', status = 'Pending'; \
+         CREATE `my-events`:`01jxyz99abc` SET title = 'Digit Prefix Event', status = 'Pending'; \
+         CREATE `my-events`:42 SET title = 'Numeric Event', status = 'Pending';",
+    )
+    .await
+    .expect("Failed to seed records with special IDs");
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("local-fc".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "fc_ids_ns".to_string(),
+            database: "fc_ids_db".to_string(),
+            username: None,
+            password: None,
+        },
+        ..Default::default()
+    });
+    let service = TablePopulatorServiceImpl::new(config, app_db.clone());
+
+    let resp = service
+        .fact_check_entries(Request::new(FactCheckEntriesRequest {
+            table_name: "my-events".to_string(),
+            record_ids: vec![
+                "550e8400-e29b-41d4-a716-446655440000".to_string(),
+                "my-events:01jxyz99abc".to_string(),
+                "42".to_string(),
+            ],
+            update_db_status: Some(true),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .expect("fact_check_entries should handle hyphenated/digit/numeric record IDs")
+        .into_inner();
+
+    let _ = shutdown_tx.send(());
+    llm_server.await.unwrap();
+
+    assert!(resp.success);
+    assert_eq!(resp.total_checked, 3);
+    assert_eq!(resp.checked_status_count, 3);
+    assert!(resp.results.iter().all(|r| r.db_updated));
+
+    let updated = execute_surrealql(&*app_db, "SELECT status FROM `my-events`;")
+        .await
+        .unwrap();
+    let arr = updated.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert!(arr.iter().all(|row| row["status"] == "Checked"));
+
+    // Verify invalid table_name / date_field / record_id injections are rejected
+    let err = service
+        .fact_check_entries(Request::new(FactCheckEntriesRequest {
+            table_name: "events; DROP TABLE x".to_string(),
+            status_filter: Some("Pending".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let err_date = service
+        .fact_check_entries(Request::new(FactCheckEntriesRequest {
+            table_name: "my-events".to_string(),
+            start_date: Some("2024-01-01".to_string()),
+            date_field: Some("incident_date; DROP TABLE x".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_date.code(), tonic::Code::InvalidArgument);
+}
