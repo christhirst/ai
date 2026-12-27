@@ -1,9 +1,10 @@
 use ai::agents::resolve_provider_and_model;
 use ai::config::AppConfig;
 use ai::grpc::{
-    AgentGrpcClient, ClientAuth, ExecuteSurrealQlRequest, GetTableInfoRequest, ListTablesRequest,
+    AgentGrpcClient, ClientAuth, DeleteSkillRequest, ExecuteSurrealQlRequest, GetSkillRequest,
+    GetTableInfoRequest, ListResearchRunsRequest, ListSkillsRequest, ListTablesRequest,
     PopulateTableIntervalRequest, PopulateTableRequest, RunManagerAgentRequest,
-    RunManagerAgentResponse, connect_client_with_auth,
+    RunManagerAgentResponse, UploadSkillRequest, connect_client_with_auth,
 };
 use clap::Parser;
 
@@ -179,6 +180,82 @@ struct Cli {
     #[arg(long = "target-database")]
     target_database: Option<String>,
 
+    /// Enable keyless scientific literature tools (alphaXiv, OpenAlex, bioRxiv, PubMed)
+    #[arg(long = "literature")]
+    literature: bool,
+
+    /// Enable persistent SurrealDB research ledger for this ManagerAgent run
+    #[arg(long = "enable-ledger")]
+    enable_ledger: bool,
+
+    /// Disable programmatic EvidenceLedger URL verification
+    #[arg(long = "no-verify-citations")]
+    no_verify_citations: bool,
+
+    /// Enable unbiased fresh-eyes reviewer gate on ManagerAgent run
+    #[arg(long = "fresh-eyes")]
+    fresh_eyes: bool,
+
+    /// Optional cross-provider override for Reviewer / FactChecker roles
+    #[arg(long = "audit-provider")]
+    audit_provider: Option<String>,
+
+    /// Optional model override for Reviewer / FactChecker roles
+    #[arg(long = "audit-model")]
+    audit_model: Option<String>,
+
+    /// Optional run-level timeout in seconds for ManagerAgent
+    #[arg(long = "timeout-secs")]
+    timeout_secs: Option<u64>,
+
+    /// Maximum inline byte size for spawned sub-agent outputs (full output readable via read_spawn_output)
+    #[arg(long = "max-spawn-output-bytes")]
+    max_spawn_output_bytes: Option<u32>,
+
+    /// Database-backed skill names to preload into ManagerAgent preamble (repeatable or comma-separated)
+    #[arg(long = "skill", value_delimiter = ',')]
+    skills: Vec<String>,
+
+    /// Upload a local SKILL.md file into SurrealDB (`_agent_skills`) via UploadSkill RPC
+    #[arg(long = "upload-skill")]
+    upload_skill: Option<std::path::PathBuf>,
+
+    /// Optional skill name override for --upload-skill (defaults to YAML frontmatter `name:`)
+    #[arg(long = "skill-name")]
+    skill_name: Option<String>,
+
+    /// Optional skill description override for --upload-skill (defaults to YAML frontmatter `description:`)
+    #[arg(long = "skill-description")]
+    skill_description: Option<String>,
+
+    /// Optional tags for --upload-skill (repeatable or comma-separated)
+    #[arg(long = "skill-tag", value_delimiter = ',')]
+    skill_tags: Vec<String>,
+
+    /// Optional source URL metadata for --upload-skill
+    #[arg(long = "skill-source-url")]
+    skill_source_url: Option<String>,
+
+    /// Upload the skill as disabled
+    #[arg(long = "skill-disabled")]
+    skill_disabled: bool,
+
+    /// List agent skills stored in SurrealDB (`_agent_skills`)
+    #[arg(long = "list-skills")]
+    list_skills: bool,
+
+    /// Retrieve a single agent skill by name from SurrealDB (`_agent_skills`)
+    #[arg(long = "get-skill")]
+    get_skill: Option<String>,
+
+    /// Delete an agent skill by name from SurrealDB (`_agent_skills`)
+    #[arg(long = "delete-skill")]
+    delete_skill: Option<String>,
+
+    /// List recent research runs and dead ends from the SurrealDB research ledger
+    #[arg(long = "list-research-runs")]
+    list_research_runs: bool,
+
     /// Execute arbitrary SurrealQL query
     #[arg(short = 'q', long)]
     query: Option<String>,
@@ -352,6 +429,33 @@ fn print_manager_response(resp: &RunManagerAgentResponse) {
         println!("Records Inserted: {}", resp.records_count);
         println!("Inserted Records Data:\n{}", resp.data_json);
     }
+    if !resp.verified_sources.is_empty() {
+        println!("Verified Sources ({}):", resp.verified_sources.len());
+        for s in &resp.verified_sources {
+            println!("  - {s}");
+        }
+    }
+    if !resp.unverified_sources.is_empty() {
+        println!(
+            "Dropped Unverified Sources ({}):",
+            resp.unverified_sources.len()
+        );
+        for s in &resp.unverified_sources {
+            println!("  - {s}");
+        }
+    }
+    if let Some(ref verdict) = resp.fresh_eyes_verdict {
+        println!(
+            "Fresh-Eyes Review: {verdict}{}",
+            resp.fresh_eyes_summary
+                .as_deref()
+                .map(|s| format!(" — {s}"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(ref rid) = resp.ledger_run_id {
+        println!("Ledger Run ID: {rid}");
+    }
     println!("\nFinal Response:\n{}", resp.final_response);
 }
 
@@ -410,6 +514,15 @@ fn build_manager_request(
         mcp_bearer_token: non_empty_trimmed(cli.mcp_bearer_token.as_deref()),
         mcp_allowed_tools: parse_role_list(&cli.mcp_allowed_tools),
         target_database: non_empty_trimmed(cli.target_database.as_deref()),
+        enable_literature: cli.literature.then_some(true),
+        enable_ledger: cli.enable_ledger.then_some(true),
+        verify_citations: cli.no_verify_citations.then_some(false),
+        fresh_eyes_review: cli.fresh_eyes.then_some(true),
+        audit_provider: non_empty_trimmed(cli.audit_provider.as_deref()),
+        audit_model: non_empty_trimmed(cli.audit_model.as_deref()),
+        timeout_secs: cli.timeout_secs,
+        skills: parse_role_list(&cli.skills),
+        max_spawn_output_bytes: cli.max_spawn_output_bytes,
     })
 }
 
@@ -473,6 +586,133 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut client = connect_client_with_auth(&cli.addr, auth).await?;
     println!("Connected successfully.\n");
+
+    if let Some(skill_path) = &cli.upload_skill {
+        let content = std::fs::read_to_string(skill_path)?;
+        println!(
+            "=== Uploading Agent Skill from {} ===",
+            skill_path.display()
+        );
+        let resp = client
+            .upload_skill(UploadSkillRequest {
+                name: non_empty_trimmed(cli.skill_name.as_deref()),
+                description: non_empty_trimmed(cli.skill_description.as_deref()),
+                content,
+                tags: parse_role_list(&cli.skill_tags),
+                source_url: non_empty_trimmed(cli.skill_source_url.as_deref()),
+                enabled: Some(!cli.skill_disabled),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        println!("Success: {}", resp.success);
+        println!("Message: {}", resp.message);
+        if let Some(skill) = resp.skill {
+            println!("Stored Skill: {} (enabled={})", skill.name, skill.enabled);
+            println!("Description: {}", skill.description);
+            if !skill.tags.is_empty() {
+                println!("Tags: {:?}", skill.tags);
+            }
+        }
+        return Ok(());
+    }
+
+    if cli.list_skills {
+        println!("=== Listing Stored Agent Skills ===");
+        let resp = client
+            .list_skills(ListSkillsRequest {
+                enabled_only: Some(false),
+                tag: cli.skill_tags.first().cloned(),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        println!("Skills ({}):", resp.skills.len());
+        for s in resp.skills {
+            println!(
+                "  - {} (enabled={}, tags={:?}): {}",
+                s.name, s.enabled, s.tags, s.description
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(name) = &cli.get_skill {
+        println!("=== Getting Agent Skill '{name}' ===");
+        let resp = client
+            .get_skill(GetSkillRequest {
+                name: name.clone(),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        if let Some(s) = resp.skill {
+            println!("Name: {} (enabled={})", s.name, s.enabled);
+            println!("Description: {}", s.description);
+            println!("Tags: {:?}", s.tags);
+            if let Some(src) = s.source_url {
+                println!("Source URL: {src}");
+            }
+            println!("\n{}", s.content);
+        } else {
+            println!("Skill '{name}' not found.");
+        }
+        return Ok(());
+    }
+
+    if let Some(name) = &cli.delete_skill {
+        println!("=== Deleting Agent Skill '{name}' ===");
+        let resp = client
+            .delete_skill(DeleteSkillRequest {
+                name: name.clone(),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        println!("Success: {} | Deleted: {}", resp.success, resp.deleted);
+        println!("Message: {}", resp.message);
+        return Ok(());
+    }
+
+    if cli.list_research_runs {
+        println!("=== Research Ledger: Recent Runs & Dead Ends ===");
+        let resp = client
+            .list_research_runs(ListResearchRunsRequest {
+                topic_filter: non_empty_trimmed(cli.prompt.as_deref()),
+                limit: Some(20),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        println!("Runs ({}):", resp.runs.len());
+        for r in resp.runs {
+            println!(
+                "  - {} [{}] ({}/{}) spawns={} verified={} dropped={} verdict={:?} | {}",
+                r.run_id,
+                r.created_at,
+                r.provider,
+                r.manager_model,
+                r.spawned_count,
+                r.verified_sources.len(),
+                r.dropped_urls.len(),
+                r.fresh_eyes_verdict,
+                summarize_text(&r.objective, 120)
+            );
+        }
+        println!("\nDead Ends ({}):", resp.dead_ends.len());
+        for d in resp.dead_ends {
+            println!(
+                "  - [{}] topic={} query={:?} reason={}",
+                d.source, d.topic, d.query, d.reason
+            );
+        }
+        return Ok(());
+    }
 
     if cli.list_tables {
         println!("=== Listing Defined Tables ===");
@@ -631,6 +871,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             octen_api_key: cli.octen_api_key,
             enable_octen: search_flags.enable_octen,
             fallback_models,
+            enable_literature: cli.literature.then_some(true),
         };
 
         let resp = dispatch_populate_table_interval(&mut client, req, &search_flags).await?;
@@ -698,6 +939,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         octen_api_key: cli.octen_api_key,
         enable_octen: search_flags.enable_octen,
         fallback_models,
+        enable_literature: cli.literature.then_some(true),
     };
 
     let resp = dispatch_populate_table(&mut client, req, &search_flags).await?;
@@ -936,5 +1178,60 @@ mod tests {
             vec!["list_databases", "create_database"]
         );
         assert_eq!(req.target_database.as_deref(), Some("climate_research"));
+    }
+
+    #[test]
+    fn test_cli_parses_research_skills_and_ledger_flags() {
+        let cli = Cli::try_parse_from([
+            "grpc_client",
+            "--manager",
+            "--literature",
+            "--enable-ledger",
+            "--no-verify-citations",
+            "--fresh-eyes",
+            "--audit-provider",
+            "qwen",
+            "--audit-model",
+            "qwen-plus",
+            "--timeout-secs",
+            "180",
+            "--max-spawn-output-bytes",
+            "4096",
+            "--skill",
+            "orx-lit-review,orx-reports",
+            "--prompt",
+            "Survey papers",
+        ])
+        .expect("Failed to parse research flags");
+
+        let req = build_manager_request(&cli, &resolve_search_flags(&cli), Vec::new())
+            .expect("build_manager_request should succeed");
+        assert_eq!(req.enable_literature, Some(true));
+        assert_eq!(req.enable_ledger, Some(true));
+        assert_eq!(req.verify_citations, Some(false));
+        assert_eq!(req.fresh_eyes_review, Some(true));
+        assert_eq!(req.audit_provider.as_deref(), Some("qwen"));
+        assert_eq!(req.audit_model.as_deref(), Some("qwen-plus"));
+        assert_eq!(req.timeout_secs, Some(180));
+        assert_eq!(req.max_spawn_output_bytes, Some(4096));
+        assert_eq!(req.skills, vec!["orx-lit-review", "orx-reports"]);
+
+        let skill_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--upload-skill",
+            "./orx-lit-review.md",
+            "--list-skills",
+            "--get-skill",
+            "orx-lit-review",
+            "--delete-skill",
+            "orx-lit-review",
+            "--list-research-runs",
+        ])
+        .expect("Failed to parse skill and ledger management flags");
+        assert!(skill_cli.upload_skill.is_some());
+        assert!(skill_cli.list_skills);
+        assert_eq!(skill_cli.get_skill.as_deref(), Some("orx-lit-review"));
+        assert_eq!(skill_cli.delete_skill.as_deref(), Some("orx-lit-review"));
+        assert!(skill_cli.list_research_runs);
     }
 }

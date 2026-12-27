@@ -560,3 +560,258 @@ fn test_escape_surreal_str() {
     );
     assert_eq!(ai::db::escape_surreal_str("plain"), "plain");
 }
+
+#[tokio::test]
+async fn test_agent_skills_crud_and_frontmatter_parsing() {
+    use ai::db::{
+        AgentSkill, AppDb, delete_skill, get_skill, init_memory_db, list_skills,
+        normalize_and_validate_skill_name, parse_skill_markdown, upsert_skill,
+    };
+
+    // Frontmatter parsing (BOM + CRLF + quoted values)
+    let raw = "\u{feff}---\r\nname: \"orx-lit-review\"\r\ndescription: 'Answer from research literature'\r\n---\r\n# Literature Review\r\nUse paper_discover first.";
+    let parsed = parse_skill_markdown(raw);
+    assert_eq!(parsed.name.as_deref(), Some("orx-lit-review"));
+    assert_eq!(
+        parsed.description.as_deref(),
+        Some("Answer from research literature")
+    );
+    assert_eq!(
+        parsed.body,
+        "# Literature Review\nUse paper_discover first."
+    );
+
+    // No frontmatter falls back to full trimmed body
+    let plain = parse_skill_markdown("  Plain instructions  ");
+    assert!(plain.name.is_none());
+    assert!(plain.description.is_none());
+    assert_eq!(plain.body, "Plain instructions");
+
+    // Name validation
+    assert_eq!(
+        normalize_and_validate_skill_name("  ORX_Lit-Review  ").unwrap(),
+        "orx_lit-review"
+    );
+    assert!(normalize_and_validate_skill_name("").is_err());
+    assert!(normalize_and_validate_skill_name("-bad-start").is_err());
+    assert!(normalize_and_validate_skill_name("bad name!").is_err());
+
+    let db = AppDb::Local(
+        init_memory_db("test_skills_ns", "test_skills_db")
+            .await
+            .unwrap(),
+    );
+
+    // Empty table returns empty gracefully
+    assert!(list_skills(&db, false, None).await.unwrap().is_empty());
+    assert!(get_skill(&db, "orx-lit-review").await.unwrap().is_none());
+    assert!(!delete_skill(&db, "orx-lit-review").await.unwrap());
+
+    // Insert & read
+    let saved = upsert_skill(
+        &db,
+        &AgentSkill {
+            name: "ORX-Lit-Review".to_string(),
+            description: "Literature playbook".to_string(),
+            content: parsed.body.clone(),
+            tags: vec!["Research".to_string(), "Literature".to_string()],
+            source_url: Some("https://github.com/alphaXiv/OpenResearch".to_string()),
+            enabled: true,
+            updated_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.name, "orx-lit-review");
+    assert_eq!(saved.tags, vec!["research", "literature"]);
+
+    // Second skill (disabled)
+    upsert_skill(
+        &db,
+        &AgentSkill {
+            name: "draft-skill".to_string(),
+            description: "Disabled".to_string(),
+            content: "WIP".to_string(),
+            tags: vec!["draft".to_string()],
+            source_url: None,
+            enabled: false,
+            updated_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(list_skills(&db, false, None).await.unwrap().len(), 2);
+    assert_eq!(list_skills(&db, true, None).await.unwrap().len(), 1);
+    assert_eq!(
+        list_skills(&db, true, Some("literature"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Idempotent overwrite
+    upsert_skill(
+        &db,
+        &AgentSkill {
+            name: "orx-lit-review".to_string(),
+            description: "Updated desc".to_string(),
+            content: "Updated content".to_string(),
+            tags: vec!["research".to_string()],
+            source_url: None,
+            enabled: true,
+            updated_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let fetched = get_skill(&db, "orx-lit-review").await.unwrap().unwrap();
+    assert_eq!(fetched.description, "Updated desc");
+    assert_eq!(fetched.content, "Updated content");
+    assert_eq!(list_skills(&db, true, None).await.unwrap().len(), 1);
+
+    // Delete
+    assert!(delete_skill(&db, "orx-lit-review").await.unwrap());
+    assert!(get_skill(&db, "orx-lit-review").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_research_ledger_local_crud_and_filtering() {
+    use ai::db::{
+        AppDb, ResearchDeadEnd, ResearchRunEntry, init_memory_db, query_dead_ends,
+        query_recent_runs, record_dead_end, record_research_run,
+    };
+
+    let db = AppDb::Local(
+        init_memory_db("test_ledger_ns", "test_ledger_db")
+            .await
+            .unwrap(),
+    );
+    assert!(query_recent_runs(&db, None, 10).await.unwrap().is_empty());
+    assert!(query_dead_ends(&db, None, 10).await.unwrap().is_empty());
+
+    record_research_run(
+        &db,
+        &ResearchRunEntry {
+            run_id: "run_1".to_string(),
+            objective: "Survey climate models".to_string(),
+            target_table: Some("climate_papers".to_string()),
+            manager_model: "gemini-3.8-flash".to_string(),
+            provider: "gemini".to_string(),
+            spawned_count: 2,
+            records_count: 5,
+            verified_urls: vec!["https://doi.org/10.1000/a".to_string()],
+            dropped_urls: vec![],
+            fresh_eyes_verdict: Some("accept".to_string()),
+            summary: "Older run".to_string(),
+            success: true,
+            duration_ms: 1000,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    record_research_run(
+        &db,
+        &ResearchRunEntry {
+            run_id: "run_2".to_string(),
+            objective: "Survey quantum error correction".to_string(),
+            target_table: Some("qec_papers".to_string()),
+            manager_model: "qwen-plus".to_string(),
+            provider: "qwen".to_string(),
+            spawned_count: 3,
+            records_count: 8,
+            verified_urls: vec![],
+            dropped_urls: vec!["https://fake.example/1".to_string()],
+            fresh_eyes_verdict: Some("refine".to_string()),
+            summary: "Newer run".to_string(),
+            success: true,
+            duration_ms: 2500,
+            created_at: "2026-02-01T00:00:00Z".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let all_runs = query_recent_runs(&db, None, 10).await.unwrap();
+    assert_eq!(all_runs.len(), 2);
+    assert_eq!(all_runs[0].run_id, "run_2");
+    assert_eq!(all_runs[1].run_id, "run_1");
+
+    let filtered = query_recent_runs(&db, Some("CLIMATE"), 10).await.unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].run_id, "run_1");
+
+    record_dead_end(
+        &db,
+        &ResearchDeadEnd {
+            run_id: Some("run_2".to_string()),
+            topic: "quantum".to_string(),
+            query: "obsolete qec acronym xyz".to_string(),
+            reason: "Zero hits across alphaXiv and OpenAlex".to_string(),
+            source: "paper_discover".to_string(),
+            created_at: "2026-02-01T00:01:00Z".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let dead = query_dead_ends(&db, Some("qec"), 10).await.unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].query, "obsolete qec acronym xyz");
+}
+
+#[tokio::test]
+async fn test_research_config_env_overrides() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        std::env::set_var("GEMINI_API_KEY", "test_key");
+        std::env::set_var("RESEARCH_ENABLE_LITERATURE", "true");
+        std::env::set_var("RESEARCH_LEDGER_ENABLED", "true");
+        std::env::set_var("RESEARCH_VERIFY_CITATIONS", "false");
+        std::env::set_var("RESEARCH_FRESH_EYES_REVIEW", "true");
+        std::env::set_var("RESEARCH_AUDIT_PROVIDER", "qwen");
+        std::env::set_var("RESEARCH_AUDIT_MODEL", "qwen-max");
+        std::env::set_var("RESEARCH_MAX_SPAWN_OUTPUT_BYTES", "4096");
+        std::env::set_var("RESEARCH_TIMEOUT_SECS", "120");
+        std::env::set_var("OPENALEX_API_KEY", "oa_key_1");
+        std::env::set_var("OPENALEX_MAILTO", "team@example.com");
+        std::env::set_var("NCBI_EMAIL", "ncbi@example.com");
+    }
+
+    let cfg = AppConfig::load_from_config().expect("load_from_config should succeed");
+    assert!(cfg.research.enable_literature);
+    assert!(cfg.research.ledger_enabled);
+    assert!(!cfg.research.verify_citations);
+    assert!(cfg.research.fresh_eyes_review);
+    assert_eq!(cfg.research.audit_provider.as_deref(), Some("qwen"));
+    assert_eq!(cfg.research.audit_model.as_deref(), Some("qwen-max"));
+    assert_eq!(cfg.research.max_spawn_output_bytes, 4096);
+    assert_eq!(cfg.research.default_timeout_secs, Some(120));
+    assert_eq!(cfg.research.openalex_api_key.as_deref(), Some("oa_key_1"));
+    assert_eq!(
+        cfg.research.openalex_mailto.as_deref(),
+        Some("team@example.com")
+    );
+    assert_eq!(cfg.research.ncbi_email, "ncbi@example.com");
+
+    unsafe {
+        for k in [
+            "RESEARCH_ENABLE_LITERATURE",
+            "RESEARCH_LEDGER_ENABLED",
+            "RESEARCH_VERIFY_CITATIONS",
+            "RESEARCH_FRESH_EYES_REVIEW",
+            "RESEARCH_AUDIT_PROVIDER",
+            "RESEARCH_AUDIT_MODEL",
+            "RESEARCH_MAX_SPAWN_OUTPUT_BYTES",
+            "RESEARCH_TIMEOUT_SECS",
+            "OPENALEX_API_KEY",
+            "OPENALEX_MAILTO",
+            "NCBI_EMAIL",
+        ] {
+            std::env::remove_var(k);
+        }
+    }
+}

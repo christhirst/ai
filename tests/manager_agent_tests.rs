@@ -1452,3 +1452,454 @@ async fn test_parallel_partial_failure_records_outcomes_and_take_history() {
     assert_eq!(drained.len(), 2);
     assert!(coordinator.history_snapshot().await.is_empty());
 }
+
+#[tokio::test]
+async fn test_compaction_read_spawn_output_and_phase_transitions() {
+    use ai::agents::{
+        OrchestrationPhase, ReadSpawnOutputArgs, ReadSpawnOutputTool, compact_head_tail_utf8,
+    };
+
+    struct LocalFnExecutor<F>(F);
+    #[async_trait::async_trait]
+    impl<F> RoleExecutor for LocalFnExecutor<F>
+    where
+        F: Fn(&RoleSpec, &RoleTaskRequest) -> Result<RoleExecutionOutput, ai::agents::AgentError>
+            + Send
+            + Sync,
+    {
+        async fn execute_role(
+            &self,
+            spec: &RoleSpec,
+            request: &RoleTaskRequest,
+            _base_options: &AgentRunOptions,
+        ) -> Result<RoleExecutionOutput, ai::agents::AgentError> {
+            (self.0)(spec, request)
+        }
+    }
+
+    // Multibyte UTF-8 compaction must never panic or split a character
+    let multibyte = "Überblick 🔍 — ".repeat(200);
+    let (compacted, truncated) = compact_head_tail_utf8(&multibyte, 300, 1);
+    assert!(truncated);
+    assert!(compacted.contains("read_spawn_output(spawn_id=1)"));
+    assert!(compacted.starts_with("Überblick"));
+    assert!(compacted.len() <= multibyte.len());
+
+    let long_output = format!("HEAD_MARKER_🚀 {} TAIL_MARKER_✅", "x".repeat(600));
+    let exec = Arc::new(LocalFnExecutor(
+        move |_spec: &RoleSpec, req: &RoleTaskRequest| {
+            Ok(RoleExecutionOutput {
+                output: if req.task == "short" {
+                    "short ok".to_string()
+                } else {
+                    long_output.clone()
+                },
+                model_used: "mock-m".to_string(),
+                provider: "local1".to_string(),
+                duration_ms: 5,
+            })
+        },
+    ));
+
+    let coordinator = Arc::new(
+        SpawnCoordinator::new(
+            RoleRegistry::with_defaults(),
+            exec,
+            AgentRunOptions::new(),
+            4,
+            2,
+        )
+        .with_max_spawn_output_bytes(240),
+    );
+    let spawn_tool = SpawnRoleAgentTool::new(Arc::clone(&coordinator));
+    let read_tool = ReadSpawnOutputTool::new(Arc::clone(&coordinator));
+
+    assert_eq!(coordinator.phase(), OrchestrationPhase::Explore);
+
+    let r1 = spawn_tool
+        .call(RoleTaskRequest {
+            role: "researcher".to_string(),
+            task: "gather long evidence".to_string(),
+            context: None,
+            model_override: None,
+            provider_override: None,
+        })
+        .await
+        .unwrap();
+    assert!(r1.output_truncated);
+    assert!(r1.full_output_bytes > 600);
+    assert_eq!(r1.phase, OrchestrationPhase::Explore);
+    assert!(r1.duplicate_warning.is_none());
+
+    // Full uncompacted output remains stored in coordinator history and readable via paging
+    let page1 = read_tool
+        .call(ReadSpawnOutputArgs {
+            spawn_id: r1.spawn_id,
+            offset: Some(0),
+            max_bytes: Some(300),
+        })
+        .await
+        .unwrap();
+    assert!(page1.has_more);
+    assert!(page1.content.starts_with("HEAD_MARKER_🚀"));
+
+    let page2 = read_tool
+        .call(ReadSpawnOutputArgs {
+            spawn_id: r1.spawn_id,
+            offset: Some(page1.returned_bytes),
+            max_bytes: Some(1024),
+        })
+        .await
+        .unwrap();
+    assert!(!page2.has_more);
+    assert!(page2.content.ends_with("TAIL_MARKER_✅"));
+
+    // Duplicate task triggers warning
+    let r2 = spawn_tool
+        .call(RoleTaskRequest {
+            role: "researcher".to_string(),
+            task: "  gather   LONG evidence ".to_string(),
+            context: None,
+            model_override: None,
+            provider_override: None,
+        })
+        .await
+        .unwrap();
+    assert!(r2.duplicate_warning.is_some());
+
+    // Third spawn leaves 1 remaining -> Converge
+    let r3 = spawn_tool
+        .call(RoleTaskRequest {
+            role: "analyst".to_string(),
+            task: "short".to_string(),
+            context: None,
+            model_override: None,
+            provider_override: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r3.phase, OrchestrationPhase::Converge);
+
+    // Fourth spawn leaves 0 remaining -> Finalize
+    let r4 = spawn_tool
+        .call(RoleTaskRequest {
+            role: "reviewer".to_string(),
+            task: "short".to_string(),
+            context: None,
+            model_override: None,
+            provider_override: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r4.phase, OrchestrationPhase::Finalize);
+}
+
+#[tokio::test]
+async fn test_fresh_eyes_review_cross_provider_audit_and_timeout() {
+    use ai::agents::AgentError;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct AuditFnExecutor<F>(F);
+    #[async_trait::async_trait]
+    impl<F> RoleExecutor for AuditFnExecutor<F>
+    where
+        F: Fn(&RoleSpec, &RoleTaskRequest) -> Result<RoleExecutionOutput, AgentError> + Send + Sync,
+    {
+        async fn execute_role(
+            &self,
+            spec: &RoleSpec,
+            request: &RoleTaskRequest,
+            _base_options: &AgentRunOptions,
+        ) -> Result<RoleExecutionOutput, AgentError> {
+            (self.0)(spec, request)
+        }
+    }
+
+    // 1. Mock OpenAI-compatible server for manager turns:
+    //    turn 0 -> initial draft (before fresh-eyes review)
+    //    turn 1 -> refined draft (after fresh-eyes returns "refine")
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let content = if idx == 0 {
+                "INITIAL_MANAGER_DRAFT_SECRET_BIAS"
+            } else {
+                "REFINED_FINAL_ANSWER"
+            };
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-{idx}"),
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "mock-manager",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let seen_reviewer_provider = Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen_reviewer_context = Arc::new(std::sync::Mutex::new(String::new()));
+    let sp_clone = Arc::clone(&seen_reviewer_provider);
+    let sc_clone = Arc::clone(&seen_reviewer_context);
+
+    let executor = Arc::new(AuditFnExecutor(
+        move |spec: &RoleSpec, req: &RoleTaskRequest| {
+            if spec.role == AgentRole::Reviewer {
+                *sp_clone.lock().unwrap() = spec.provider.clone();
+                *sc_clone.lock().unwrap() = req.context.clone().unwrap_or_default();
+            }
+            Ok(RoleExecutionOutput {
+                output: serde_json::json!({
+                    "verdict": "refine",
+                    "summary": "Missing primary citation check",
+                    "defects": ["No primary source verified"],
+                    "missing_angles": ["Check contradicting study"]
+                })
+                .to_string(),
+                model_used: spec.model.clone().unwrap_or_else(|| "audit-m".to_string()),
+                provider: spec.provider.clone().unwrap_or_else(|| "qwen".to_string()),
+                duration_ms: 10,
+            })
+        },
+    ));
+
+    let cfg = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("mock-manager".to_string()),
+            fallback_models: None,
+        }),
+        ..Default::default()
+    });
+
+    let manager = ManagerAgent::with_config(
+        Arc::clone(&cfg),
+        ManagerConfig::new()
+            .with_fresh_eyes_review(true)
+            .with_audit_provider("qwen")
+            .with_audit_model("qwen-audit")
+            .with_max_spawns(3),
+    )
+    .with_executor(executor);
+
+    let res = manager
+        .run("Verify claim X", &AgentRunOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(res.final_response, "REFINED_FINAL_ANSWER");
+    let review = res.fresh_eyes_review.expect("Expected fresh-eyes report");
+    assert_eq!(review.verdict, "refine");
+    assert_eq!(review.reviewer_model, "qwen-audit");
+    assert_eq!(review.reviewer_provider, "qwen");
+    assert_eq!(
+        seen_reviewer_provider.lock().unwrap().as_deref(),
+        Some("qwen")
+    );
+    // Unbiased check: reviewer MUST NOT receive the manager's draft narrative
+    let ctx = seen_reviewer_context.lock().unwrap().clone();
+    assert!(!ctx.contains("INITIAL_MANAGER_DRAFT_SECRET_BIAS"));
+    assert!(ctx.contains("Verify claim X"));
+    server.await.unwrap();
+
+    // 2. Timeout test: stalling mock server returns AgentError::Timeout
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let _stall = tokio::spawn(async move {
+        if let Ok((_s, _)) = stall_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let stall_cfg = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{stall_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("stall".to_string()),
+            fallback_models: None,
+        }),
+        ..Default::default()
+    });
+    let timed_manager =
+        ManagerAgent::with_config(stall_cfg, ManagerConfig::new().with_timeout_secs(1));
+    let err = timed_manager
+        .run("stall test", &AgentRunOptions::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AgentError::Timeout(_)),
+        "Expected Timeout, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_manager_db_skills_and_opt_in_research_ledger() {
+    use ai::agents::{
+        AgentError, ListSkillsArgs, ListSkillsTool, QueryResearchLedgerArgs,
+        QueryResearchLedgerTool, ReadSkillArgs, ReadSkillTool, RecordDeadEndArgs,
+        RecordDeadEndTool,
+    };
+    use ai::db::{AgentSkill, AppDb, init_memory_db, query_recent_runs, upsert_skill};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let db = Arc::new(AppDb::Local(
+        init_memory_db("mgr_ns", "mgr_db").await.unwrap(),
+    ));
+
+    upsert_skill(
+        &db,
+        &AgentSkill {
+            name: "lit-review".to_string(),
+            description: "Systematic literature search".to_string(),
+            content: "UNIQUE_SKILL_PREAMBLE_SENTINEL".to_string(),
+            tags: vec!["research".to_string()],
+            source_url: None,
+            enabled: true,
+            updated_at: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Direct skill tool checks
+    let list_skills = ListSkillsTool::new(Arc::clone(&db));
+    let listed = list_skills
+        .call(ListSkillsArgs { tag: None })
+        .await
+        .unwrap();
+    assert_eq!(listed.skills.len(), 1);
+    assert_eq!(listed.skills[0].name, "lit-review");
+
+    let read_skill = ReadSkillTool::new(Arc::clone(&db));
+    let loaded = read_skill
+        .call(ReadSkillArgs {
+            name: "lit-review".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(loaded.content.contains("UNIQUE_SKILL_PREAMBLE_SENTINEL"));
+
+    // Mock LLM server captures request body to verify preloaded skill appears in system preamble
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = stream.read(&mut buf).await.unwrap();
+            captured.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-l-{idx}"),
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "mock-m",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "Done." },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+        captured
+    });
+
+    let cfg = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("mock-m".to_string()),
+            fallback_models: None,
+        }),
+        ..Default::default()
+    });
+
+    // Run 1: ledger disabled -> zero rows written; preloaded skill injected
+    let m_no_ledger = ManagerAgent::with_config(
+        Arc::clone(&cfg),
+        ManagerConfig::new()
+            .with_db(Arc::clone(&db))
+            .with_ledger_enabled(false)
+            .with_preload_skills(vec!["lit-review".to_string()]),
+    );
+    let r1 = m_no_ledger
+        .run("No ledger objective", &AgentRunOptions::new())
+        .await
+        .unwrap();
+    assert!(r1.ledger_run_id.is_none());
+    assert!(query_recent_runs(&db, None, 10).await.unwrap().is_empty());
+
+    // Run 2: ledger enabled -> run persisted in _research_runs
+    let m_with_ledger = ManagerAgent::with_config(
+        Arc::clone(&cfg),
+        ManagerConfig::new()
+            .with_db(Arc::clone(&db))
+            .with_ledger_enabled(true),
+    );
+    let r2 = m_with_ledger
+        .run("Persisted objective", &AgentRunOptions::new())
+        .await
+        .unwrap();
+    assert!(r2.ledger_run_id.is_some());
+
+    let captured = server.await.unwrap();
+    assert!(captured[0].contains("UNIQUE_SKILL_PREAMBLE_SENTINEL"));
+
+    // Record dead end & query ledger via PortableTools
+    RecordDeadEndTool::new(Arc::clone(&db), r2.ledger_run_id.clone())
+        .call(RecordDeadEndArgs {
+            topic: "persisted".to_string(),
+            query: "empty query".to_string(),
+            reason: "no results".to_string(),
+            source: Some("paper_discover".to_string()),
+        })
+        .await
+        .unwrap();
+
+    let ledger_out = QueryResearchLedgerTool::new(Arc::clone(&db))
+        .call(QueryResearchLedgerArgs {
+            topic_filter: Some("persisted".to_string()),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ledger_out.recent_runs.len(), 1);
+    assert_eq!(ledger_out.dead_ends.len(), 1);
+
+    // Missing preload skill fails cleanly with Config error
+    let m_missing = ManagerAgent::with_config(
+        cfg,
+        ManagerConfig::new()
+            .with_db(db)
+            .with_preload_skills(vec!["does-not-exist".to_string()]),
+    );
+    let err = m_missing
+        .run("hi", &AgentRunOptions::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::Config(_)));
+}

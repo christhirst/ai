@@ -1,9 +1,10 @@
 use crate::agents::error::AgentError;
+use crate::agents::evidence::EvidenceLedger;
 use crate::agents::runtime::{
     AgentRunOptions, ExhaustedModelTracker, execute_agent_prompt_with_fallbacks,
     parse_json_response,
 };
-use crate::agents::tools::{SearchToolsSelection, build_search_tool_instructions};
+use crate::agents::tools::{SearchToolsSelection, build_search_tool_instructions_with_literature};
 use crate::config::AppConfig;
 
 /// Fact-checking outcome returned from an LLM.
@@ -13,6 +14,8 @@ pub struct FactCheckOutcome {
     pub status: String,
     pub explanation: String,
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub unverified_sources: Vec<String>,
 }
 
 /// Investigative fact-checking agent powered by the shared agent runtime.
@@ -40,9 +43,10 @@ impl<'a> FactCheckerAgent<'a> {
             .or(self.config.preamble.as_deref())
             .unwrap_or("You are a meticulous investigative fact-checking assistant.");
 
-        let tool_instructions = build_search_tool_instructions(
+        let tool_instructions = build_search_tool_instructions_with_literature(
             options.search_tools.enable_exa,
             options.search_tools.enable_octen,
+            options.search_tools.enable_literature,
             true,
         );
 
@@ -80,11 +84,26 @@ impl<'a> FactCheckerAgent<'a> {
             Return ONLY the requested JSON object."
         );
 
+        let has_external_tools = options.search_tools.enable_exa
+            || options.search_tools.enable_octen
+            || options.search_tools.enable_literature;
+        let ledger = options.evidence_ledger.clone().or_else(|| {
+            if has_external_tools && options.verify_citations {
+                Some(EvidenceLedger::new())
+            } else {
+                None
+            }
+        });
+        let mut effective_options = options.clone();
+        if let Some(ref l) = ledger {
+            effective_options.evidence_ledger = Some(l.clone());
+        }
+
         let outcome = execute_agent_prompt_with_fallbacks(
             self.config,
             &system_instructions,
             &prompt,
-            options,
+            &effective_options,
         )
         .await?;
 
@@ -112,7 +131,7 @@ impl<'a> FactCheckerAgent<'a> {
             .unwrap_or("No explanation provided")
             .to_string();
 
-        let sources = first
+        let raw_sources: Vec<String> = first
             .get("sources")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -122,6 +141,15 @@ impl<'a> FactCheckerAgent<'a> {
             })
             .unwrap_or_default();
 
+        let (sources, unverified_sources) = if options.verify_citations
+            && let Some(ref l) = ledger
+        {
+            let checked = l.verify_sources(raw_sources);
+            (checked.verified, checked.dropped)
+        } else {
+            (raw_sources, Vec::new())
+        };
+
         tracing::info!(
             provider = %outcome.provider,
             model = %outcome.model_used,
@@ -129,6 +157,8 @@ impl<'a> FactCheckerAgent<'a> {
             table = %table_name,
             verdict = %verdict,
             status = %status,
+            verified_sources = sources.len(),
+            dropped_sources = unverified_sources.len(),
             "FactCheck-Agent: completed record verification"
         );
 
@@ -137,6 +167,7 @@ impl<'a> FactCheckerAgent<'a> {
             status,
             explanation,
             sources,
+            unverified_sources,
         })
     }
 }
@@ -199,6 +230,7 @@ pub async fn fact_check_record_with_exa(
             exa_api_key: exa_api_key_override.map(ToString::to_string),
             enable_octen: false,
             octen_api_key: None,
+            enable_literature: false,
         },
     )
     .await
@@ -267,6 +299,8 @@ pub async fn fact_check_record_with_search_tools_and_fallback(
         fallback_models: fallback_models.to_vec(),
         exhausted_models: tracker.clone(),
         max_turns: None,
+        evidence_ledger: None,
+        verify_citations: config.research.verify_citations,
     };
 
     let result = FactCheckerAgent::new(config)

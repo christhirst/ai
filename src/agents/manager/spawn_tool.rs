@@ -6,10 +6,102 @@ use crate::config::AppConfig;
 use rig::tool::{PortableTool, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
+
+pub const DEFAULT_MAX_SPAWN_OUTPUT_BYTES: usize = 8192;
+const DEFAULT_READ_OUTPUT_MAX_BYTES: usize = 16_384;
+
+/// Phase of orchestration derived from remaining spawn budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationPhase {
+    Explore,
+    Converge,
+    Finalize,
+}
+
+impl OrchestrationPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::Converge => "converge",
+            Self::Finalize => "finalize",
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::Explore => {
+                "EXPLORE: Broaden coverage across orthogonal subtasks in parallel and inspect primary evidence."
+            }
+            Self::Converge => {
+                "CONVERGE: Budget is running low — stop speculative searches and focus on verification, deduplication, fact-checking, or schema compliance."
+            }
+            Self::Finalize => {
+                "FINALIZE: Spawn budget exhausted — synthesize and return your final verified response now using existing outputs."
+            }
+        }
+    }
+}
+
+/// Truncates `text` to approximately `max_bytes` while preserving both the head and tail
+/// on valid UTF-8 character boundaries and inserting an explicit omission marker referencing
+/// `read_spawn_output(spawn_id=N)`.
+pub fn compact_head_tail_utf8(text: &str, max_bytes: usize, spawn_id: usize) -> (String, bool) {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+
+    let marker = format!(
+        "\n\n[... bytes omitted — call read_spawn_output(spawn_id={spawn_id}) for full output ...]\n\n"
+    );
+    if max_bytes <= marker.len() + 16 {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (text[..end].to_string(), true);
+    }
+
+    let keep = max_bytes - marker.len();
+    let mut head_end = (keep / 2).min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+
+    let tail_keep = keep - head_end;
+    let mut tail_start = text.len().saturating_sub(tail_keep);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    if tail_start <= head_end {
+        return (text.to_string(), false);
+    }
+
+    let omitted = tail_start - head_end;
+    let exact_marker = format!(
+        "\n\n[... {omitted} bytes omitted — call read_spawn_output(spawn_id={spawn_id}) for full output ...]\n\n"
+    );
+    (
+        format!("{}{exact_marker}{}", &text[..head_end], &text[tail_start..]),
+        true,
+    )
+}
+
+fn normalize_task_key(role: &str, task: &str) -> (String, String) {
+    let norm_role = role.trim().to_ascii_lowercase();
+    let norm_task = task
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    (norm_role, norm_task)
+}
 
 /// Request payload for spawning a specialized role agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +232,8 @@ impl LlmRoleExecutor {
             fallback_models: base_options.fallback_models.clone(),
             exhausted_models: base_options.exhausted_models.clone(),
             max_turns: spec.max_turns.or(base_options.max_turns),
+            evidence_ledger: base_options.evidence_ledger.clone(),
+            verify_citations: base_options.verify_citations,
         }
     }
 }
@@ -198,9 +292,11 @@ pub struct SpawnCoordinator {
     executor: Arc<dyn RoleExecutor>,
     base_options: AgentRunOptions,
     max_spawns: usize,
+    max_spawn_output_bytes: usize,
     spawned_count: AtomicUsize,
     semaphore: Arc<Semaphore>,
     history: Mutex<Vec<RoleExecutionRecord>>,
+    seen_tasks: Mutex<HashSet<(String, String)>>,
 }
 
 impl SpawnCoordinator {
@@ -217,10 +313,24 @@ impl SpawnCoordinator {
             executor,
             base_options,
             max_spawns,
+            max_spawn_output_bytes: DEFAULT_MAX_SPAWN_OUTPUT_BYTES,
             spawned_count: AtomicUsize::new(0),
             semaphore: Arc::new(Semaphore::new(max_parallel.max(1))),
             history: Mutex::new(Vec::new()),
+            seen_tasks: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Overrides the maximum byte size returned directly to the manager LLM per spawned output.
+    /// Full outputs remain stored in `history` and accessible via [`ReadSpawnOutputTool`].
+    pub fn with_max_spawn_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_spawn_output_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the configured byte threshold for head+tail compaction of spawned outputs.
+    pub fn max_spawn_output_bytes(&self) -> usize {
+        self.max_spawn_output_bytes
     }
 
     /// Returns a reference to the role registry used by this coordinator.
@@ -237,6 +347,45 @@ impl SpawnCoordinator {
     pub fn remaining_spawns(&self) -> usize {
         self.max_spawns
             .saturating_sub(self.spawned_count.load(Ordering::SeqCst))
+    }
+
+    /// Computes the current [`OrchestrationPhase`] from remaining spawn budget.
+    pub fn phase(&self) -> OrchestrationPhase {
+        let remaining = self.remaining_spawns();
+        if remaining == 0 {
+            OrchestrationPhase::Finalize
+        } else if remaining <= 1 || remaining.saturating_mul(4) <= self.max_spawns {
+            OrchestrationPhase::Converge
+        } else {
+            OrchestrationPhase::Explore
+        }
+    }
+
+    /// Returns phase-specific guidance string for tool responses.
+    pub fn phase_guidance(&self) -> &'static str {
+        self.phase().guidance()
+    }
+
+    /// Looks up a full uncompacted execution record by 1-based `spawn_id`.
+    pub async fn get_record(&self, spawn_id: usize) -> Option<RoleExecutionRecord> {
+        self.history
+            .lock()
+            .await
+            .iter()
+            .find(|r| r.spawn_id == spawn_id)
+            .cloned()
+    }
+
+    async fn check_and_mark_task(&self, role: &str, task: &str) -> Option<String> {
+        let key = normalize_task_key(role, task);
+        let mut seen = self.seen_tasks.lock().await;
+        if seen.insert(key) {
+            None
+        } else {
+            Some(format!(
+                "Warning: a very similar task was already dispatched to role '{role}'. Avoid repeating identical searches."
+            ))
+        }
     }
 
     /// Returns a cloned snapshot of all recorded role executions so far.
@@ -509,6 +658,8 @@ pub struct RoleSummary {
 pub struct ListRolesOutput {
     pub remaining_spawns: usize,
     pub max_spawns: usize,
+    pub phase: OrchestrationPhase,
+    pub phase_guidance: String,
     pub roles: Vec<RoleSummary>,
     pub summary: String,
 }
@@ -565,13 +716,39 @@ impl PortableTool for ListRolesTool {
             })
             .collect();
 
+        let phase = self.coordinator.phase();
         Ok(ListRolesOutput {
             remaining_spawns: self.coordinator.remaining_spawns(),
             max_spawns: self.coordinator.max_spawns(),
+            phase,
+            phase_guidance: phase.guidance().to_string(),
             roles,
             summary: self.coordinator.registry().describe_for_manager(),
         })
     }
+}
+
+/// Output returned by [`SpawnRoleAgentTool`] with head+tail compacted output, budget phase,
+/// and optional duplicate-task warning. Full uncompacted output remains stored in `SpawnCoordinator`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnRoleToolOutput {
+    pub spawn_id: usize,
+    pub role: String,
+    pub task: String,
+    pub output: String,
+    pub output_truncated: bool,
+    pub full_output_bytes: usize,
+    pub model_used: String,
+    pub provider: String,
+    pub duration_ms: u64,
+    pub success: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub remaining_spawns: usize,
+    pub phase: OrchestrationPhase,
+    pub phase_guidance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_warning: Option<String>,
 }
 
 /// Rig tool allowing the manager agent to spawn one specialized role agent and await its output.
@@ -590,7 +767,7 @@ impl SpawnRoleAgentTool {
 impl PortableTool for SpawnRoleAgentTool {
     const NAME: &'static str = "spawn_role_agent";
     type Args = RoleTaskRequest;
-    type Output = RoleExecutionRecord;
+    type Output = SpawnRoleToolOutput;
     type Error = ManagerToolError;
 
     fn description(&self) -> String {
@@ -637,7 +814,39 @@ impl PortableTool for SpawnRoleAgentTool {
                 "task must not be empty".to_string(),
             ));
         }
-        self.coordinator.spawn_one(args).await.map_err(Into::into)
+        let duplicate_warning = self
+            .coordinator
+            .check_and_mark_task(&args.role, &args.task)
+            .await;
+        let rec = self
+            .coordinator
+            .spawn_one(args)
+            .await
+            .map_err(ManagerToolError::from)?;
+        let full_output_bytes = rec.output.len();
+        let (compacted_output, output_truncated) = compact_head_tail_utf8(
+            &rec.output,
+            self.coordinator.max_spawn_output_bytes(),
+            rec.spawn_id,
+        );
+        let phase = self.coordinator.phase();
+        Ok(SpawnRoleToolOutput {
+            spawn_id: rec.spawn_id,
+            role: rec.role,
+            task: rec.task,
+            output: compacted_output,
+            output_truncated,
+            full_output_bytes,
+            model_used: rec.model_used,
+            provider: rec.provider,
+            duration_ms: rec.duration_ms,
+            success: rec.success,
+            error: rec.error,
+            remaining_spawns: self.coordinator.remaining_spawns(),
+            phase,
+            phase_guidance: phase.guidance().to_string(),
+            duplicate_warning,
+        })
     }
 }
 
@@ -652,6 +861,12 @@ pub struct SpawnParallelArgs {
 pub struct SpawnParallelOutput {
     pub results: Vec<RoleExecutionRecord>,
     pub remaining_spawns: usize,
+    pub phase: OrchestrationPhase,
+    pub phase_guidance: String,
+    #[serde(default)]
+    pub duplicate_warnings: Vec<String>,
+    #[serde(default)]
+    pub truncated_spawn_ids: Vec<usize>,
 }
 
 /// Rig tool allowing the manager agent to spawn multiple independent role agents concurrently.
@@ -736,15 +951,154 @@ impl PortableTool for SpawnRoleAgentsParallelTool {
             }
         }
 
-        let results = self
+        let mut duplicate_warnings = Vec::new();
+        for req in &args.requests {
+            if let Some(w) = self
+                .coordinator
+                .check_and_mark_task(&req.role, &req.task)
+                .await
+            {
+                duplicate_warnings.push(w);
+            }
+        }
+
+        let max_bytes = self.coordinator.max_spawn_output_bytes();
+        let mut truncated_spawn_ids = Vec::new();
+        let results: Vec<RoleExecutionRecord> = self
             .coordinator
             .spawn_many_parallel(args.requests)
             .await
-            .map_err(ManagerToolError::from)?;
+            .map_err(ManagerToolError::from)?
+            .into_iter()
+            .map(|mut rec| {
+                let (compacted, truncated) =
+                    compact_head_tail_utf8(&rec.output, max_bytes, rec.spawn_id);
+                if truncated {
+                    truncated_spawn_ids.push(rec.spawn_id);
+                    rec.output = compacted;
+                }
+                rec
+            })
+            .collect();
 
+        let phase = self.coordinator.phase();
         Ok(SpawnParallelOutput {
             results,
             remaining_spawns: self.coordinator.remaining_spawns(),
+            phase,
+            phase_guidance: phase.guidance().to_string(),
+            duplicate_warnings,
+            truncated_spawn_ids,
+        })
+    }
+}
+
+/// Arguments for [`ReadSpawnOutputTool`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadSpawnOutputArgs {
+    /// 1-based `spawn_id` of a previously completed role run.
+    pub spawn_id: usize,
+    /// Optional byte offset to start reading from (default: 0).
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Optional maximum bytes to return in this page (default: 16384).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+/// Output returned by [`ReadSpawnOutputTool`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadSpawnOutputResult {
+    pub spawn_id: usize,
+    pub role: String,
+    pub total_bytes: usize,
+    pub offset: usize,
+    pub returned_bytes: usize,
+    pub has_more: bool,
+    pub content: String,
+}
+
+/// Rig tool enabling on-demand paging through the full uncompacted output of any spawned sub-agent.
+#[derive(Clone)]
+pub struct ReadSpawnOutputTool {
+    coordinator: Arc<SpawnCoordinator>,
+}
+
+impl ReadSpawnOutputTool {
+    pub fn new(coordinator: Arc<SpawnCoordinator>) -> Self {
+        Self { coordinator }
+    }
+}
+
+impl PortableTool for ReadSpawnOutputTool {
+    const NAME: &'static str = "read_spawn_output";
+    type Args = ReadSpawnOutputArgs;
+    type Output = ReadSpawnOutputResult;
+    type Error = ManagerToolError;
+
+    fn description(&self) -> String {
+        "Read a slice of the full uncompacted output from a previously spawned role run when its inline output was truncated."
+            .to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "spawn_id": {
+                    "type": "integer",
+                    "description": "1-based spawn_id returned by spawn_role_agent or spawn_role_agents_parallel."
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Byte offset to start reading from (default: 0)."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Maximum bytes to return (default: 16384, max: 32768)."
+                }
+            },
+            "required": ["spawn_id"]
+        })
+    }
+
+    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+        map_manager_tool_error(error)
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let Some(rec) = self.coordinator.get_record(args.spawn_id).await else {
+            return Err(ManagerToolError::RoleNotFound(format!(
+                "spawn_id {}",
+                args.spawn_id
+            )));
+        };
+
+        let text = rec.output.as_str();
+        let total_bytes = text.len();
+        let mut start = args.offset.unwrap_or(0).min(total_bytes);
+        while start < total_bytes && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let max_bytes = args
+            .max_bytes
+            .unwrap_or(DEFAULT_READ_OUTPUT_MAX_BYTES)
+            .clamp(128, 32_768);
+        let mut end = start.saturating_add(max_bytes).min(total_bytes);
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+
+        let content = text[start..end].to_string();
+        let returned_bytes = content.len();
+        Ok(ReadSpawnOutputResult {
+            spawn_id: rec.spawn_id,
+            role: rec.role,
+            total_bytes,
+            offset: start,
+            returned_bytes,
+            has_more: end < total_bytes,
+            content,
         })
     }
 }

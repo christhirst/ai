@@ -1,14 +1,15 @@
 use crate::agents::{
-    AgentRole, AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent,
+    AgentError, AgentRole, AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent,
     ManagerConfig, McpSelection, ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec,
     SearchToolsSelection, TableExtractorAgent, normalize_thinking_level, resolve_mcp_tools,
     resolve_provider_and_model,
 };
 use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
-    AppDb, TableSchemaSummary, escape_surreal_str, execute_surrealql, format_surreal_ident,
-    get_defined_tables, get_table_schema_summary, init_db_from_config, insert_dynamic_records,
-    set_table_comment,
+    AgentSkill, AppDb, TableSchemaSummary, delete_skill, escape_surreal_str, execute_surrealql,
+    format_surreal_ident, get_defined_tables, get_skill, get_table_schema_summary,
+    init_db_from_config, insert_dynamic_records, list_skills, parse_skill_markdown,
+    query_dead_ends, query_recent_runs, set_table_comment, upsert_skill,
 };
 use crate::grpc::file_attachment::DocumentAttachment;
 use crate::grpc::intervals::{
@@ -17,11 +18,15 @@ use crate::grpc::intervals::{
 };
 use crate::grpc::pb::table_populator_service_server::TablePopulatorService;
 use crate::grpc::pb::{
-    AgentRoleSpec, ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
-    FactCheckEntriesResponse, FactCheckResult, GetTableInfoRequest, GetTableInfoResponse,
-    IntervalIterationResult, ListTablesRequest, ListTablesResponse, PopulateTableIntervalRequest,
-    PopulateTableIntervalResponse, PopulateTableRequest, PopulateTableResponse,
-    RunManagerAgentRequest, RunManagerAgentResponse, SpawnedRoleRun,
+    AgentRoleSpec, AgentSkillMessage, DeleteSkillRequest, DeleteSkillResponse,
+    ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
+    FactCheckEntriesResponse, FactCheckResult, GetSkillRequest, GetSkillResponse,
+    GetTableInfoRequest, GetTableInfoResponse, IntervalIterationResult, ListResearchRunsRequest,
+    ListResearchRunsResponse, ListSkillsRequest, ListSkillsResponse, ListTablesRequest,
+    ListTablesResponse, PopulateTableIntervalRequest, PopulateTableIntervalResponse,
+    PopulateTableRequest, PopulateTableResponse, ResearchDeadEndMessage, ResearchRunMessage,
+    RunManagerAgentRequest, RunManagerAgentResponse, SpawnedRoleRun, UploadSkillRequest,
+    UploadSkillResponse,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -114,6 +119,7 @@ trait HasSearchToolFields {
     fn exa_api_key(&self) -> Option<&str>;
     fn enable_octen(&self) -> Option<bool>;
     fn octen_api_key(&self) -> Option<&str>;
+    fn enable_literature(&self) -> Option<bool>;
 }
 
 macro_rules! impl_has_search_tool_fields {
@@ -137,6 +143,9 @@ macro_rules! impl_has_search_tool_fields {
                 }
                 fn octen_api_key(&self) -> Option<&str> {
                     self.octen_api_key.as_deref()
+                }
+                fn enable_literature(&self) -> Option<bool> {
+                    self.enable_literature
                 }
             }
         )+
@@ -324,6 +333,7 @@ impl TablePopulatorServiceImpl {
     }
 
     fn build_interval_run_options(
+        &self,
         req: &PopulateTableIntervalRequest,
         search_tools: SearchToolsSelection,
     ) -> AgentRunOptions {
@@ -341,10 +351,13 @@ impl TablePopulatorServiceImpl {
             fallback_models: req.fallback_models.clone(),
             exhausted_models: Some(ExhaustedModelTracker::new()),
             max_turns: None,
+            evidence_ledger: None,
+            verify_citations: self.config.research.verify_citations,
         }
     }
 
     fn build_fact_check_run_options(
+        &self,
         req: &FactCheckEntriesRequest,
         search_tools: SearchToolsSelection,
     ) -> AgentRunOptions {
@@ -362,6 +375,8 @@ impl TablePopulatorServiceImpl {
             fallback_models: req.fallback_models.clone(),
             exhausted_models: Some(ExhaustedModelTracker::new()),
             max_turns: None,
+            evidence_ledger: None,
+            verify_citations: self.config.research.verify_citations,
         }
     }
 
@@ -369,15 +384,16 @@ impl TablePopulatorServiceImpl {
         &self,
         req: &R,
     ) -> Result<SearchToolsSelection, Status> {
-        let (enable_exa, exa_api_key, enable_octen, octen_api_key) = self
+        let (enable_exa, exa_api_key, enable_octen, octen_api_key, enable_literature) = self
             .config
-            .resolve_search_tools(
+            .resolve_search_tools_with_literature(
                 req.tool_search(),
                 req.tool_search_api_key(),
                 req.enable_exa(),
                 req.exa_api_key(),
                 req.enable_octen(),
                 req.octen_api_key(),
+                req.enable_literature(),
             )
             .map_err(Status::invalid_argument)?;
 
@@ -386,6 +402,7 @@ impl TablePopulatorServiceImpl {
             exa_api_key,
             enable_octen,
             octen_api_key,
+            enable_literature,
         })
     }
 
@@ -904,6 +921,7 @@ impl TablePopulatorServiceImpl {
                     success: false,
                     message: format!("LLM verification error: {e}"),
                     db_updated: false,
+                    unverified_sources: Vec::new(),
                 };
             }
         };
@@ -956,6 +974,7 @@ impl TablePopulatorServiceImpl {
             success: true,
             message: "Fact check completed successfully.".to_string(),
             db_updated,
+            unverified_sources: outcome.unverified_sources,
         }
     }
 
@@ -1107,6 +1126,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             fallback_models: req.fallback_models.clone(),
             exhausted_models: None,
             max_turns: None,
+            evidence_ledger: None,
+            verify_citations: self.config.research.verify_citations,
         };
 
         let handle = tokio::spawn(async move {
@@ -1340,7 +1361,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             CallerDisconnectGuard::new("PopulateTableInterval", table_name.clone());
         let this = self.clone();
 
-        let options = Self::build_interval_run_options(&req, search_tools);
+        let options = self.build_interval_run_options(&req, search_tools);
 
         let handle = tokio::spawn(async move {
             let total_steps = prepared.steps.len();
@@ -1422,7 +1443,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let this = self.clone();
-        let options = Self::build_interval_run_options(&req, search_tools);
+        let options = self.build_interval_run_options(&req, search_tools);
 
         tokio::spawn(async move {
             this.run_interval_iterations(&prepared, &prompt, &table_name, &options, |_, _, res| {
@@ -1455,7 +1476,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         );
 
         let update_db_status = req.update_db_status.unwrap_or(true);
-        let options = Self::build_fact_check_run_options(&req, search_tools);
+        let options = self.build_fact_check_run_options(&req, search_tools);
 
         let mut results = Vec::with_capacity(total_found);
         let mut confirmed_count = 0u64;
@@ -1528,7 +1549,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let this = self.clone();
         let update_db_status = req.update_db_status.unwrap_or(true);
-        let options = Self::build_fact_check_run_options(&req, search_tools);
+        let options = self.build_fact_check_run_options(&req, search_tools);
 
         tokio::spawn(async move {
             this.run_fact_check_iterations(
@@ -1659,6 +1680,51 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             manager_config = manager_config.with_manager_preamble(preamble);
         }
 
+        let ledger_enabled = req
+            .enable_ledger
+            .unwrap_or(self.config.research.ledger_enabled);
+        let verify_citations = req
+            .verify_citations
+            .unwrap_or(self.config.research.verify_citations);
+        let fresh_eyes_review = req
+            .fresh_eyes_review
+            .unwrap_or(self.config.research.fresh_eyes_review);
+        let skills_enabled = self.config.research.skills_enabled || !req.skills.is_empty();
+        let max_spawn_output_bytes = req
+            .max_spawn_output_bytes
+            .map(|b| b as usize)
+            .unwrap_or(self.config.research.max_spawn_output_bytes);
+        manager_config = manager_config
+            .with_ledger_enabled(ledger_enabled)
+            .with_verify_citations(verify_citations)
+            .with_fresh_eyes_review(fresh_eyes_review)
+            .with_skills_enabled(skills_enabled)
+            .with_max_spawn_output_bytes(max_spawn_output_bytes)
+            .with_preload_skills(
+                req.skills
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            );
+        if let Some(ap) = non_empty_trimmed(req.audit_provider.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_provider.as_deref()))
+        {
+            manager_config = manager_config.with_audit_provider(ap);
+        }
+        if let Some(am) = non_empty_trimmed(req.audit_model.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_model.as_deref()))
+        {
+            manager_config = manager_config.with_audit_model(am);
+        }
+        if let Some(t) = req
+            .timeout_secs
+            .or(self.config.research.default_timeout_secs)
+            .filter(|&s| s > 0)
+        {
+            manager_config = manager_config.with_timeout_secs(t);
+        }
+
         let search_tools = self.resolve_request_search_tools(&req)?;
         let mcp_selection = McpSelection {
             enabled: req.enable_mcp,
@@ -1707,6 +1773,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             let db = self
                 .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
                 .await?;
+            manager_config = manager_config.with_db(Arc::new(db.clone()));
             let comment_str =
                 build_table_comment(&objective, req.s3_connection.as_deref(), &attachments);
             let prepared = self
@@ -1720,6 +1787,13 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 .await?;
             Some((table_name.clone(), db, prepared))
         } else {
+            if (ledger_enabled || skills_enabled)
+                && let Ok(db) = self
+                    .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+                    .await
+            {
+                manager_config = manager_config.with_db(Arc::new(db));
+            }
             None
         };
 
@@ -1759,6 +1833,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             fallback_models: req.fallback_models,
             exhausted_models: Some(ExhaustedModelTracker::new()),
             max_turns: None,
+            evidence_ledger: None,
+            verify_citations,
         };
 
         let handle = tokio::spawn(async move {
@@ -1775,7 +1851,11 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                     .await
                     .map_err(|e| {
                         tracing::error!(table = %table_name, error = %e, "RunManagerAgent table extraction failed");
-                        Status::internal(format!("ManagerAgent table extraction failed: {e}"))
+                        match e {
+                            AgentError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
+                            AgentError::Config(_) => Status::invalid_argument(e.to_string()),
+                            _ => Status::internal(format!("ManagerAgent table extraction failed: {e}")),
+                        }
                     })?;
 
                 let sanitized_records =
@@ -1807,6 +1887,17 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                     table_name: Some(table_name),
                     records_count,
                     data_json,
+                    verified_sources: run_result.verified_sources,
+                    unverified_sources: run_result.unverified_sources,
+                    fresh_eyes_verdict: run_result
+                        .fresh_eyes_review
+                        .as_ref()
+                        .map(|r| r.verdict.clone()),
+                    fresh_eyes_summary: run_result
+                        .fresh_eyes_review
+                        .as_ref()
+                        .map(|r| r.summary.clone()),
+                    ledger_run_id: run_result.ledger_run_id,
                 }))
             } else {
                 let run_result =
@@ -1815,7 +1906,13 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                         .await
                         .map_err(|e| {
                             tracing::error!(error = %e, "RunManagerAgent failed");
-                            Status::internal(format!("ManagerAgent execution failed: {e}"))
+                            match e {
+                                AgentError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
+                                AgentError::Config(_) => Status::invalid_argument(e.to_string()),
+                                _ => {
+                                    Status::internal(format!("ManagerAgent execution failed: {e}"))
+                                }
+                            }
                         })?;
 
                 let spawned_runs = map_spawned_runs(run_result.spawned_runs);
@@ -1833,6 +1930,17 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                     table_name: None,
                     records_count: 0,
                     data_json: String::new(),
+                    verified_sources: run_result.verified_sources,
+                    unverified_sources: run_result.unverified_sources,
+                    fresh_eyes_verdict: run_result
+                        .fresh_eyes_review
+                        .as_ref()
+                        .map(|r| r.verdict.clone()),
+                    fresh_eyes_summary: run_result
+                        .fresh_eyes_review
+                        .as_ref()
+                        .map(|r| r.summary.clone()),
+                    ledger_run_id: run_result.ledger_run_id,
                 }))
             };
 
@@ -1847,6 +1955,178 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         })?;
         disconnect_guard.mark_completed();
         result
+    }
+
+    async fn upload_skill(
+        &self,
+        request: Request<UploadSkillRequest>,
+    ) -> Result<Response<UploadSkillResponse>, Status> {
+        let req = request.into_inner();
+        if req.content.trim().is_empty() {
+            return Err(Status::invalid_argument("Skill content must not be empty"));
+        }
+
+        let parsed = parse_skill_markdown(&req.content);
+        let raw_name = non_empty_trimmed(req.name.as_deref())
+            .or(parsed.name)
+            .ok_or_else(|| {
+                Status::invalid_argument(
+                    "Skill name is required (provide `name` field or YAML frontmatter `name:` in SKILL.md)",
+                )
+            })?;
+        let description = non_empty_trimmed(req.description.as_deref())
+            .or(parsed.description)
+            .unwrap_or_default();
+
+        let body = if parsed.body.is_empty() {
+            req.content.trim().to_string()
+        } else {
+            parsed.body
+        };
+
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+
+        let stored = upsert_skill(
+            &db,
+            &AgentSkill {
+                name: raw_name,
+                description,
+                content: body,
+                tags: req.tags,
+                source_url: req.source_url,
+                enabled: req.enabled.unwrap_or(true),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            },
+        )
+        .await
+        .map_err(|e| Status::invalid_argument(format!("Failed to upload skill: {e}")))?;
+
+        let msg = format!("Uploaded skill '{}'", stored.name);
+        Ok(Response::new(UploadSkillResponse {
+            success: true,
+            skill: Some(map_agent_skill_msg(stored)),
+            message: msg,
+        }))
+    }
+
+    async fn list_skills(
+        &self,
+        request: Request<ListSkillsRequest>,
+    ) -> Result<Response<ListSkillsResponse>, Status> {
+        let req = request.into_inner();
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let skills = list_skills(&db, req.enabled_only.unwrap_or(false), req.tag.as_deref())
+            .await
+            .map_err(|e| Status::internal(format!("Failed to list skills: {e}")))?;
+        Ok(Response::new(ListSkillsResponse {
+            skills: skills.into_iter().map(map_agent_skill_msg).collect(),
+        }))
+    }
+
+    async fn get_skill(
+        &self,
+        request: Request<GetSkillRequest>,
+    ) -> Result<Response<GetSkillResponse>, Status> {
+        let req = request.into_inner();
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let skill = get_skill(&db, &req.name)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("Failed to get skill: {e}")))?;
+        Ok(Response::new(GetSkillResponse {
+            found: skill.is_some(),
+            skill: skill.map(map_agent_skill_msg),
+        }))
+    }
+
+    async fn delete_skill(
+        &self,
+        request: Request<DeleteSkillRequest>,
+    ) -> Result<Response<DeleteSkillResponse>, Status> {
+        let req = request.into_inner();
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let deleted = delete_skill(&db, &req.name)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("Failed to delete skill: {e}")))?;
+        let message = if deleted {
+            format!("Deleted skill '{}'", req.name.trim())
+        } else {
+            format!("Skill '{}' was not found", req.name.trim())
+        };
+        Ok(Response::new(DeleteSkillResponse {
+            success: true,
+            deleted,
+            message,
+        }))
+    }
+
+    async fn list_research_runs(
+        &self,
+        request: Request<ListResearchRunsRequest>,
+    ) -> Result<Response<ListResearchRunsResponse>, Status> {
+        let req = request.into_inner();
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let limit = req.limit.unwrap_or(20) as usize;
+        let runs = query_recent_runs(&db, req.topic_filter.as_deref(), limit)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to query research runs: {e}")))?;
+        let dead_ends = query_dead_ends(&db, req.topic_filter.as_deref(), limit)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to query research dead ends: {e}")))?;
+
+        Ok(Response::new(ListResearchRunsResponse {
+            runs: runs
+                .into_iter()
+                .map(|r| ResearchRunMessage {
+                    run_id: r.run_id,
+                    objective: r.objective,
+                    target_table: r.target_table,
+                    manager_model: r.manager_model,
+                    provider: r.provider,
+                    spawned_count: r.spawned_count,
+                    records_count: r.records_count,
+                    verified_sources: r.verified_urls,
+                    dropped_urls: r.dropped_urls,
+                    fresh_eyes_verdict: r.fresh_eyes_verdict,
+                    summary: r.summary,
+                    success: r.success,
+                    duration_ms: r.duration_ms,
+                    created_at: r.created_at,
+                })
+                .collect(),
+            dead_ends: dead_ends
+                .into_iter()
+                .map(|d| ResearchDeadEndMessage {
+                    run_id: d.run_id,
+                    topic: d.topic,
+                    query: d.query,
+                    reason: d.reason,
+                    source: d.source,
+                    created_at: d.created_at,
+                })
+                .collect(),
+        }))
+    }
+}
+
+fn map_agent_skill_msg(skill: AgentSkill) -> AgentSkillMessage {
+    AgentSkillMessage {
+        name: skill.name,
+        description: skill.description,
+        content: skill.content,
+        tags: skill.tags,
+        source_url: skill.source_url,
+        enabled: skill.enabled,
+        updated_at: skill.updated_at,
     }
 }
 

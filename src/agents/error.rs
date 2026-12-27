@@ -1,4 +1,4 @@
-use crate::agents::tools::{ExaToolError, OctenToolError};
+use crate::agents::tools::{ExaToolError, LiteratureToolError, OctenToolError};
 use thiserror::Error;
 
 /// Unified error type for agent configuration, runtime execution, tool usage, and orchestration.
@@ -40,6 +40,10 @@ pub enum AgentError {
     #[error("Agent budget exceeded: requested {requested}, remaining {remaining}")]
     BudgetExceeded { requested: usize, remaining: usize },
 
+    /// Run-level execution timeout exceeded.
+    #[error("Agent execution timed out after {0:?}")]
+    Timeout(std::time::Duration),
+
     /// General agent execution failure.
     #[error("Agent execution error: {0}")]
     Execution(String),
@@ -58,7 +62,8 @@ impl AgentError {
             | Self::InvalidThinkingLevel(_)
             | Self::JsonParse(_)
             | Self::RoleNotFound(_)
-            | Self::BudgetExceeded { .. } => false,
+            | Self::BudgetExceeded { .. }
+            | Self::Timeout(_) => false,
         }
     }
 
@@ -89,6 +94,12 @@ impl From<ExaToolError> for AgentError {
 
 impl From<OctenToolError> for AgentError {
     fn from(err: OctenToolError) -> Self {
+        Self::Tool(err.to_string())
+    }
+}
+
+impl From<LiteratureToolError> for AgentError {
+    fn from(err: LiteratureToolError) -> Self {
         Self::Tool(err.to_string())
     }
 }

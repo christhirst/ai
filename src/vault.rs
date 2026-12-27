@@ -182,6 +182,12 @@ pub struct VaultKeysConfig {
     )]
     pub octen_api_key: Vec<String>,
     #[serde(
+        default = "default_openalex_api_key_keys",
+        alias = "openalex_key",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub openalex_api_key: Vec<String>,
+    #[serde(
         default = "default_db_password_keys",
         alias = "db_password",
         deserialize_with = "deserialize_string_or_vec"
@@ -257,6 +263,7 @@ impl Default for VaultKeysConfig {
             fallback_models: default_fallback_models_keys(),
             exa_api_key: default_exa_api_key_keys(),
             octen_api_key: default_octen_api_key_keys(),
+            openalex_api_key: default_openalex_api_key_keys(),
             ai_db_password: default_db_password_keys(),
             ai_db_username: default_db_username_keys(),
             ai_db_endpoint: default_db_endpoint_keys(),
@@ -326,6 +333,14 @@ pub fn default_octen_api_key_keys() -> Vec<String> {
         "octen".to_string(),
         "OCTEN_API_KEY".to_string(),
         "api_key_octen".to_string(),
+    ]
+}
+
+pub fn default_openalex_api_key_keys() -> Vec<String> {
+    vec![
+        "openalex_api_key".to_string(),
+        "OPENALEX_API_KEY".to_string(),
+        "openalex_key".to_string(),
     ]
 }
 

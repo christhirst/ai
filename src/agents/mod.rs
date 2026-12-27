@@ -1,4 +1,5 @@
 pub mod error;
+pub mod evidence;
 pub mod extractor;
 pub mod fact_checker;
 pub mod manager;
@@ -9,6 +10,7 @@ pub mod schema;
 pub mod tools;
 
 pub use error::AgentError;
+pub use evidence::{CitationAuditSummary, EvidenceLedger, ExecutedQuery, VerifiedSources};
 pub use extractor::{
     TableExtractorAgent, extract_table_data, extract_table_data_with_exa,
     extract_table_data_with_search_tools, extract_table_data_with_search_tools_and_fallback,
@@ -18,10 +20,16 @@ pub use fact_checker::{
     fact_check_record_with_search_tools, fact_check_record_with_search_tools_and_fallback,
 };
 pub use manager::{
-    AgentRole, ListRolesArgs, ListRolesOutput, ListRolesTool, LlmRoleExecutor, ManagerAgent,
-    ManagerConfig, ManagerRunResult, ManagerToolError, RoleExecutionOutput, RoleExecutionRecord,
-    RoleExecutor, RoleRegistry, RoleSpec, RoleSummary, RoleTaskRequest, SpawnCoordinator,
-    SpawnParallelArgs, SpawnParallelOutput, SpawnRoleAgentTool, SpawnRoleAgentsParallelTool,
+    AgentRole, DEFAULT_MAX_SPAWN_OUTPUT_BYTES, FreshEyesReviewReport, ListRolesArgs,
+    ListRolesOutput, ListRolesTool, ListSkillsArgs, ListSkillsOutput, ListSkillsTool,
+    LlmRoleExecutor, ManagerAgent, ManagerConfig, ManagerRunResult, ManagerToolError,
+    OrchestrationPhase, QueryResearchLedgerArgs, QueryResearchLedgerOutput,
+    QueryResearchLedgerTool, ReadSkillArgs, ReadSkillOutput, ReadSkillTool, ReadSpawnOutputArgs,
+    ReadSpawnOutputResult, ReadSpawnOutputTool, RecordDeadEndArgs, RecordDeadEndOutput,
+    RecordDeadEndTool, RoleExecutionOutput, RoleExecutionRecord, RoleExecutor, RoleRegistry,
+    RoleSpec, RoleSummary, RoleTaskRequest, SkillSummary, SpawnCoordinator, SpawnParallelArgs,
+    SpawnParallelOutput, SpawnRoleAgentTool, SpawnRoleAgentsParallelTool, SpawnRoleToolOutput,
+    compact_head_tail_utf8,
 };
 pub use prompt_typed::{GdpRecord, Homecides};
 pub use runtime::{
@@ -38,11 +46,16 @@ pub use schema::{
 };
 pub use tools::{
     ExaContentsArgs, ExaContentsOutput, ExaContentsTool, ExaResultItem, ExaSearchArgs,
-    ExaSearchOutput, ExaSearchTool, ExaToolError, McpSelection, McpToolDef, McpToolError,
+    ExaSearchOutput, ExaSearchTool, ExaToolError, LiteratureClientConfig, LiteratureHit,
+    LiteratureSnippet, LiteratureToolError, McpSelection, McpToolDef, McpToolError,
     McpTransportClient, OctenExtractArgs, OctenExtractOutput, OctenExtractTool, OctenResultItem,
-    OctenSearchArgs, OctenSearchOutput, OctenSearchTool, OctenToolError, ResolvedMcpTool,
-    ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, StdioMcpClient,
+    OctenSearchArgs, OctenSearchOutput, OctenSearchTool, OctenToolError, PaperDiscoverArgs,
+    PaperDiscoverOutput, PaperDiscoverTool, PaperReadArgs, PaperReadOutput, PaperReadTool,
+    ResolvedMcpTool, ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, StdioMcpClient,
     StreamableHttpMcpClient, build_agent_with_search_tools, build_agent_with_tools,
-    build_mcp_tool_instructions, build_search_tool_instructions, connect_mcp_server,
-    normalize_exa_date, parse_octen_results, resolve_mcp_tools, resolve_search_tool_instances,
+    build_mcp_tool_instructions, build_search_tool_instructions,
+    build_search_tool_instructions_with_literature, connect_mcp_server,
+    deduplicate_literature_hits, extract_acronym_query, normalize_exa_date, parse_octen_results,
+    parse_pubmed_xml, parse_retry_after_secs, reconstruct_openalex_abstract, resolve_mcp_tools,
+    resolve_search_tool_instances, resolve_search_tool_instances_with_ledger, versionless_paper_id,
 };

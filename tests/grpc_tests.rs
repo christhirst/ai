@@ -4664,3 +4664,235 @@ async fn test_run_manager_agent_mcp_wires_data_architect_and_gates_researcher() 
     llm_server.await.unwrap();
     mcp_server.await.unwrap();
 }
+
+#[test]
+fn test_file_descriptor_set_contains_skills_and_ledger_symbols() {
+    let fds = ai::grpc::FILE_DESCRIPTOR_SET;
+    let contains = |needle: &str| fds.windows(needle.len()).any(|w| w == needle.as_bytes());
+    for symbol in [
+        "UploadSkill",
+        "ListSkills",
+        "GetSkill",
+        "DeleteSkill",
+        "ListResearchRuns",
+        "enable_literature",
+        "unverified_sources",
+        "fresh_eyes_verdict",
+        "ledger_run_id",
+    ] {
+        assert!(
+            contains(symbol),
+            "FILE_DESCRIPTOR_SET missing symbol '{symbol}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_grpc_skill_management_and_research_ledger_roundtrip() {
+    use ai::db::{ResearchDeadEnd, ResearchRunEntry, record_dead_end, record_research_run};
+    use ai::grpc::{
+        DeleteSkillRequest, GetSkillRequest, ListResearchRunsRequest, ListSkillsRequest,
+        UploadSkillRequest,
+    };
+
+    let cfg = Arc::new(AppConfig::default());
+    let app_db = Arc::new(AppDb::Local(
+        init_memory_db("skills_grpc_ns", "skills_grpc_db")
+            .await
+            .unwrap(),
+    ));
+    let service = TablePopulatorServiceImpl::new(cfg, Arc::clone(&app_db));
+
+    // Reject empty content and missing name
+    let err_empty = service
+        .upload_skill(Request::new(UploadSkillRequest {
+            content: "   ".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_empty.code(), tonic::Code::InvalidArgument);
+
+    let err_no_name = service
+        .upload_skill(Request::new(UploadSkillRequest {
+            content: "# No frontmatter and no name field".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_no_name.code(), tonic::Code::InvalidArgument);
+
+    // Upload OpenResearch-style SKILL.md with YAML frontmatter auto-parsing
+    let skill_md = "---\nname: orx-lit-review\ndescription: \"Answer from the research literature.\"\n---\n# Literature retrieval\nCall paper_discover then paper_read.";
+    let uploaded = service
+        .upload_skill(Request::new(UploadSkillRequest {
+            content: skill_md.to_string(),
+            tags: vec!["research".to_string(), "literature".to_string()],
+            source_url: Some("https://github.com/alphaXiv/OpenResearch".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(uploaded.success);
+    let stored = uploaded.skill.expect("Expected stored skill");
+    assert_eq!(stored.name, "orx-lit-review");
+    assert_eq!(stored.description, "Answer from the research literature.");
+    assert!(stored.enabled);
+
+    // List & Get
+    let listed = service
+        .list_skills(Request::new(ListSkillsRequest {
+            enabled_only: Some(true),
+            tag: Some("literature".to_string()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.skills.len(), 1);
+
+    let got = service
+        .get_skill(Request::new(GetSkillRequest {
+            name: "orx-lit-review".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(got.found);
+    assert!(got.skill.unwrap().content.contains("paper_read"));
+
+    // Delete
+    let del = service
+        .delete_skill(Request::new(DeleteSkillRequest {
+            name: "orx-lit-review".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(del.deleted);
+
+    let got_after = service
+        .get_skill(Request::new(GetSkillRequest {
+            name: "orx-lit-review".to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!got_after.found);
+
+    // Research ledger RPC roundtrip
+    record_research_run(
+        &app_db,
+        &ResearchRunEntry {
+            run_id: "run_grpc_1".to_string(),
+            objective: "Benchmark RAG pipelines".to_string(),
+            target_table: None,
+            manager_model: "qwen-plus".to_string(),
+            provider: "qwen".to_string(),
+            spawned_count: 2,
+            records_count: 0,
+            verified_urls: vec!["https://www.alphaxiv.org/abs/2401.12345".to_string()],
+            dropped_urls: vec!["https://fake.example/x".to_string()],
+            fresh_eyes_verdict: Some("accept".to_string()),
+            summary: "Completed".to_string(),
+            success: true,
+            duration_ms: 420,
+            created_at: "2026-12-27T12:00:00Z".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    record_dead_end(
+        &app_db,
+        &ResearchDeadEnd {
+            run_id: Some("run_grpc_1".to_string()),
+            topic: "RAG".to_string(),
+            query: "dead end query".to_string(),
+            reason: "no matches".to_string(),
+            source: "paper_discover".to_string(),
+            created_at: "2026-12-27T12:00:05Z".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let runs_resp = service
+        .list_research_runs(Request::new(ListResearchRunsRequest {
+            topic_filter: Some("rag".to_string()),
+            limit: Some(10),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(runs_resp.runs.len(), 1);
+    assert_eq!(runs_resp.runs[0].run_id, "run_grpc_1");
+    assert_eq!(runs_resp.dead_ends.len(), 1);
+}
+
+#[test]
+fn test_resolve_search_tools_with_literature_and_backwards_compat() {
+    use ai::config::ToolSearchProvider;
+
+    assert_eq!(
+        "all".parse::<ToolSearchProvider>().unwrap(),
+        ToolSearchProvider::Both
+    );
+
+    let cfg = AppConfig {
+        tool_search: Some("exa".to_string()),
+        exa_api_key: "exa-secret".to_string(),
+        ..Default::default()
+    };
+
+    // Explicit tool_search="literature" must NOT leak config.tool_search="exa"
+    let (use_exa, _, use_octen, _, use_lit) = cfg
+        .resolve_search_tools_with_literature(
+            Some("literature"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!use_exa);
+    assert!(!use_octen);
+    assert!(use_lit);
+
+    // Combined token enables both Exa and Literature
+    let (use_exa2, exa_k2, use_octen2, _, use_lit2) = cfg
+        .resolve_search_tools_with_literature(
+            Some("exa,literature"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(use_exa2);
+    assert_eq!(exa_k2.as_deref(), Some("exa-secret"));
+    assert!(!use_octen2);
+    assert!(use_lit2);
+
+    // Explicit enable_literature=Some(false) overrides token / config
+    let (_, _, _, _, use_lit3) = cfg
+        .resolve_search_tools_with_literature(
+            Some("exa,literature"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+    assert!(!use_lit3);
+}

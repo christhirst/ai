@@ -1,4 +1,5 @@
-use super::build_tool_http_client;
+use super::{build_tool_http_client, send_with_429_retry};
+use crate::agents::evidence::EvidenceLedger;
 use rig::tool::{PortableTool, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -224,13 +225,14 @@ async fn post_octen_json(
     payload: &Value,
 ) -> Result<Value, OctenToolError> {
     let url = format!("{base_url}{path}");
-    let resp = client
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("Content-Type", "application/json")
-        .json(payload)
-        .send()
-        .await?;
+    let resp = send_with_429_retry("Octen", 3, 5, || {
+        client
+            .post(&url)
+            .header("x-api-key", api_key)
+            .header("Content-Type", "application/json")
+            .json(payload)
+    })
+    .await?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -256,6 +258,7 @@ pub struct OctenSearchTool {
     client: reqwest::Client,
     api_key: String,
     base_url: String,
+    evidence_ledger: Option<EvidenceLedger>,
 }
 
 impl OctenSearchTool {
@@ -264,7 +267,13 @@ impl OctenSearchTool {
             client: build_tool_http_client("Octen"),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
+            evidence_ledger: None,
         }
+    }
+
+    pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
+        self.evidence_ledger = Some(ledger);
+        self
     }
 }
 
@@ -437,6 +446,13 @@ impl PortableTool for OctenSearchTool {
             "OctenSearchTool: search completed"
         );
 
+        if let Some(ref ledger) = self.evidence_ledger {
+            ledger.record_query(Self::NAME, &query, results.len());
+            for item in &results {
+                ledger.record_discovered_url(&item.url);
+            }
+        }
+
         Ok(OctenSearchOutput { query, results })
     }
 }
@@ -447,6 +463,7 @@ pub struct OctenExtractTool {
     client: reqwest::Client,
     api_key: String,
     base_url: String,
+    evidence_ledger: Option<EvidenceLedger>,
 }
 
 impl OctenExtractTool {
@@ -455,7 +472,13 @@ impl OctenExtractTool {
             client: build_tool_http_client("Octen"),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
+            evidence_ledger: None,
         }
+    }
+
+    pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
+        self.evidence_ledger = Some(ledger);
+        self
     }
 }
 
@@ -578,6 +601,12 @@ impl PortableTool for OctenExtractTool {
             duration_ms = duration_ms,
             "OctenExtractTool: extraction completed"
         );
+
+        if let Some(ref ledger) = self.evidence_ledger {
+            for item in &results {
+                ledger.record_read_url(&item.url);
+            }
+        }
 
         Ok(OctenExtractOutput { results })
     }

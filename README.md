@@ -574,6 +574,26 @@ kv_version = 2
 auto_renew = true
 # renew_increment = "1h"
 
+# OpenResearch-inspired research & orchestration settings
+[research]
+enable_literature = false            # Enable keyless scholarly tools (alphaXiv, OpenAlex, bioRxiv, PubMed)
+alphaxiv_api_url = "https://api.alphaxiv.org"
+alphaxiv_web_url = "https://www.alphaxiv.org"
+openalex_api_url = "https://api.openalex.org"
+# openalex_api_key = ""              # Optional: raises OpenAlex daily rate limits (env: OPENALEX_API_KEY / OpenBao)
+# openalex_mailto = "you@example.com" # Optional polite-pool email (env: OPENALEX_MAILTO)
+biorxiv_api_url = "https://api.biorxiv.org"
+pubmed_api_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+ncbi_email = "ai-agent@example.com"  # Recommended contact email for NCBI E-utilities (env: NCBI_EMAIL)
+ledger_enabled = false               # Opt-in SurrealDB persistence (`_research_runs`, `_research_dead_ends`)
+verify_citations = true              # Drop unobserved citation URLs when external search/literature tools ran
+fresh_eyes_review = false            # Run unbiased fresh-eyes Reviewer pass before finalizing ManagerAgent output
+# audit_provider = "qwen"            # Optional cross-provider override for Reviewer / FactChecker roles
+# audit_model = "qwen-plus"          # Optional model override for Reviewer / FactChecker roles
+max_spawn_output_bytes = 8192        # Inline byte budget per spawned output (full output via `read_spawn_output`)
+# default_timeout_secs = 300         # Optional default run-level timeout in seconds for ManagerAgent
+skills_enabled = true                # Load progressive-disclosure skills from SurrealDB (`_agent_skills`)
+
 [vault.keys]
 # gemini_api_key = ["gemini_api_key", "api_key"]
 # qwen_api_key = ["qwen_api_key", "dashscope_api_key", "qwen"]
@@ -638,6 +658,18 @@ auto_renew = true
 | `VAULT_KV_VERSION` / `OPENBAO_KV_VERSION` / `APP_VAULT_KV_VERSION` | KV secret engine version (`1` or `2`) | `2` |
 | `VAULT_AUTO_RENEW` / `OPENBAO_AUTO_RENEW` / `APP_VAULT_AUTO_RENEW` | Automatically renew OpenBao / Vault token lease | `true` |
 | `VAULT_RENEW_INCREMENT` / `OPENBAO_RENEW_INCREMENT` / `APP_VAULT_RENEW_INCREMENT` | Optional lease renewal increment | `1h` |
+| `RESEARCH_ENABLE_LITERATURE` / `ENABLE_LITERATURE` | Enable keyless scholarly literature tools (`paper_discover`, `paper_read`) | `true` / `false` |
+| `ALPHAXIV_API_URL` / `ALPHAXIV_WEB_URL` | Override alphaXiv API / web endpoints | `https://api.alphaxiv.org` |
+| `OPENALEX_API_URL` / `OPENALEX_API_KEY` / `OPENALEX_MAILTO` | OpenAlex endpoint, optional API key (raises rate limits), and polite-pool email | `https://api.openalex.org` |
+| `BIORXIV_API_URL` / `PUBMED_API_URL` / `NCBI_EMAIL` | bioRxiv / PubMed E-utilities endpoints and contact email | `ai-agent@example.com` |
+| `RESEARCH_LEDGER_ENABLED` / `LEDGER_ENABLED` | Opt-in persistent SurrealDB research ledger (`_research_runs`, `_research_dead_ends`) | `false` |
+| `RESEARCH_VERIFY_CITATIONS` / `VERIFY_CITATIONS` | Drop unobserved citation URLs when external search/literature tools ran | `true` |
+| `RESEARCH_FRESH_EYES_REVIEW` / `FRESH_EYES_REVIEW` | Run unbiased fresh-eyes `Reviewer` pass over raw evidence before finalizing | `false` |
+| `RESEARCH_AUDIT_PROVIDER` / `AUDIT_PROVIDER` | Optional cross-provider override for `Reviewer` and `FactChecker` roles | `qwen` |
+| `RESEARCH_AUDIT_MODEL` / `AUDIT_MODEL` | Optional model override for `Reviewer` and `FactChecker` roles | `qwen-plus` |
+| `RESEARCH_MAX_SPAWN_OUTPUT_BYTES` / `MAX_SPAWN_OUTPUT_BYTES` | Inline head+tail compaction byte budget per spawned sub-agent output | `8192` |
+| `RESEARCH_TIMEOUT_SECS` / `MANAGER_TIMEOUT_SECS` | Optional default run-level timeout (seconds) for `ManagerAgent` | `300` |
+| `RESEARCH_SKILLS_ENABLED` / `SKILLS_ENABLED` | Enable database-backed skills (`_agent_skills`) for `ManagerAgent` | `true` |
 
 > [!NOTE]
 > OpenBao / Vault authentication follows strict fail-fast rules:
@@ -667,6 +699,11 @@ Defined in [proto/table_populator.proto](proto/table_populator.proto):
 | `FactCheckEntries` | `FactCheckEntriesRequest` | `FactCheckEntriesResponse` | Audits existing database records against real-time web sources (native search or `tool_search`) and updates status. |
 | `FactCheckEntriesStream` | `FactCheckEntriesRequest` | `stream FactCheckResult` | Streams fact-checking results record-by-record as they are verified. |
 | `RunManagerAgent` | `RunManagerAgentRequest` | `RunManagerAgentResponse` | Runs the `ManagerAgent` orchestrator to delegate subtasks to built-in or custom role sub-agents (in parallel or sequentially) and optionally populate a SurrealDB table. |
+| `UploadSkill` | `UploadSkillRequest` | `UploadSkillResponse` | Uploads (inserts or replaces) a markdown `SKILL.md` playbook into SurrealDB (`_agent_skills`), auto-parsing optional YAML frontmatter (`name:`, `description:`). |
+| `ListSkills` | `ListSkillsRequest` | `ListSkillsResponse` | Lists agent skills stored in SurrealDB (`_agent_skills`), optionally filtered by `enabled_only` or `tag`. |
+| `GetSkill` | `GetSkillRequest` | `GetSkillResponse` | Retrieves a single stored agent skill by name. |
+| `DeleteSkill` | `DeleteSkillRequest` | `DeleteSkillResponse` | Deletes a stored agent skill by name. |
+| `ListResearchRuns` | `ListResearchRunsRequest` | `ListResearchRunsResponse` | Queries recent research runs and recorded dead ends from SurrealDB (`_research_runs`, `_research_dead_ends`). |
 | `GetTableInfo` | `GetTableInfoRequest` | `GetTableInfoResponse` | Returns table field definitions, raw schema JSON, and prompt provenance comment. |
 | `ListTables` | `ListTablesRequest` | `ListTablesResponse` | Lists all defined tables in the SurrealDB database. |
 | `ExecuteSurrealQl` | `ExecuteSurrealQlRequest` | `ExecuteSurrealQlResponse` | Runs an arbitrary SurrealQL query and returns formatted JSON results. |
@@ -681,8 +718,101 @@ Defined in [proto/table_populator.proto](proto/table_populator.proto):
 - **`AgentRoleSpec`**:
   - `role`, `description`, `system_preamble`, `provider`, `model`, `temperature`, `thinking_level`, `enable_grounding`, `allow_search_tools`, `max_turns`
 - **`RunManagerAgentResponse` & `SpawnedRoleRun`**:
-  - Response: `success`, `final_response`, `manager_model`, `repeated SpawnedRoleRun spawned_runs`, `total_duration_ms`, `message`, plus optional `table_name`, `records_count`, and `data_json` when `table_name` was specified.
+  - Response: `success`, `final_response`, `manager_model`, `repeated SpawnedRoleRun spawned_runs`, `total_duration_ms`, `message`, plus optional `table_name`, `records_count`, and `data_json` when `table_name` was specified, and research metadata (`verified_sources`, `unverified_sources`, `fresh_eyes_verdict`, `fresh_eyes_summary`, `ledger_run_id`).
   - Per-spawn trace (`SpawnedRoleRun`): `spawn_id`, `role`, `task`, `output`, `model_used`, `provider`, `duration_ms`, `success`, and optional `error`.
+
+### Research & Orchestration Features (OpenResearch-Inspired)
+
+All 8 capabilities are built into the shared runtime and `ManagerAgent`:
+
+1. **Keyless Scientific Literature Tools** (`--literature` / `enable_literature = true` / `tool_search = "literature"` or `"exa,literature"`):
+   - Exposes `paper_discover` (concurrent fan-out across **alphaXiv** keyword + embedding search with automatic **acronym-split** queries, **OpenAlex**, **bioRxiv**, and **PubMed** E-utilities with `quick-xml` parsing, date windows, ranking priorities, and cross-source deduplication) and `paper_read` (alphaXiv overview markdown with automatic full-text fallback, GitHub repo resolution, bioRxiv details, OpenAlex work lookup, and PubMed `efetch`).
+   - Requires **no API keys** (optional `OPENALEX_API_KEY` / `OPENALEX_MAILTO` / `NCBI_EMAIL` raise rate limits).
+2. **`EvidenceLedger` Citation Verification** (`verify_citations = true` by default; disable with `--no-verify-citations`):
+   - Canonicalizes and tracks every URL/paper ID returned by `exa_*`, `octen_*`, and `paper_*` calls.
+   - When external search/literature tools ran, **filters out unobserved URLs** from `FactCheckOutcome.sources` (reported in `unverified_sources`) and extracted record `url`/`source_url`/`sources` fields, while leaving native-grounding-only runs untouched.
+3. **Unbiased "Fresh-Eyes" Reviewer & Cross-Provider Auditing** (`--fresh-eyes`, `--audit-provider`, `--audit-model`):
+   - Passes **only** the original objective, raw sub-agent outputs, and observed tool URLs (hiding the manager's own narrative summary) to `Reviewer` (`accept | refine | pivot`), triggering one targeted follow-up pass if defects are found.
+   - Routes `Reviewer` and `FactChecker` roles to an independent provider/model when `audit_provider` / `audit_model` is configured.
+4. **Opt-In Persistent SurrealDB Research Ledger** (`--enable-ledger` / `[research] ledger_enabled = true`):
+   - Lazily stores completed runs in `_research_runs` and ruled-out queries in `_research_dead_ends`.
+   - Exposes `query_research_ledger` and `record_research_dead_end` to `ManagerAgent`, and `ListResearchRuns` via gRPC (`grpc_client --list-research-runs`).
+5. **Phase-Aware Budget Nudging & Duplicate-Task Warnings**:
+   - Every `list_available_roles`, `spawn_role_agent`, and `spawn_role_agents_parallel` response reports the current phase (`explore` → `converge` → `finalize`) and flags repeated `(role, task)` dispatches.
+6. **UTF-8-Safe Head+Tail Output Compaction & `read_spawn_output`**:
+   - Keeps full uncompacted sub-agent outputs in `SpawnCoordinator` (and `RunManagerAgentResponse.spawned_runs`) while returning head+tail compacted excerpts capped at `max_spawn_output_bytes` (default `8192`) to the manager LLM. The manager can page through any full output on demand via `read_spawn_output(spawn_id, offset, max_bytes)`.
+7. **Shared HTTP `429` + `Retry-After` Backoff & Run-Level Timeouts**:
+   - Exa, Octen, and Literature HTTP clients automatically retry `429 Too Many Requests` honoring `Retry-After` (seconds or RFC-2822 HTTP-date) with bounded jitter.
+   - `timeout_secs` (`--timeout-secs` / `default_timeout_secs`) enforces a hard run deadline returning gRPC `DEADLINE_EXCEEDED`.
+8. **Database-Backed Progressive-Disclosure Skills** (`_agent_skills`):
+   - Read live from SurrealDB via `list_skills` / `read_skill` (or preloaded via `--skill <name>` / `RunManagerAgentRequest.skills`) and managed via `UploadSkill`, `ListSkills`, `GetSkill`, and `DeleteSkill` gRPC RPCs.
+
+### Agent Skills (Database-Backed) — Where to Download & How to Upload
+
+Skills are stored as markdown documents in SurrealDB (`_agent_skills`). `UploadSkill` automatically parses standard `SKILL.md` YAML frontmatter (`name:` and `description:`), so you can download and upload skills directly without editing them.
+
+#### Where to Download Ready-Made Skills
+
+- **alphaXiv / OpenResearch Shipped Skills** (recommended for research workflows):
+  Browse all skills at: <https://github.com/alphaXiv/OpenResearch/tree/main/shipped-prompts/skills>
+  - `orx-lit-review` — structured literature retrieval, ranking, citation rules, and reading strategy
+  - `orx-reports` — evidence-grounded research reporting
+  - `orx-swarm` — multi-agent parallel research planning and role assignment
+  - `orx-swarm-director` — phase-aware orchestration, dead-end pruning, and convergence discipline
+  - `orx-experiment-runs` — fresh-eyes progress review rubric (`references/review.md`)
+- **Agent Skills Directory / Community `SKILL.md` Format**:
+  Browse the open `SKILL.md` specification and community playbooks at: <https://agentskills.io>
+
+#### Download & Upload with `grpc_client`
+
+```bash
+# 1. Download skills from alphaXiv/OpenResearch
+mkdir -p ./downloaded-skills
+curl -fsSL https://raw.githubusercontent.com/alphaXiv/OpenResearch/main/shipped-prompts/skills/orx-lit-review/SKILL.md \
+  -o ./downloaded-skills/orx-lit-review.md
+curl -fsSL https://raw.githubusercontent.com/alphaXiv/OpenResearch/main/shipped-prompts/skills/orx-reports/SKILL.md \
+  -o ./downloaded-skills/orx-reports.md
+curl -fsSL https://raw.githubusercontent.com/alphaXiv/OpenResearch/main/shipped-prompts/skills/orx-swarm-director/SKILL.md \
+  -o ./downloaded-skills/orx-swarm-director.md
+
+# 2. Upload them to SurrealDB via gRPC (YAML frontmatter `name` & `description` are auto-parsed)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --upload-skill ./downloaded-skills/orx-lit-review.md \
+  --skill-tag research --skill-tag literature \
+  --skill-source-url "https://github.com/alphaXiv/OpenResearch/blob/main/shipped-prompts/skills/orx-lit-review/SKILL.md"
+
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --upload-skill ./downloaded-skills/orx-reports.md --skill-tag reporting
+
+# 3. Inspect, read, or delete stored skills
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --list-skills
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --get-skill orx-lit-review
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --delete-skill orx-reports
+
+# 4. Run ManagerAgent with keyless literature tools, DB skills, fresh-eyes review, and ledger persistence
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --manager --literature --enable-ledger --fresh-eyes \
+  --audit-provider qwen --audit-model qwen-plus \
+  --timeout-secs 300 --skill orx-lit-review \
+  --prompt "Survey recent test-time compute scaling papers from 2024-2026 and summarize key trade-offs with citations."
+
+# 5. Inspect recorded research runs & dead ends
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --list-research-runs
+```
+
+#### Upload with `grpcurl`
+
+```bash
+SKILL_JSON=$(python3 -c '
+import json
+with open("./downloaded-skills/orx-lit-review.md") as f:
+    print(json.dumps({"content": f.read(), "tags": ["research", "literature"]}))
+')
+grpcurl -plaintext \
+  -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64 -w0)" \
+  -d "$SKILL_JSON" \
+  127.0.0.1:50051 table_populator.TablePopulatorService/UploadSkill
+```
 
 ### External Search & Key Request Fields
 

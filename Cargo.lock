@@ -82,6 +82,7 @@ dependencies = [
  "jsonwebtoken",
  "prost",
  "protoc-bin-vendored",
+ "quick-xml",
  "regex",
  "reqwest 0.12.28",
  "rig",
@@ -103,6 +104,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "urlencoding",
  "vaultrs",
 ]
 

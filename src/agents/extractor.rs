@@ -1,10 +1,11 @@
 use crate::agents::error::AgentError;
+use crate::agents::evidence::EvidenceLedger;
 use crate::agents::runtime::{
     AgentRunOptions, ExhaustedModelTracker, execute_agent_prompt_with_fallbacks,
     parse_json_response,
 };
 use crate::agents::schema::build_schema_prompt_section;
-use crate::agents::tools::{SearchToolsSelection, build_search_tool_instructions};
+use crate::agents::tools::{SearchToolsSelection, build_search_tool_instructions_with_literature};
 use crate::config::AppConfig;
 use crate::grpc::file_attachment::DocumentAttachment;
 
@@ -35,9 +36,10 @@ impl<'a> TableExtractorAgent<'a> {
             .or(self.config.preamble.as_deref())
             .unwrap_or("You are a helpful structured data extraction assistant.");
 
-        let tool_instructions = build_search_tool_instructions(
+        let tool_instructions = build_search_tool_instructions_with_literature(
             options.search_tools.enable_exa,
             options.search_tools.enable_octen,
+            options.search_tools.enable_literature,
             false,
         );
 
@@ -57,11 +59,43 @@ impl<'a> TableExtractorAgent<'a> {
             5. If no records or incidents are found matching the criteria for the specified timeframe, return an empty JSON array: `[]`. Do NOT return empty text or any conversational explanation."
         );
 
-        let outcome =
-            execute_agent_prompt_with_fallbacks(self.config, &system_instructions, prompt, options)
-                .await?;
+        let has_external_tools = options.search_tools.enable_exa
+            || options.search_tools.enable_octen
+            || options.search_tools.enable_literature;
+        let ledger = options.evidence_ledger.clone().or_else(|| {
+            if has_external_tools && options.verify_citations {
+                Some(EvidenceLedger::new())
+            } else {
+                None
+            }
+        });
+        let mut effective_options = options.clone();
+        if let Some(ref l) = ledger {
+            effective_options.evidence_ledger = Some(l.clone());
+        }
 
-        let parsed_records = parse_json_response(&outcome.raw_response)?;
+        let outcome = execute_agent_prompt_with_fallbacks(
+            self.config,
+            &system_instructions,
+            prompt,
+            &effective_options,
+        )
+        .await?;
+
+        let mut parsed_records = parse_json_response(&outcome.raw_response)?;
+        if options.verify_citations
+            && let Some(ref l) = ledger
+        {
+            let audit = l.verify_extracted_records(&mut parsed_records);
+            if !audit.dropped_urls.is_empty() {
+                tracing::warn!(
+                    table = %table_name,
+                    dropped_count = audit.dropped_urls.len(),
+                    dropped_urls = ?audit.dropped_urls,
+                    "PopulateTable-Agent: filtered unobserved citation URLs from extracted records"
+                );
+            }
+        }
 
         tracing::info!(
             provider = %outcome.provider,
@@ -148,6 +182,7 @@ pub async fn extract_table_data_with_exa(
             exa_api_key: exa_api_key_override.map(ToString::to_string),
             enable_octen: false,
             octen_api_key: None,
+            enable_literature: false,
         },
     )
     .await
@@ -225,6 +260,8 @@ pub async fn extract_table_data_with_search_tools_and_fallback(
         fallback_models: fallback_models.to_vec(),
         exhausted_models: tracker.clone(),
         max_turns: None,
+        evidence_ledger: None,
+        verify_citations: config.research.verify_citations,
     };
 
     let result = TableExtractorAgent::new(config)

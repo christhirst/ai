@@ -1,4 +1,5 @@
-use super::build_tool_http_client;
+use super::{build_tool_http_client, send_with_429_retry};
+use crate::agents::evidence::EvidenceLedger;
 use rig::tool::{PortableTool, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -144,13 +145,14 @@ async fn post_exa_json(
     payload: &serde_json::Value,
 ) -> Result<RawExaResponse, ExaToolError> {
     let endpoint = format!("{base_url}{path}");
-    let resp = client
-        .post(&endpoint)
-        .header("x-api-key", api_key)
-        .header("Content-Type", "application/json")
-        .json(payload)
-        .send()
-        .await?;
+    let resp = send_with_429_retry("Exa", 3, 5, || {
+        client
+            .post(&endpoint)
+            .header("x-api-key", api_key)
+            .header("Content-Type", "application/json")
+            .json(payload)
+    })
+    .await?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -170,6 +172,7 @@ pub struct ExaSearchTool {
     client: reqwest::Client,
     api_key: String,
     base_url: String,
+    evidence_ledger: Option<EvidenceLedger>,
 }
 
 impl ExaSearchTool {
@@ -178,7 +181,13 @@ impl ExaSearchTool {
             client: build_tool_http_client("Exa"),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_exa_base_url(base_url),
+            evidence_ledger: None,
         }
+    }
+
+    pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
+        self.evidence_ledger = Some(ledger);
+        self
     }
 }
 
@@ -344,6 +353,13 @@ impl PortableTool for ExaSearchTool {
             "ExaSearchTool: search completed"
         );
 
+        if let Some(ref ledger) = self.evidence_ledger {
+            ledger.record_query(Self::NAME, &query, parsed.results.len());
+            for item in &parsed.results {
+                ledger.record_discovered_url(&item.url);
+            }
+        }
+
         Ok(ExaSearchOutput {
             query,
             results: parsed.results,
@@ -357,6 +373,7 @@ pub struct ExaContentsTool {
     client: reqwest::Client,
     api_key: String,
     base_url: String,
+    evidence_ledger: Option<EvidenceLedger>,
 }
 
 impl ExaContentsTool {
@@ -365,7 +382,13 @@ impl ExaContentsTool {
             client: build_tool_http_client("Exa"),
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_exa_base_url(base_url),
+            evidence_ledger: None,
         }
+    }
+
+    pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
+        self.evidence_ledger = Some(ledger);
+        self
     }
 }
 
@@ -458,6 +481,12 @@ impl PortableTool for ExaContentsTool {
             duration_ms = duration_ms,
             "ExaContentsTool: content retrieval completed"
         );
+
+        if let Some(ref ledger) = self.evidence_ledger {
+            for item in &parsed.results {
+                ledger.record_read_url(&item.url);
+            }
+        }
 
         Ok(ExaContentsOutput {
             results: parsed.results,

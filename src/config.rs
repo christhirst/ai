@@ -117,6 +117,104 @@ impl std::str::FromStr for ToolSearchProvider {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ResearchConfig {
+    #[serde(default)]
+    pub enable_literature: bool,
+    #[serde(default = "default_alphaxiv_api_url")]
+    pub alphaxiv_api_url: String,
+    #[serde(default = "default_alphaxiv_web_url")]
+    pub alphaxiv_web_url: String,
+    #[serde(default = "default_openalex_api_url")]
+    pub openalex_api_url: String,
+    #[serde(default)]
+    pub openalex_api_key: Option<String>,
+    #[serde(default)]
+    pub openalex_mailto: Option<String>,
+    #[serde(default = "default_biorxiv_api_url")]
+    pub biorxiv_api_url: String,
+    #[serde(default = "default_pubmed_api_url")]
+    pub pubmed_api_url: String,
+    #[serde(default = "default_ncbi_email")]
+    pub ncbi_email: String,
+    #[serde(default)]
+    pub ledger_enabled: bool,
+    #[serde(default = "default_verify_citations")]
+    pub verify_citations: bool,
+    #[serde(default)]
+    pub fresh_eyes_review: bool,
+    #[serde(default)]
+    pub audit_provider: Option<String>,
+    #[serde(default)]
+    pub audit_model: Option<String>,
+    #[serde(default = "default_max_spawn_output_bytes")]
+    pub max_spawn_output_bytes: usize,
+    #[serde(default)]
+    pub default_timeout_secs: Option<u64>,
+    #[serde(default = "default_skills_enabled")]
+    pub skills_enabled: bool,
+}
+
+impl Default for ResearchConfig {
+    fn default() -> Self {
+        Self {
+            enable_literature: false,
+            alphaxiv_api_url: default_alphaxiv_api_url(),
+            alphaxiv_web_url: default_alphaxiv_web_url(),
+            openalex_api_url: default_openalex_api_url(),
+            openalex_api_key: None,
+            openalex_mailto: None,
+            biorxiv_api_url: default_biorxiv_api_url(),
+            pubmed_api_url: default_pubmed_api_url(),
+            ncbi_email: default_ncbi_email(),
+            ledger_enabled: false,
+            verify_citations: default_verify_citations(),
+            fresh_eyes_review: false,
+            audit_provider: None,
+            audit_model: None,
+            max_spawn_output_bytes: default_max_spawn_output_bytes(),
+            default_timeout_secs: None,
+            skills_enabled: default_skills_enabled(),
+        }
+    }
+}
+
+pub fn default_alphaxiv_api_url() -> String {
+    "https://api.alphaxiv.org".to_string()
+}
+
+pub fn default_alphaxiv_web_url() -> String {
+    "https://www.alphaxiv.org".to_string()
+}
+
+pub fn default_openalex_api_url() -> String {
+    "https://api.openalex.org".to_string()
+}
+
+pub fn default_biorxiv_api_url() -> String {
+    "https://api.biorxiv.org".to_string()
+}
+
+pub fn default_pubmed_api_url() -> String {
+    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils".to_string()
+}
+
+pub fn default_ncbi_email() -> String {
+    "ai-agent@example.com".to_string()
+}
+
+pub fn default_verify_citations() -> bool {
+    true
+}
+
+pub fn default_max_spawn_output_bytes() -> usize {
+    8192
+}
+
+pub fn default_skills_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PromptConfig {
     #[serde(default = "default_prompt_query")]
@@ -672,6 +770,8 @@ pub struct AppConfig {
     pub vault: VaultConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub research: ResearchConfig,
 }
 
 pub fn default_qwen_base_url() -> String {
@@ -732,6 +832,7 @@ impl Default for AppConfig {
             vault: VaultConfig::default(),
             s3: HashMap::new(),
             mcp: McpConfig::default(),
+            research: ResearchConfig::default(),
         }
     }
 }
@@ -1069,6 +1170,84 @@ impl AppConfig {
         };
 
         Ok((use_exa, resolved_exa_key, use_octen, resolved_octen_key))
+    }
+
+    /// Resolves whether Exa, Octen, and/or keyless scientific literature tools should be enabled.
+    /// Keeps [`ToolSearchProvider`] parsing strictly backwards-compatible while also accepting
+    /// comma/plus-delimited tokens containing `"literature"` / `"papers"` (e.g. `"exa,literature"`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn resolve_search_tools_with_literature(
+        &self,
+        tool_search_override: Option<&str>,
+        tool_search_api_key_override: Option<&str>,
+        enable_exa: Option<bool>,
+        exa_api_key_override: Option<&str>,
+        enable_octen: Option<bool>,
+        octen_api_key_override: Option<&str>,
+        enable_literature: Option<bool>,
+    ) -> Result<(bool, Option<String>, bool, Option<String>, bool), String> {
+        let clean_opt = |opt: Option<&str>| -> Option<String> {
+            opt.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+
+        let mut lit_from_token = false;
+        let filtered_ts: Option<String> = if let Some(raw) = clean_opt(tool_search_override) {
+            let parts: Vec<String> = raw
+                .split([',', '+'])
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect();
+            let mut non_lit = Vec::new();
+            for part in parts {
+                if matches!(part.as_str(), "literature" | "papers" | "scholar") {
+                    lit_from_token = true;
+                } else {
+                    non_lit.push(part);
+                }
+            }
+            if non_lit.is_empty() {
+                Some("none".to_string())
+            } else {
+                Some(non_lit.join(","))
+            }
+        } else if let Some(cfg_ts) = clean_opt(self.tool_search.as_deref()) {
+            let parts: Vec<String> = cfg_ts
+                .split([',', '+'])
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect();
+            let mut non_lit = Vec::new();
+            for part in parts {
+                if matches!(part.as_str(), "literature" | "papers" | "scholar") {
+                    lit_from_token = true;
+                } else {
+                    non_lit.push(part);
+                }
+            }
+            if non_lit.is_empty() {
+                Some("none".to_string())
+            } else {
+                Some(non_lit.join(","))
+            }
+        } else {
+            None
+        };
+
+        let (use_exa, exa_key, use_octen, octen_key) = self.resolve_search_tools(
+            filtered_ts.as_deref(),
+            tool_search_api_key_override,
+            enable_exa,
+            exa_api_key_override,
+            enable_octen,
+            octen_api_key_override,
+        )?;
+
+        let use_literature =
+            enable_literature.unwrap_or(self.research.enable_literature || lit_from_token);
+
+        Ok((use_exa, exa_key, use_octen, octen_key, use_literature))
     }
 
     pub fn load_from_config() -> Result<Self, ConfigError> {
@@ -1502,6 +1681,81 @@ impl AppConfig {
             config.vault.renew_increment = Some(inc);
         }
 
+        // OpenResearch-inspired [research] environment variable overrides
+        if let Some(v) = first_raw_env(&[
+            "RESEARCH_ENABLE_LITERATURE",
+            "ENABLE_LITERATURE",
+            "APP_RESEARCH_ENABLE_LITERATURE",
+        ]) {
+            config.research.enable_literature = parse_bool_flag(&v);
+        }
+        if let Some(v) = first_trimmed_env(&["ALPHAXIV_API_URL", "APP_ALPHAXIV_API_URL"]) {
+            config.research.alphaxiv_api_url = v;
+        }
+        if let Some(v) = first_trimmed_env(&["ALPHAXIV_WEB_URL", "APP_ALPHAXIV_WEB_URL"]) {
+            config.research.alphaxiv_web_url = v;
+        }
+        if let Some(v) = first_trimmed_env(&["OPENALEX_API_URL", "APP_OPENALEX_API_URL"]) {
+            config.research.openalex_api_url = v;
+        }
+        if let Some(v) = first_trimmed_env(&["OPENALEX_API_KEY", "APP_OPENALEX_API_KEY"]) {
+            config.research.openalex_api_key = Some(v);
+        }
+        if let Some(v) = first_trimmed_env(&["OPENALEX_MAILTO", "APP_OPENALEX_MAILTO"]) {
+            config.research.openalex_mailto = Some(v);
+        }
+        if let Some(v) = first_trimmed_env(&["BIORXIV_API_URL", "APP_BIORXIV_API_URL"]) {
+            config.research.biorxiv_api_url = v;
+        }
+        if let Some(v) = first_trimmed_env(&["PUBMED_API_URL", "APP_PUBMED_API_URL"]) {
+            config.research.pubmed_api_url = v;
+        }
+        if let Some(v) = first_trimmed_env(&["NCBI_EMAIL", "APP_NCBI_EMAIL"]) {
+            config.research.ncbi_email = v;
+        }
+        if let Some(v) = first_raw_env(&[
+            "RESEARCH_LEDGER_ENABLED",
+            "LEDGER_ENABLED",
+            "APP_RESEARCH_LEDGER_ENABLED",
+        ]) {
+            config.research.ledger_enabled = parse_bool_flag(&v);
+        }
+        if let Some(v) = first_raw_env(&[
+            "RESEARCH_VERIFY_CITATIONS",
+            "VERIFY_CITATIONS",
+            "APP_RESEARCH_VERIFY_CITATIONS",
+        ]) {
+            config.research.verify_citations = parse_bool_flag(&v);
+        }
+        if let Some(v) = first_raw_env(&[
+            "RESEARCH_FRESH_EYES_REVIEW",
+            "FRESH_EYES_REVIEW",
+            "APP_RESEARCH_FRESH_EYES_REVIEW",
+        ]) {
+            config.research.fresh_eyes_review = parse_bool_flag(&v);
+        }
+        if let Some(v) = first_trimmed_env(&["RESEARCH_AUDIT_PROVIDER", "AUDIT_PROVIDER"]) {
+            config.research.audit_provider = Some(v);
+        }
+        if let Some(v) = first_trimmed_env(&["RESEARCH_AUDIT_MODEL", "AUDIT_MODEL"]) {
+            config.research.audit_model = Some(v);
+        }
+        if let Some(v) =
+            first_raw_env(&["RESEARCH_MAX_SPAWN_OUTPUT_BYTES", "MAX_SPAWN_OUTPUT_BYTES"])
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            config.research.max_spawn_output_bytes = parsed;
+        }
+        if let Some(v) = first_raw_env(&["RESEARCH_TIMEOUT_SECS", "MANAGER_TIMEOUT_SECS"])
+            && let Ok(parsed) = v.trim().parse::<u64>()
+            && parsed > 0
+        {
+            config.research.default_timeout_secs = Some(parsed);
+        }
+        if let Some(v) = first_raw_env(&["RESEARCH_SKILLS_ENABLED", "SKILLS_ENABLED"]) {
+            config.research.skills_enabled = parse_bool_flag(&v);
+        }
+
         // Standard AWS / S3 environment variables populating or overriding s3["default"]
         if let Some(endpoint) = first_trimmed_env(&[
             "AWS_ENDPOINT_URL",
@@ -1724,6 +1978,10 @@ impl AppConfig {
 
         if let Some(key) = extract_str(&self.vault.keys.octen_api_key) {
             self.octen_api_key = key.trim().to_string();
+            count += 1;
+        }
+        if let Some(key) = extract_str(&self.vault.keys.openalex_api_key) {
+            self.research.openalex_api_key = Some(key.trim().to_string());
             count += 1;
         }
         if let Some(octen_val) = secret_map.get("octen").and_then(|v| v.as_object()) {

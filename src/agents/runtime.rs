@@ -1,7 +1,8 @@
 use crate::agents::error::AgentError;
+use crate::agents::evidence::EvidenceLedger;
 use crate::agents::tools::{
     ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, build_agent_with_tools,
-    resolve_search_tool_instances,
+    resolve_search_tool_instances_with_ledger,
 };
 use crate::config::{AppConfig, ModelProvider};
 use crate::grpc::file_attachment::DocumentAttachment;
@@ -57,7 +58,7 @@ impl ExhaustedModelTracker {
 }
 
 /// Unified options controlling provider selection, model overrides, tools, attachments, and fallbacks.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgentRunOptions {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -72,6 +73,30 @@ pub struct AgentRunOptions {
     pub fallback_models: Vec<String>,
     pub exhausted_models: Option<ExhaustedModelTracker>,
     pub max_turns: Option<usize>,
+    pub evidence_ledger: Option<EvidenceLedger>,
+    pub verify_citations: bool,
+}
+
+impl Default for AgentRunOptions {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            temperature: None,
+            preamble: None,
+            enable_grounding: false,
+            thinking_level: None,
+            base_url: None,
+            attachments: Vec::new(),
+            search_tools: SearchToolsSelection::default(),
+            mcp_tools: ResolvedMcpTools::empty(),
+            fallback_models: Vec::new(),
+            exhausted_models: None,
+            max_turns: None,
+            evidence_ledger: None,
+            verify_citations: true,
+        }
+    }
 }
 
 impl AgentRunOptions {
@@ -155,6 +180,18 @@ impl AgentRunOptions {
     /// Overrides the maximum tool-calling turns for Rig's agent loop.
     pub fn with_max_turns(mut self, max_turns: usize) -> Self {
         self.max_turns = Some(max_turns);
+        self
+    }
+
+    /// Attaches a shared [`EvidenceLedger`] across tool calls and sub-agents.
+    pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
+        self.evidence_ledger = Some(ledger);
+        self
+    }
+
+    /// Enables or disables deterministic citation URL verification against the evidence ledger.
+    pub fn with_verify_citations(mut self, verify_citations: bool) -> Self {
+        self.verify_citations = verify_citations;
         self
     }
 }
@@ -868,7 +905,11 @@ pub async fn execute_agent_prompt(
         options.provider.as_deref(),
         options.model.as_deref(),
     )?;
-    let search_tools = resolve_search_tool_instances(config, &options.search_tools)?;
+    let search_tools = resolve_search_tool_instances_with_ledger(
+        config,
+        &options.search_tools,
+        options.evidence_ledger.clone(),
+    )?;
     let effective_prompt =
         build_effective_prompt_with_text_attachments(prompt, &options.attachments);
 
@@ -898,7 +939,11 @@ pub async fn execute_agent_prompt_with_fallbacks(
     )?;
     let candidate_models =
         config.resolve_model_chain(provider, &primary_model, &options.fallback_models);
-    let search_tools = resolve_search_tool_instances(config, &options.search_tools)?;
+    let search_tools = resolve_search_tool_instances_with_ledger(
+        config,
+        &options.search_tools,
+        options.evidence_ledger.clone(),
+    )?;
     let effective_prompt =
         build_effective_prompt_with_text_attachments(prompt, &options.attachments);
 
@@ -994,7 +1039,11 @@ where
         options.provider.as_deref(),
         options.model.as_deref(),
     )?;
-    let search_tools = resolve_search_tool_instances(config, &options.search_tools)?;
+    let search_tools = resolve_search_tool_instances_with_ledger(
+        config,
+        &options.search_tools,
+        options.evidence_ledger.clone(),
+    )?;
     let effective_prompt =
         build_effective_prompt_with_text_attachments(prompt, &options.attachments);
 
@@ -1100,6 +1149,7 @@ mod tests {
                 exa_api_key: Some("k".to_string()),
                 enable_octen: false,
                 octen_api_key: None,
+                enable_literature: true,
             })
             .with_fallback_models(vec!["qwen3.5-flash".to_string()])
             .with_exhausted_models(tracker)

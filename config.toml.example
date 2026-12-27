@@ -219,4 +219,33 @@ kv_version = 2
 # grpc_oauth_secret = ["outh-secret", "oauth-secret", "AI_GRPC_OAUTH_SECRET"]
 # solid_api_mcp_password = ["solid_api_mcp_password", "mcp_password"]
 # solid_api_mcp_bearer_token = ["solid_api_mcp_bearer_token", "mcp_bearer_token"]
+# openalex_api_key = ["openalex_api_key", "OPENALEX_API_KEY", "openalex_key"]
+
+# OpenResearch-inspired research & orchestration settings
+[research]
+# Enable keyless scientific literature tools (`paper_discover`, `paper_read` via alphaXiv, OpenAlex, bioRxiv, PubMed)
+# enable_literature = false
+# alphaxiv_api_url = "https://api.alphaxiv.org"
+# alphaxiv_web_url = "https://www.alphaxiv.org"
+# openalex_api_url = "https://api.openalex.org"
+# openalex_api_key = "OPTIONAL_OPENALEX_KEY" # Optional: raises OpenAlex daily rate limits (env: OPENALEX_API_KEY or OpenBao)
+# openalex_mailto = "research@example.com"   # Optional: polite pool contact email (env: OPENALEX_MAILTO)
+# biorxiv_api_url = "https://api.biorxiv.org"
+# pubmed_api_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+# ncbi_email = "research@example.com"        # Recommended contact email for NCBI E-utilities (env: NCBI_EMAIL)
+# Opt-in persistent SurrealDB research ledger (`_research_runs` and `_research_dead_ends`)
+# ledger_enabled = false
+# Filter/drop unobserved citation URLs when external search/literature tools ran (native-grounding runs are untouched)
+# verify_citations = true
+# Run an unbiased fresh-eyes Reviewer pass over raw evidence before finalizing ManagerAgent output
+# fresh_eyes_review = false
+# Optional cross-provider audit routing for Reviewer and FactChecker roles (e.g. "qwen", "gemini", "local1")
+# audit_provider = "qwen"
+# audit_model = "qwen-plus"
+# Maximum bytes returned inline per spawned sub-agent output (full output readable on demand via `read_spawn_output`)
+# max_spawn_output_bytes = 8192
+# Optional default run-level timeout in seconds for ManagerAgent
+# default_timeout_secs = 300
+# Enable progressive-disclosure skills stored in SurrealDB (`_agent_skills`)
+# skills_enabled = true
 

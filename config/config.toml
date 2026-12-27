@@ -156,3 +156,18 @@ qwen_base_url = ["qwen_base_url", "qwen_url", "dashscope_base_url", "dashscope_u
 # local1_base_url = ["local1_base_url", "local1_url"]
 # local2_api_key = ["local2_api_key", "local2_key"]
 # local2_base_url = ["local2_base_url", "local2_url"]
+# openalex_api_key = ["openalex_api_key", "OPENALEX_API_KEY", "openalex_key"]
+
+# OpenResearch-inspired research & orchestration settings (all optional)
+# [research]
+# enable_literature = false
+# ledger_enabled = false
+# verify_citations = true
+# fresh_eyes_review = false
+# audit_provider = "qwen"
+# audit_model = "qwen-plus"
+# max_spawn_output_bytes = 8192
+# default_timeout_secs = 300
+# skills_enabled = true
+# openalex_mailto = "you@example.com"
+# ncbi_email = "you@example.com"
