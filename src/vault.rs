@@ -184,6 +184,18 @@ pub struct VaultKeysConfig {
         deserialize_with = "deserialize_string_or_vec"
     )]
     pub ai_grpc_oauth_secret: Vec<String>,
+    #[serde(
+        default = "default_solid_api_mcp_password_keys",
+        alias = "mcp_password",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub solid_api_mcp_password: Vec<String>,
+    #[serde(
+        default = "default_solid_api_mcp_bearer_token_keys",
+        alias = "mcp_bearer_token",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub solid_api_mcp_bearer_token: Vec<String>,
 }
 
 impl Default for VaultKeysConfig {
@@ -203,6 +215,8 @@ impl Default for VaultKeysConfig {
             ai_grpc_admin_password: default_grpc_admin_password_keys(),
             ai_grpc_oauth_client_id: default_grpc_oauth_client_id_keys(),
             ai_grpc_oauth_secret: default_grpc_oauth_secret_keys(),
+            solid_api_mcp_password: default_solid_api_mcp_password_keys(),
+            solid_api_mcp_bearer_token: default_solid_api_mcp_bearer_token_keys(),
         }
     }
 }
@@ -336,6 +350,22 @@ pub fn default_grpc_oauth_secret_keys() -> Vec<String> {
         "AI_GRPC_OAUTH_SECRET".to_string(),
         "oauth_jwt_secret".to_string(),
         "jwt_secret".to_string(),
+    ]
+}
+
+pub fn default_solid_api_mcp_password_keys() -> Vec<String> {
+    vec![
+        "solid_api_mcp_password".to_string(),
+        "SOLID_API_MCP_PASSWORD".to_string(),
+        "mcp_password".to_string(),
+    ]
+}
+
+pub fn default_solid_api_mcp_bearer_token_keys() -> Vec<String> {
+    vec![
+        "solid_api_mcp_bearer_token".to_string(),
+        "SOLID_API_MCP_BEARER_TOKEN".to_string(),
+        "mcp_bearer_token".to_string(),
     ]
 }
 

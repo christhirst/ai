@@ -1,9 +1,15 @@
 pub mod exa;
+pub mod mcp;
 pub mod octen;
 
 pub use exa::{
     ExaContentsArgs, ExaContentsOutput, ExaContentsTool, ExaResultItem, ExaSearchArgs,
     ExaSearchOutput, ExaSearchTool, ExaToolError, normalize_exa_date,
+};
+pub use mcp::{
+    McpSelection, McpToolDef, McpToolError, McpTransportClient, ResolvedMcpTool, ResolvedMcpTools,
+    StdioMcpClient, StreamableHttpMcpClient, build_mcp_tool_instructions, connect_mcp_server,
+    resolve_mcp_tools,
 };
 pub use octen::{
     OctenExtractArgs, OctenExtractOutput, OctenExtractTool, OctenResultItem, OctenSearchArgs,
@@ -140,24 +146,67 @@ pub fn build_search_tool_instructions(
 /// Attaches resolved search tools and configurable `default_max_turns` (defaulting to 10 when tools are attached)
 /// to a Rig `AgentBuilder` and builds the final `Agent`.
 pub fn build_agent_with_search_tools<M>(
-    mut builder: rig::agent::AgentBuilder<M>,
+    builder: rig::agent::AgentBuilder<M>,
     tools: ResolvedSearchTools,
     max_turns: Option<usize>,
 ) -> rig::agent::Agent<M>
 where
     M: rig::completion::CompletionModel + 'static,
 {
-    if tools.has_any() {
+    build_agent_with_tools(builder, tools, ResolvedMcpTools::empty(), max_turns)
+}
+
+/// Attaches any combination of resolved external search tools (Exa/Octen) and dynamic MCP tools
+/// to a Rig `AgentBuilder`, configuring `default_max_turns` (defaulting to 10 when tools are attached).
+pub fn build_agent_with_tools<M>(
+    mut builder: rig::agent::AgentBuilder<M>,
+    search_tools: ResolvedSearchTools,
+    mcp_tools: ResolvedMcpTools,
+    max_turns: Option<usize>,
+) -> rig::agent::Agent<M>
+where
+    M: rig::completion::CompletionModel + 'static,
+{
+    let has_any_tool = search_tools.has_any() || mcp_tools.has_any();
+    if has_any_tool {
         builder = builder.default_max_turns(max_turns.unwrap_or(10));
     } else if let Some(turns) = max_turns {
         builder = builder.default_max_turns(turns);
     }
 
-    match (tools.exa, tools.octen) {
-        (Some((es, ec)), Some((os, oe))) => builder.tool(es).tool(ec).tool(os).tool(oe).build(),
-        (Some((es, ec)), None) => builder.tool(es).tool(ec).build(),
-        (None, Some((os, oe))) => builder.tool(os).tool(oe).build(),
-        (None, None) => builder.build(),
+    let dynamic_mcp_tools = mcp_tools.to_dynamic_tools();
+    match (search_tools.exa, search_tools.octen) {
+        (Some((es, ec)), Some((os, oe))) => {
+            let b = builder.tool(es).tool(ec).tool(os).tool(oe);
+            if dynamic_mcp_tools.is_empty() {
+                b.build()
+            } else {
+                b.dynamic_tools(dynamic_mcp_tools).build()
+            }
+        }
+        (Some((es, ec)), None) => {
+            let b = builder.tool(es).tool(ec);
+            if dynamic_mcp_tools.is_empty() {
+                b.build()
+            } else {
+                b.dynamic_tools(dynamic_mcp_tools).build()
+            }
+        }
+        (None, Some((os, oe))) => {
+            let b = builder.tool(os).tool(oe);
+            if dynamic_mcp_tools.is_empty() {
+                b.build()
+            } else {
+                b.dynamic_tools(dynamic_mcp_tools).build()
+            }
+        }
+        (None, None) => {
+            if dynamic_mcp_tools.is_empty() {
+                builder.build()
+            } else {
+                builder.dynamic_tools(dynamic_mcp_tools).build()
+            }
+        }
     }
 }
 

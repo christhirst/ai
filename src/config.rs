@@ -482,6 +482,111 @@ pub struct OctenConfig {
     pub api_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    #[default]
+    #[serde(alias = "streamable-http", alias = "http", alias = "streamablehttp")]
+    StreamableHttp,
+    Stdio,
+}
+
+impl fmt::Display for McpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StreamableHttp => write!(f, "streamable_http"),
+            Self::Stdio => write!(f, "stdio"),
+        }
+    }
+}
+
+impl std::str::FromStr for McpTransport {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "streamable_http" | "streamable-http" | "streamablehttp" | "http" => {
+                Ok(Self::StreamableHttp)
+            }
+            "stdio" => Ok(Self::Stdio),
+            other => Err(format!(
+                "Unsupported MCP transport '{other}': allowed values are 'streamable_http' or 'stdio'."
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct McpServerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            transport: McpTransport::StreamableHttp,
+            url: None,
+            username: None,
+            password: None,
+            bearer_token: None,
+            headers: HashMap::new(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            allowed_tools: Vec::new(),
+            timeout_secs: None,
+        }
+    }
+}
+
+pub fn default_mcp_timeout_secs() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_timeout_secs")]
+    pub default_timeout_secs: u64,
+    #[serde(default)]
+    pub servers: HashMap<String, McpServerConfig>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            default_timeout_secs: default_mcp_timeout_secs(),
+            servers: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
 pub struct S3StorageConfig {
     #[serde(default, alias = "url")]
@@ -564,6 +669,8 @@ pub struct AppConfig {
     pub grpc: GrpcConfig,
     #[serde(default)]
     pub vault: VaultConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 pub fn default_qwen_base_url() -> String {
@@ -623,6 +730,7 @@ impl Default for AppConfig {
             grpc: GrpcConfig::default(),
             vault: VaultConfig::default(),
             s3: HashMap::new(),
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -999,6 +1107,11 @@ impl AppConfig {
             .set_default("vault.path", default_vault_path())?
             .set_default("vault.kv_version", default_vault_kv_version() as i64)?
             .set_default("vault.auto_renew", default_vault_auto_renew())?
+            .set_default("mcp.enabled", false)?
+            .set_default(
+                "mcp.default_timeout_secs",
+                default_mcp_timeout_secs() as i64,
+            )?
             .add_source(File::with_name("config/config").required(false))
             .add_source(File::with_name("config").required(false))
             .add_source(Environment::with_prefix("APP").separator("_"))
@@ -1415,6 +1528,72 @@ impl AppConfig {
             entry.path_style = Some(parse_bool_flag(&ps));
         }
 
+        // MCP global and solid_api server environment variable overrides
+        if let Some(enabled_str) = first_raw_env(&["MCP_ENABLED", "APP_MCP_ENABLED"]) {
+            config.mcp.enabled = parse_bool_flag(&enabled_str);
+        }
+        if let Some(timeout_str) =
+            first_trimmed_env(&["MCP_DEFAULT_TIMEOUT_SECS", "APP_MCP_DEFAULT_TIMEOUT_SECS"])
+            && let Ok(secs) = timeout_str.parse::<u64>()
+            && secs > 0
+        {
+            config.mcp.default_timeout_secs = secs;
+        }
+
+        let solid_mcp_env_present = [
+            "SOLID_API_MCP_ENABLED",
+            "SOLID_API_MCP_URL",
+            "SOLID_API_MCP_TRANSPORT",
+            "SOLID_API_MCP_USERNAME",
+            "SOLID_API_MCP_PASSWORD",
+            "SOLID_API_MCP_BEARER_TOKEN",
+            "SOLID_API_MCP_COMMAND",
+            "SOLID_API_MCP_ARGS",
+        ]
+        .iter()
+        .any(|k| first_trimmed_env(&[k]).is_some());
+
+        if solid_mcp_env_present {
+            let entry = config
+                .mcp
+                .servers
+                .entry("solid_api".to_string())
+                .or_default();
+            if let Some(enabled_str) = first_raw_env(&["SOLID_API_MCP_ENABLED"]) {
+                let flag = parse_bool_flag(&enabled_str);
+                entry.enabled = flag;
+                if flag {
+                    config.mcp.enabled = true;
+                }
+            }
+            if let Some(url) = first_trimmed_env(&["SOLID_API_MCP_URL"]) {
+                entry.url = Some(url);
+                if first_raw_env(&["SOLID_API_MCP_ENABLED"]).is_none() {
+                    entry.enabled = true;
+                }
+            }
+            if let Some(transport_str) = first_trimmed_env(&["SOLID_API_MCP_TRANSPORT"])
+                && let Ok(transport) = transport_str.parse::<McpTransport>()
+            {
+                entry.transport = transport;
+            }
+            if let Some(user) = first_trimmed_env(&["SOLID_API_MCP_USERNAME"]) {
+                entry.username = Some(user);
+            }
+            if let Some(pass) = first_trimmed_env(&["SOLID_API_MCP_PASSWORD"]) {
+                entry.password = Some(pass);
+            }
+            if let Some(token) = first_trimmed_env(&["SOLID_API_MCP_BEARER_TOKEN"]) {
+                entry.bearer_token = Some(token);
+            }
+            if let Some(command) = first_trimmed_env(&["SOLID_API_MCP_COMMAND"]) {
+                entry.command = Some(command);
+            }
+            if let Some(raw_args) = first_trimmed_env(&["SOLID_API_MCP_ARGS"]) {
+                entry.args = Self::parse_model_list(&[raw_args]);
+            }
+        }
+
         Ok(config)
     }
 
@@ -1804,6 +1983,17 @@ impl AppConfig {
         ) {
             let entry = self.s3.entry("default".to_string()).or_default();
             entry.secret_key = Some(secret);
+            count += 1;
+        }
+
+        if let Some(pass) = extract_str(&self.vault.keys.solid_api_mcp_password) {
+            let entry = self.mcp.servers.entry("solid_api".to_string()).or_default();
+            entry.password = Some(pass);
+            count += 1;
+        }
+        if let Some(token) = extract_str(&self.vault.keys.solid_api_mcp_bearer_token) {
+            let entry = self.mcp.servers.entry("solid_api".to_string()).or_default();
+            entry.bearer_token = Some(token);
             count += 1;
         }
 
@@ -2937,5 +3127,77 @@ qwen_fallback_models = '["qwen3.5-plus", "qwen-turbo"]'
         assert!(!oauth.is_configured());
         oauth.static_tokens = vec!["valid-token".to_string()];
         assert!(oauth.is_configured());
+    }
+
+    #[test]
+    fn test_mcp_config_toml_and_vault_secrets() {
+        let toml_str = r#"
+[mcp]
+enabled = true
+default_timeout_secs = 45
+
+[mcp.servers.solid_api]
+enabled = true
+transport = "streamable_http"
+url = "http://127.0.0.1:50052/mcp"
+username = "admin"
+allowed_tools = ["list_databases", "create_database"]
+timeout_secs = 20
+
+[mcp.servers.local_stdio]
+enabled = false
+transport = "stdio"
+command = "solid-api"
+args = ["mcp", "--profile", "research"]
+"#;
+        let builder =
+            Config::builder().add_source(config::File::from_str(toml_str, FileFormat::Toml));
+        let mut cfg: AppConfig = builder.build().unwrap().try_deserialize().unwrap();
+        assert!(cfg.mcp.enabled);
+        assert_eq!(cfg.mcp.default_timeout_secs, 45);
+        let solid = cfg.mcp.servers.get("solid_api").unwrap();
+        assert!(solid.enabled);
+        assert_eq!(solid.transport, McpTransport::StreamableHttp);
+        assert_eq!(solid.url.as_deref(), Some("http://127.0.0.1:50052/mcp"));
+        assert_eq!(solid.timeout_secs, Some(20));
+        assert_eq!(
+            solid.allowed_tools,
+            vec!["list_databases", "create_database"]
+        );
+
+        let stdio = cfg.mcp.servers.get("local_stdio").unwrap();
+        assert_eq!(stdio.transport, McpTransport::Stdio);
+        assert_eq!(stdio.command.as_deref(), Some("solid-api"));
+        assert_eq!(stdio.args, vec!["mcp", "--profile", "research"]);
+
+        let secret = serde_json::json!({
+            "solid_api_mcp_password": "vault-mcp-pass",
+            "solid_api_mcp_bearer_token": "vault-mcp-token"
+        });
+        assert_eq!(cfg.apply_secret_data(secret.as_object().unwrap()), 2);
+        let solid = cfg.mcp.servers.get("solid_api").unwrap();
+        assert_eq!(solid.password.as_deref(), Some("vault-mcp-pass"));
+        assert_eq!(solid.bearer_token.as_deref(), Some("vault-mcp-token"));
+    }
+
+    #[test]
+    fn test_mcp_transport_from_str() {
+        assert_eq!(
+            "streamable_http".parse::<McpTransport>().unwrap(),
+            McpTransport::StreamableHttp
+        );
+        assert_eq!(
+            "streamable-http".parse::<McpTransport>().unwrap(),
+            McpTransport::StreamableHttp
+        );
+        assert_eq!(
+            "http".parse::<McpTransport>().unwrap(),
+            McpTransport::StreamableHttp
+        );
+        assert_eq!(
+            "stdio".parse::<McpTransport>().unwrap(),
+            McpTransport::Stdio
+        );
+        assert!("sse".parse::<McpTransport>().is_err());
     }
 }

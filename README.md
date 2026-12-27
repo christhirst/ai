@@ -131,13 +131,15 @@ All LLM prompt execution, structured extraction, investigative fact-checking, se
   - Flexible API key & base URL resolution: `config.toml` (`exa_api_key` / `[exa]`, `octen_api_key` / `[octen]`), environment variables (`EXA_API_KEY`, `OCTEN_API_KEY`, `OCTEN_BASE_URL`), OpenBao/Vault (`exa_api_key`, `octen_api_key`), or per-request gRPC overrides (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`).
 - **Hierarchical Multi-Agent Orchestration (`ManagerAgent` & Role-Spawning Sub-Agents)**:
   - `ManagerAgent` decomposes complex objectives across specialized sub-agents using Rig `PortableTool`s (`list_available_roles`, `spawn_role_agent`, `spawn_role_agents_parallel`) via the `RunManagerAgent` gRPC RPC or `grpc_client --manager`.
-  - **6 Built-in Specialized Roles** (`RoleRegistry::with_defaults()`):
+  - **7 Built-in Specialized Roles** (`RoleRegistry::with_defaults()`):
     - `researcher`: Discovers primary sources and gathers factual evidence (search tools & grounding enabled).
     - `fact_checker`: Independently verifies factual claims, dates, entities, and source URLs (search tools & grounding enabled).
     - `extractor`: Maps unstructured findings into strict schema-conforming structured JSON records (search tools & grounding enabled).
     - `analyst`: Compares evidence across sources, identifies anomalies/patterns, and reasons over findings.
     - `reviewer`: Audits drafts for accuracy, completeness, and schema compliance.
     - `summarizer`: Synthesizes verified multi-agent outputs into a concise final deliverable.
+    - `data_architect`: Connects to `solid-api`'s MCP server (`allow_mcp_tools: true`, `allow_search_tools: false`, `enable_grounding: false`, `max_turns: 15`) to create dedicated SurrealDB databases, define `SCHEMAFULL` tables/fields/indexes, persist researched records, and verify row counts.
+  - **MCP Client Integration (`streamable_http` & `stdio`)**: Connects to external MCP tool servers such as `solid-api` (`[mcp.servers.solid_api]`, `SOLID_API_MCP_*` env vars, or `RunManagerAgentRequest` flags `--enable-mcp`, `--mcp-url`, `--target-database`), keeping sessions alive across sub-agent spawns and gating MCP tools exclusively to roles with `allow_mcp_tools: true`.
   - **Custom Roles & Role Filtering**: Register custom `AgentRoleSpec` definitions (per-role `provider`, `model`, `temperature`, `thinking_level`, `enable_grounding`, `allow_search_tools`, `max_turns`) and restrict the active role set via `enabled_roles` (`--roles`).
   - **Parallel Execution, Spawn Budgets & Concurrency Controls**: `SpawnCoordinator` enforces an atomic `max_spawns` budget (default `8`), bounds concurrent sub-agents with a Tokio `Semaphore` (`max_parallel`, default `4`), caps orchestrator turns (`max_manager_turns`, default `12`, clamped `>= 2`), prevents recursive sub-agent spawning, and shares one `ExhaustedModelTracker` across the manager and all spawned sub-agents.
   - **Dual Execution Modes**: Run free-form analytical/research objectives, or pass `table_name` (with optional `define_table_sql` and `omit_fields`) to extract, sanitize, and persist structured records directly into SurrealDB via `ManagerAgent::run_for_table_extraction`.

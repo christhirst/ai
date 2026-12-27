@@ -4314,3 +4314,353 @@ async fn test_fact_check_entries_quotes_uuid_digit_and_numeric_record_ids() {
         .unwrap_err();
     assert_eq!(err_date.code(), tonic::Code::InvalidArgument);
 }
+
+#[tokio::test]
+async fn test_run_manager_agent_mcp_wires_data_architect_and_gates_researcher() {
+    use ai::config::LocalLlmConfig;
+    use ai::db::{AppDb, init_memory_db};
+    use ai::grpc::RunManagerAgentRequest;
+    use base64::Engine;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_json_http(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, String, serde_json::Value) {
+        let mut buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_str =
+            String::from_utf8_lossy(&buf[header_end..header_end + content_length]).to_string();
+        let val = if body_str.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&body_str).unwrap()
+        };
+        let line = headers.lines().next().unwrap_or("").to_string();
+        (line, headers, val)
+    }
+
+    async fn write_json_http(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) {
+        let mut resp = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n");
+        for (k, v) in extra {
+            resp.push_str(&format!("{k}: {v}\r\n"));
+        }
+        resp.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    // 1. Mock Streamable HTTP MCP server (solid-api compatible)
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = mcp_listener.local_addr().unwrap();
+    let expected_basic = format!(
+        "basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode("admin:admin")
+            .to_ascii_lowercase()
+    );
+    let mcp_server = tokio::spawn(async move {
+        // initialize
+        let (mut s, _) = mcp_listener.accept().await.unwrap();
+        let (_, headers, body) = read_json_http(&mut s).await;
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: {expected_basic}"))
+        );
+        write_json_http(
+            &mut s,
+            "200 OK",
+            &[("Mcp-Session-Id", "mcp-e2e-1")],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": { "protocolVersion": "2025-03-26", "capabilities": { "tools": {} } }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // notifications/initialized
+        let (mut s, _) = mcp_listener.accept().await.unwrap();
+        let (_, headers, _) = read_json_http(&mut s).await;
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: mcp-e2e-1")
+        );
+        write_json_http(&mut s, "202 Accepted", &[], "").await;
+
+        // tools/list
+        let (mut s, _) = mcp_listener.accept().await.unwrap();
+        let (_, _, body) = read_json_http(&mut s).await;
+        write_json_http(
+            &mut s,
+            "200 OK",
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "tools": [
+                        {
+                            "name": "create_database",
+                            "description": "Create a SurrealDB database",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "name": { "type": "string" } },
+                                "required": ["name"]
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // tools/call create_database
+        let (mut s, _) = mcp_listener.accept().await.unwrap();
+        let (_, headers, body) = read_json_http(&mut s).await;
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: mcp-e2e-1")
+        );
+        assert_eq!(body["method"], "tools/call");
+        assert_eq!(body["params"]["name"], "create_database");
+        assert_eq!(body["params"]["arguments"]["name"], "research_demo");
+        write_json_http(
+            &mut s,
+            "200 OK",
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "content": [{ "type": "text", "text": "{\"created\":\"research_demo\"}" }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+
+        // DELETE session cleanup
+        let (mut s, _) = mcp_listener.accept().await.unwrap();
+        let (line, headers, _) = read_json_http(&mut s).await;
+        assert!(line.starts_with("DELETE /mcp "));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: mcp-e2e-1")
+        );
+        write_json_http(&mut s, "204 No Content", &[], "").await;
+    });
+
+    // 2. Mock OpenAI-compatible LLM server driving ManagerAgent -> researcher -> data_architect
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_server = tokio::spawn(async move {
+        let mut saw_researcher_without_mcp = false;
+        let mut saw_data_architect_with_mcp = false;
+
+        for step in 0..5 {
+            let (mut s, _) = llm_listener.accept().await.unwrap();
+            let (_, _, req_json) = read_json_http(&mut s).await;
+            let tool_names: Vec<String> = req_json["tools"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| {
+                            t["function"]["name"]
+                                .as_str()
+                                .or_else(|| t["name"].as_str())
+                                .map(ToString::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let resp_body = match step {
+                0 => {
+                    // Manager spawns researcher first (and preamble must mention MCP workflow + target DB)
+                    let sys = req_json["messages"].to_string();
+                    assert!(sys.contains("data_architect"));
+                    assert!(sys.contains("research_demo"));
+                    json!({
+                        "id": "m0", "object": "chat.completion", "created": 1, "model": "mock",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant", "content": null,
+                                "tool_calls": [{
+                                    "id": "c0", "type": "function",
+                                    "function": {
+                                        "name": "spawn_role_agent",
+                                        "arguments": json!({"role": "researcher", "task": "Find facts"}).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                }
+                1 => {
+                    // Researcher must NOT receive MCP tools
+                    saw_researcher_without_mcp = !tool_names.iter().any(|n| n == "create_database");
+                    json!({
+                        "id": "r1", "object": "chat.completion", "created": 1, "model": "mock",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Verified findings." }, "finish_reason": "stop" }]
+                    })
+                }
+                2 => {
+                    // Manager spawns data_architect
+                    json!({
+                        "id": "m2", "object": "chat.completion", "created": 1, "model": "mock",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant", "content": null,
+                                "tool_calls": [{
+                                    "id": "c2", "type": "function",
+                                    "function": {
+                                        "name": "spawn_role_agent",
+                                        "arguments": json!({"role": "data_architect", "task": "Create DB research_demo", "context": "Verified findings."}).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                }
+                3 => {
+                    // data_architect MUST receive MCP tool create_database
+                    saw_data_architect_with_mcp = tool_names.iter().any(|n| n == "create_database");
+                    json!({
+                        "id": "d3", "object": "chat.completion", "created": 1, "model": "mock",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant", "content": null,
+                                "tool_calls": [{
+                                    "id": "c3", "type": "function",
+                                    "function": {
+                                        "name": "create_database",
+                                        "arguments": json!({"name": "research_demo"}).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                }
+                4 => {
+                    // data_architect finishes after MCP call
+                    json!({
+                        "id": "d4", "object": "chat.completion", "created": 1, "model": "mock",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Created research_demo database." }, "finish_reason": "stop" }]
+                    })
+                }
+                _ => unreachable!(),
+            };
+            write_json_http(&mut s, "200 OK", &[], &resp_body.to_string()).await;
+        }
+
+        // Manager final summary (6th request)
+        let (mut s, _) = llm_listener.accept().await.unwrap();
+        let _ = read_json_http(&mut s).await;
+        write_json_http(
+            &mut s,
+            "200 OK",
+            &[],
+            &json!({
+                "id": "m5", "object": "chat.completion", "created": 1, "model": "mock",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "All done: research_demo ready." }, "finish_reason": "stop" }]
+            })
+            .to_string(),
+        )
+        .await;
+
+        assert!(
+            saw_researcher_without_mcp,
+            "researcher must NOT receive MCP tools"
+        );
+        assert!(
+            saw_data_architect_with_mcp,
+            "data_architect MUST receive MCP tools"
+        );
+    });
+
+    let cfg = Arc::new(AppConfig {
+        provider: ai::ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("mock".to_string()),
+            fallback_models: None,
+        }),
+        ..Default::default()
+    });
+    let app_db = Arc::new(AppDb::Local(init_memory_db("ns", "db").await.unwrap()));
+    let service = TablePopulatorServiceImpl::new(cfg, app_db);
+
+    let resp = service
+        .run_manager_agent(Request::new(RunManagerAgentRequest {
+            objective: "Research facts and save them".to_string(),
+            provider: Some("local1".to_string()),
+            enable_mcp: Some(true),
+            mcp_server_url: Some(format!("http://{mcp_addr}/mcp")),
+            mcp_auth_username: Some("admin".to_string()),
+            mcp_auth_password: Some("admin".to_string()),
+            target_database: Some("research_demo".to_string()),
+            max_spawns: Some(4),
+            max_parallel: Some(1),
+            ..Default::default()
+        }))
+        .await
+        .expect("RunManagerAgent with MCP should succeed")
+        .into_inner();
+
+    assert!(resp.success);
+    assert_eq!(resp.spawned_runs.len(), 2);
+    assert_eq!(resp.spawned_runs[0].role, "researcher");
+    assert_eq!(resp.spawned_runs[1].role, "data_architect");
+    assert!(resp.final_response.contains("research_demo"));
+
+    llm_server.await.unwrap();
+    mcp_server.await.unwrap();
+}

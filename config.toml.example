@@ -171,6 +171,31 @@ kv_version = 2
 # Optional custom lease increment to request during renewal (e.g. "1h", "24h")
 # renew_increment = "1h"
 
+# Model Context Protocol (MCP) client configuration for connecting to external tool servers
+# (e.g. solid-api's authenticated Streamable HTTP MCP server or a local stdio MCP process).
+# Can also be configured via MCP_ENABLED, SOLID_API_MCP_ENABLED, SOLID_API_MCP_URL,
+# SOLID_API_MCP_TRANSPORT, SOLID_API_MCP_USERNAME, SOLID_API_MCP_PASSWORD,
+# SOLID_API_MCP_BEARER_TOKEN, SOLID_API_MCP_COMMAND, SOLID_API_MCP_ARGS.
+# [mcp]
+# enabled = false
+# default_timeout_secs = 30
+#
+# [mcp.servers.solid_api]
+# enabled = true
+# transport = "streamable_http" # or "stdio"
+# url = "http://127.0.0.1:50052/mcp"
+# username = "admin"
+# password = "YOUR_SOLID_API_PASSWORD" # Or set SOLID_API_MCP_PASSWORD / OpenBao secret
+# # bearer_token = "YOUR_OAUTH_BEARER_TOKEN" # Alternative to Basic Auth
+# # headers = { "X-Custom-Header" = "value" }
+# # allowed_tools = ["list_databases", "create_database", "list_tables", "create_table", "define_field", "define_index", "describe_table", "upsert_records", "query_records", "delete_records"]
+# # timeout_secs = 30
+# # For stdio transport instead of streamable_http:
+# # transport = "stdio"
+# # command = "solid-api"
+# # args = ["mcp", "--profile", "research"]
+# # env = { SURREALDB_ENDPOINT = "wss://..." }
+
 # Configurable mapping from OpenBao secret key names to application configuration fields.
 # Each entry can be either a single string or a list of fallback keys to search.
 [vault.keys]
@@ -187,4 +212,6 @@ kv_version = 2
 # grpc_admin_password = ["grpc_admin_password", "admin_password"]
 # grpc_oauth_client_id = ["oauth-clientname", "oauth_client_id", "client_id"]
 # grpc_oauth_secret = ["outh-secret", "oauth-secret", "AI_GRPC_OAUTH_SECRET"]
+# solid_api_mcp_password = ["solid_api_mcp_password", "mcp_password"]
+# solid_api_mcp_bearer_token = ["solid_api_mcp_bearer_token", "mcp_bearer_token"]
 

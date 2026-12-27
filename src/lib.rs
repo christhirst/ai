@@ -9,12 +9,13 @@ pub mod vault;
 pub use agents::{
     AgentError, AgentRole, AgentRunOptions, AgentRunOutcome, ExhaustedModelTracker,
     FactCheckOutcome, FactCheckerAgent, ManagerAgent, ManagerConfig, ManagerRunResult,
-    RoleExecutionRecord, RoleExecutor, RoleRegistry, RoleSpec, RoleTaskRequest,
-    SearchToolsSelection, TableExtractorAgent,
+    McpSelection, McpToolDef, McpToolError, ResolvedMcpTool, ResolvedMcpTools, RoleExecutionRecord,
+    RoleExecutor, RoleRegistry, RoleSpec, RoleTaskRequest, SearchToolsSelection,
+    TableExtractorAgent, build_mcp_tool_instructions, resolve_mcp_tools,
 };
 pub use config::{
-    AppConfig, DatabaseConfig, ExecutionVariant, GrpcConfig, ModelProvider, PromptConfig,
-    PromptTypedConfig,
+    AppConfig, DatabaseConfig, ExecutionVariant, GrpcConfig, McpConfig, McpServerConfig,
+    McpTransport, ModelProvider, PromptConfig, PromptTypedConfig,
 };
 pub use db::{AppDb, LocalDb};
 pub use grpc::{

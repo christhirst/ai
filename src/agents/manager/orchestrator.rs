@@ -344,6 +344,20 @@ impl ManagerAgent {
             .unwrap_or("You are an orchestration manager coordinating specialized AI sub-agents.");
 
         let roles_desc = self.manager_config.roles.describe_for_manager();
+        let mcp_guidance = if options.mcp_tools.has_any() {
+            let tool_list = options.mcp_tools.tool_names().join(", ");
+            format!(
+                "\n\nMCP RESEARCH-TO-DATABASE WORKFLOW:\n\
+                Connected MCP tools ({tool_list}) are available to roles with `[mcp_tools]` (such as `data_architect`).\n\
+                When the objective asks to research data and persist it in SurrealDB:\n\
+                1. First spawn `researcher` (and `fact_checker` if verification is helpful) to gather factual, cited data from the web.\n\
+                2. Then spawn `data_architect` with the verified research findings in `context` (and any requested target database name) so it can create a dedicated SurrealDB database (NEVER 'main'), define `SCHEMAFULL` tables with typed fields and unique indexes, verify schemas via `describe_table`, upsert the researched records, and confirm row counts with `query_records`.\n\
+                3. Summarize the final research findings along with the exact database name, tables, schemas, and inserted row counts returned by `data_architect`."
+            )
+        } else {
+            String::new()
+        };
+
         format!(
             "{base_preamble}\n\n\
             ORCHESTRATION TOOLS & WORKFLOW:\n\
@@ -354,12 +368,12 @@ impl ManagerAgent {
             \n\
             CONSTRAINTS:\n\
             - Total spawn budget for this run: {max_spawns} spawned role agents.\n\
-            - Use `spawn_role_agents_parallel` when subtasks are independent, and `spawn_role_agent` for sequential follow-up steps (such as fact-checking, review, or synthesis).\n\
+            - Use `spawn_role_agents_parallel` when subtasks are independent, and `spawn_role_agent` for sequential follow-up steps (such as fact-checking, review, database creation/persistence, or synthesis).\n\
             - Give each spawned agent a clear, self-contained task and pass relevant prior outputs via `context`.\n\
             - After delegating and verifying results, return a clear, accurate final response.\n\
             \n\
             AVAILABLE SPECIALIZED ROLES:\n\
-            {roles_desc}",
+            {roles_desc}{mcp_guidance}",
             max_parallel = self.manager_config.max_parallel.max(1),
             max_spawns = self.manager_config.max_spawns,
         )

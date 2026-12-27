@@ -1,7 +1,7 @@
 use crate::agents::error::AgentError;
 use crate::agents::manager::roles::{RoleRegistry, RoleSpec};
 use crate::agents::runtime::{AgentRunOptions, execute_agent_prompt_with_fallbacks};
-use crate::agents::tools::SearchToolsSelection;
+use crate::agents::tools::{ResolvedMcpTools, SearchToolsSelection, build_mcp_tool_instructions};
 use crate::config::AppConfig;
 use rig::tool::{PortableTool, ToolErrorKind, ToolExecutionError};
 use serde::{Deserialize, Serialize};
@@ -113,17 +113,30 @@ impl LlmRoleExecutor {
             SearchToolsSelection::default()
         };
 
+        let mcp_tools = if spec.allow_mcp_tools {
+            base_options.mcp_tools.clone()
+        } else {
+            ResolvedMcpTools::empty()
+        };
+
+        let enable_grounding = if spec.allow_mcp_tools && !spec.enable_grounding {
+            false
+        } else {
+            spec.enable_grounding || base_options.enable_grounding
+        };
+
         AgentRunOptions {
             provider: effective_provider,
             model: effective_model,
             temperature: spec.temperature.or(base_options.temperature),
             preamble: None,
-            enable_grounding: spec.enable_grounding || base_options.enable_grounding,
+            enable_grounding,
             thinking_level: non_empty_trimmed(spec.thinking_level.as_deref())
                 .or_else(|| non_empty_trimmed(base_options.thinking_level.as_deref())),
             base_url: non_empty_trimmed(base_options.base_url.as_deref()),
             attachments: base_options.attachments.clone(),
             search_tools,
+            mcp_tools,
             fallback_models: base_options.fallback_models.clone(),
             exhausted_models: base_options.exhausted_models.clone(),
             max_turns: spec.max_turns.or(base_options.max_turns),
@@ -141,14 +154,19 @@ impl RoleExecutor for LlmRoleExecutor {
     ) -> Result<RoleExecutionOutput, AgentError> {
         let role_options = self.build_role_options(spec, request, base_options);
         let prompt = format_role_task_prompt(request);
+        let preamble = if role_options.mcp_tools.has_any() {
+            format!(
+                "{}{}",
+                spec.system_preamble,
+                build_mcp_tool_instructions(&role_options.mcp_tools, None)
+            )
+        } else {
+            spec.system_preamble.clone()
+        };
 
-        let outcome = execute_agent_prompt_with_fallbacks(
-            &self.config,
-            &spec.system_preamble,
-            &prompt,
-            &role_options,
-        )
-        .await?;
+        let outcome =
+            execute_agent_prompt_with_fallbacks(&self.config, &preamble, &prompt, &role_options)
+                .await?;
 
         Ok(RoleExecutionOutput {
             output: outcome.raw_response,
@@ -480,6 +498,7 @@ pub struct RoleSummary {
     pub role: String,
     pub description: String,
     pub allow_search_tools: bool,
+    pub allow_mcp_tools: bool,
     pub enable_grounding: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -539,6 +558,7 @@ impl PortableTool for ListRolesTool {
                 role: spec.role.as_str().to_string(),
                 description: spec.description.clone(),
                 allow_search_tools: spec.allow_search_tools,
+                allow_mcp_tools: spec.allow_mcp_tools,
                 enable_grounding: spec.enable_grounding,
                 provider: spec.provider.clone(),
                 model: spec.model.clone(),

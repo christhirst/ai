@@ -151,6 +151,34 @@ struct Cli {
     #[arg(long = "roles", value_delimiter = ',')]
     roles: Vec<String>,
 
+    /// Enable MCP tool integration (e.g. solid-api SurrealDB schema/CRUD tools) for ManagerAgent
+    #[arg(long = "enable-mcp")]
+    enable_mcp: bool,
+
+    /// Optional MCP Streamable HTTP server URL override (e.g. http://127.0.0.1:50052/mcp)
+    #[arg(long = "mcp-url")]
+    mcp_url: Option<String>,
+
+    /// Optional MCP Basic Auth username override
+    #[arg(long = "mcp-user")]
+    mcp_user: Option<String>,
+
+    /// Optional MCP Basic Auth password override
+    #[arg(long = "mcp-password")]
+    mcp_password: Option<String>,
+
+    /// Optional MCP Bearer token override
+    #[arg(long = "mcp-bearer-token")]
+    mcp_bearer_token: Option<String>,
+
+    /// Optional comma-separated or repeated MCP tool allowlist override
+    #[arg(long = "mcp-allowed-tools", value_delimiter = ',')]
+    mcp_allowed_tools: Vec<String>,
+
+    /// Optional target SurrealDB database name hint for MCP research-to-DB workflows
+    #[arg(long = "target-database")]
+    target_database: Option<String>,
+
     /// Execute arbitrary SurrealQL query
     #[arg(short = 'q', long)]
     query: Option<String>,
@@ -374,6 +402,14 @@ fn build_manager_request(
         database: cli.database.clone(),
         define_table_sql: cli.ddl.clone(),
         omit_fields: cli.omit_fields.clone(),
+        enable_mcp: (cli.enable_mcp || non_empty_trimmed(cli.mcp_url.as_deref()).is_some())
+            .then_some(true),
+        mcp_server_url: non_empty_trimmed(cli.mcp_url.as_deref()),
+        mcp_auth_username: non_empty_trimmed(cli.mcp_user.as_deref()),
+        mcp_auth_password: non_empty_trimmed(cli.mcp_password.as_deref()),
+        mcp_bearer_token: non_empty_trimmed(cli.mcp_bearer_token.as_deref()),
+        mcp_allowed_tools: parse_role_list(&cli.mcp_allowed_tools),
+        target_database: non_empty_trimmed(cli.target_database.as_deref()),
     })
 }
 
@@ -524,6 +560,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if !req.enabled_roles.is_empty() {
             println!("Enabled Roles: {:?}", req.enabled_roles);
+        }
+        if req.enable_mcp == Some(true) {
+            println!("MCP Integration: ENABLED");
+        }
+        if let Some(ref url) = req.mcp_server_url {
+            println!("MCP Server URL: {url}");
+        }
+        if let Some(ref target_db) = req.target_database {
+            println!("Target MCP Database: {target_db}");
         }
 
         let resp = client.run_manager_agent(req).await?.into_inner();
@@ -854,5 +899,42 @@ mod tests {
     fn test_summarize_text_utf8_safe() {
         let sample = "Überblick   für   Berlin — 2024";
         assert_eq!(summarize_text(sample, 10), "Überblick ...");
+    }
+
+    #[test]
+    fn test_cli_parses_manager_mcp_flags() {
+        let cli = Cli::try_parse_from([
+            "grpc_client",
+            "--manager",
+            "--enable-mcp",
+            "--mcp-url",
+            "http://127.0.0.1:50052/mcp",
+            "--mcp-user",
+            "admin",
+            "--mcp-password",
+            "secret",
+            "--mcp-allowed-tools",
+            "list_databases,create_database",
+            "--target-database",
+            "climate_research",
+            "--prompt",
+            "Research global CO2 trends and store them",
+        ])
+        .expect("Failed to parse --manager MCP flags");
+
+        let req = build_manager_request(&cli, &resolve_search_flags(&cli), Vec::new())
+            .expect("build_manager_request should succeed");
+        assert_eq!(req.enable_mcp, Some(true));
+        assert_eq!(
+            req.mcp_server_url.as_deref(),
+            Some("http://127.0.0.1:50052/mcp")
+        );
+        assert_eq!(req.mcp_auth_username.as_deref(), Some("admin"));
+        assert_eq!(req.mcp_auth_password.as_deref(), Some("secret"));
+        assert_eq!(
+            req.mcp_allowed_tools,
+            vec!["list_databases", "create_database"]
+        );
+        assert_eq!(req.target_database.as_deref(), Some("climate_research"));
     }
 }

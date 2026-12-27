@@ -1,6 +1,6 @@
 use crate::agents::error::AgentError;
 use crate::agents::tools::{
-    ResolvedSearchTools, SearchToolsSelection, build_agent_with_search_tools,
+    ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, build_agent_with_tools,
     resolve_search_tool_instances,
 };
 use crate::config::{AppConfig, ModelProvider};
@@ -68,6 +68,7 @@ pub struct AgentRunOptions {
     pub base_url: Option<String>,
     pub attachments: Vec<DocumentAttachment>,
     pub search_tools: SearchToolsSelection,
+    pub mcp_tools: ResolvedMcpTools,
     pub fallback_models: Vec<String>,
     pub exhausted_models: Option<ExhaustedModelTracker>,
     pub max_turns: Option<usize>,
@@ -130,6 +131,12 @@ impl AgentRunOptions {
     /// Configures external search tools (Exa.ai / Octen.ai).
     pub fn with_search_tools(mut self, search_tools: SearchToolsSelection) -> Self {
         self.search_tools = search_tools;
+        self
+    }
+
+    /// Attaches pre-resolved MCP tools (e.g. from `solid-api`) to this agent run.
+    pub fn with_mcp_tools(mut self, mcp_tools: ResolvedMcpTools) -> Self {
+        self.mcp_tools = mcp_tools;
         self
     }
 
@@ -636,6 +643,7 @@ fn configure_agent_builder<M>(
     temperature: Option<f64>,
     additional_params: Option<serde_json::Value>,
     search_tools: ResolvedSearchTools,
+    mcp_tools: ResolvedMcpTools,
     max_turns: Option<usize>,
 ) -> rig::agent::Agent<M>
 where
@@ -650,7 +658,7 @@ where
     if let Some(t) = temperature {
         builder = builder.temperature(t);
     }
-    build_agent_with_search_tools(builder, search_tools, max_turns)
+    build_agent_with_tools(builder, search_tools, mcp_tools, max_turns)
 }
 
 fn build_provider_agent(
@@ -661,7 +669,9 @@ fn build_provider_agent(
     options: &AgentRunOptions,
     search_tools: ResolvedSearchTools,
 ) -> Result<BuiltProviderAgent, AgentError> {
-    let has_external_tools = search_tools.has_any();
+    let mcp_tools = options.mcp_tools.clone();
+    let has_mcp_tools = mcp_tools.has_any();
+    let has_external_tools = search_tools.has_any() || has_mcp_tools;
     let exa_enabled = search_tools.exa.is_some();
     let octen_enabled = search_tools.octen.is_some();
     let temp = options.temperature.or(config.temperature);
@@ -705,6 +715,7 @@ fn build_provider_agent(
                 temp,
                 params,
                 search_tools,
+                mcp_tools,
                 options.max_turns,
             );
 
@@ -713,6 +724,7 @@ fn build_provider_agent(
                 model = %model,
                 exa = exa_enabled,
                 octen = octen_enabled,
+                mcp = has_mcp_tools,
                 has_attachment = !options.attachments.is_empty(),
                 "AgentRuntime: requesting Gemini agent"
             );
@@ -736,6 +748,7 @@ fn build_provider_agent(
                 temp,
                 Some(params),
                 search_tools,
+                mcp_tools,
                 options.max_turns,
             );
 
@@ -747,6 +760,7 @@ fn build_provider_agent(
                 thinking_level = ?normalized_thinking_level,
                 exa = exa_enabled,
                 octen = octen_enabled,
+                mcp = has_mcp_tools,
                 has_attachment = !options.attachments.is_empty(),
                 "AgentRuntime: requesting Qwen agent"
             );
@@ -763,6 +777,7 @@ fn build_provider_agent(
                 temp,
                 None,
                 search_tools,
+                mcp_tools,
                 options.max_turns,
             );
 
@@ -772,6 +787,7 @@ fn build_provider_agent(
                 base_url = %effective_base_url,
                 exa = exa_enabled,
                 octen = octen_enabled,
+                mcp = has_mcp_tools,
                 has_attachment = !options.attachments.is_empty(),
                 "AgentRuntime: requesting local agent"
             );

@@ -221,6 +221,7 @@ pub async fn extract_table_data_with_search_tools_and_fallback(
         base_url: base_url_override.map(ToString::to_string),
         attachments: attachments.to_vec(),
         search_tools: search_tools_selection,
+        mcp_tools: crate::agents::tools::ResolvedMcpTools::empty(),
         fallback_models: fallback_models.to_vec(),
         exhausted_models: tracker.clone(),
         max_turns: None,

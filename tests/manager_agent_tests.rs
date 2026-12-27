@@ -371,7 +371,17 @@ fn test_role_registry_defaults_aliases_and_custom_override() {
 
     // Default registry
     let mut registry = RoleRegistry::with_defaults();
-    assert_eq!(registry.list().len(), 6);
+    assert_eq!(registry.list().len(), 7);
+    assert_eq!(
+        registry.get_by_name("data-architect").unwrap().role,
+        AgentRole::DataArchitect
+    );
+    let data_arch = registry.get(&AgentRole::DataArchitect).unwrap();
+    assert!(data_arch.allow_mcp_tools);
+    assert!(!data_arch.allow_search_tools);
+    assert!(!data_arch.enable_grounding);
+    assert_eq!(data_arch.max_turns, Some(15));
+    assert!(registry.describe_for_manager().contains("mcp_tools"));
     assert_eq!(
         registry.get_by_name("fact-checker").unwrap().role,
         AgentRole::FactChecker
@@ -397,7 +407,7 @@ fn test_role_registry_defaults_aliases_and_custom_override() {
         .with_model("custom-model-v1")
         .with_temperature(0.3),
     );
-    assert_eq!(registry.list().len(), 7);
+    assert_eq!(registry.list().len(), 8);
     assert_eq!(
         registry
             .get_by_name("Custom-Role")
@@ -423,7 +433,7 @@ fn test_role_registry_defaults_aliases_and_custom_override() {
     .with_provider("qwen")
     .with_model("qwen-plus");
     let registry = registry.with_role(overridden);
-    assert_eq!(registry.list().len(), 7);
+    assert_eq!(registry.list().len(), 8);
     let researcher = registry.get(&AgentRole::Researcher).unwrap();
     assert_eq!(researcher.description, "Overridden researcher description");
     assert_eq!(researcher.provider.as_deref(), Some("qwen"));
@@ -720,7 +730,13 @@ async fn test_portable_tools_direct_calls_and_unredacted_error_mapping() {
 
     // 1. ListRolesTool valid call
     let list_out = list_tool.call(ListRolesArgs {}).await.unwrap();
-    assert_eq!(list_out.roles.len(), 6);
+    assert_eq!(list_out.roles.len(), 7);
+    assert!(
+        list_out
+            .roles
+            .iter()
+            .any(|r| r.role == "data_architect" && r.allow_mcp_tools && !r.allow_search_tools)
+    );
     assert_eq!(list_out.remaining_spawns, 2);
     assert_eq!(list_out.max_spawns, 2);
     assert!(list_out.summary.contains("researcher"));

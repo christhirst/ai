@@ -1,7 +1,8 @@
 use crate::agents::{
     AgentRole, AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent,
-    ManagerConfig, RoleExecutionRecord, RoleRegistry, RoleSpec, SearchToolsSelection,
-    TableExtractorAgent, normalize_thinking_level, resolve_provider_and_model,
+    ManagerConfig, McpSelection, ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec,
+    SearchToolsSelection, TableExtractorAgent, normalize_thinking_level, resolve_mcp_tools,
+    resolve_provider_and_model,
 };
 use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
@@ -255,6 +256,9 @@ fn build_role_registry(
         if let Some(allow_search_tools) = custom.allow_search_tools {
             spec = spec.with_allow_search_tools(allow_search_tools);
         }
+        if let Some(allow_mcp_tools) = custom.allow_mcp_tools {
+            spec = spec.with_allow_mcp_tools(allow_mcp_tools);
+        }
         if let Some(max_turns) = custom.max_turns {
             if max_turns == 0 {
                 return Err(Status::invalid_argument(format!(
@@ -333,6 +337,7 @@ impl TablePopulatorServiceImpl {
             base_url: req.base_url.clone(),
             attachments: Vec::new(),
             search_tools,
+            mcp_tools: ResolvedMcpTools::empty(),
             fallback_models: req.fallback_models.clone(),
             exhausted_models: Some(ExhaustedModelTracker::new()),
             max_turns: None,
@@ -353,6 +358,7 @@ impl TablePopulatorServiceImpl {
             base_url: req.base_url.clone(),
             attachments: Vec::new(),
             search_tools,
+            mcp_tools: ResolvedMcpTools::empty(),
             fallback_models: req.fallback_models.clone(),
             exhausted_models: Some(ExhaustedModelTracker::new()),
             max_turns: None,
@@ -1097,6 +1103,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             base_url: req.base_url.clone(),
             attachments,
             search_tools,
+            mcp_tools: ResolvedMcpTools::empty(),
             fallback_models: req.fallback_models.clone(),
             exhausted_models: None,
             max_turns: None,
@@ -1653,6 +1660,22 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         }
 
         let search_tools = self.resolve_request_search_tools(&req)?;
+        let mcp_selection = McpSelection {
+            enabled: req.enable_mcp,
+            server_url: req.mcp_server_url.clone(),
+            auth_username: req.mcp_auth_username.clone(),
+            auth_password: req.mcp_auth_password.clone(),
+            bearer_token: req.mcp_bearer_token.clone(),
+            allowed_tools: req.mcp_allowed_tools.clone(),
+            target_database: req.target_database.clone(),
+        };
+        let mcp_tools = resolve_mcp_tools(&self.config, &mcp_selection)
+            .await
+            .map_err(|e| match e {
+                crate::agents::AgentError::Config(msg) => Status::invalid_argument(msg),
+                other => Status::internal(format!("Failed to initialize MCP tools: {other}")),
+            })?;
+
         let attachments = self
             .fetch_request_attachments(
                 req.s3_connection.as_deref(),
@@ -1663,13 +1686,21 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             .await?;
 
         let target_table = non_empty_trimmed(req.table_name.as_deref());
-        let effective_objective = if !objective.is_empty() {
+        let base_objective = if !objective.is_empty() {
             objective.clone()
         } else if target_table.is_some() {
             "Extract all relevant records matching the table schema from the attached S3 document(s)."
                 .to_string()
         } else {
             "Analyze the attached S3 document(s) and fulfill the requested objective.".to_string()
+        };
+        let target_database = non_empty_trimmed(req.target_database.as_deref());
+        let effective_objective = if let Some(ref db_name) = target_database {
+            format!(
+                "{base_objective}\n\nTARGET SURREALDB DATABASE: '{db_name}'. Use or create this database via the MCP tools (NEVER target 'main')."
+            )
+        } else {
+            base_objective
         };
 
         let table_ctx = if let Some(ref table_name) = target_table {
@@ -1704,6 +1735,8 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             grounding = enable_grounding,
             exa = search_tools.enable_exa,
             octen = search_tools.enable_octen,
+            mcp_tools_count = mcp_tools.tool_names().len(),
+            target_database = ?target_database,
             has_attachments = !attachments.is_empty(),
             "RunManagerAgent starting orchestration"
         );
@@ -1711,6 +1744,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let guard_label = target_table.unwrap_or_else(|| "<manager>".to_string());
         let mut disconnect_guard = CallerDisconnectGuard::new("RunManagerAgent", guard_label);
         let this = self.clone();
+        let mcp_tools_cleanup = mcp_tools.clone();
         let options = AgentRunOptions {
             provider: req.provider,
             model: req.model,
@@ -1721,6 +1755,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             base_url: req.base_url,
             attachments,
             search_tools,
+            mcp_tools,
             fallback_models: req.fallback_models,
             exhausted_models: Some(ExhaustedModelTracker::new()),
             max_turns: None,
@@ -1729,7 +1764,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let handle = tokio::spawn(async move {
             let manager = ManagerAgent::with_config(Arc::clone(&this.config), manager_config);
 
-            if let Some((table_name, db, prepared)) = table_ctx {
+            let outcome = if let Some((table_name, db, prepared)) = table_ctx {
                 let (records, run_result) = manager
                     .run_for_table_extraction(
                         &table_name,
@@ -1799,7 +1834,12 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                     records_count: 0,
                     data_json: String::new(),
                 }))
+            };
+
+            if mcp_tools_cleanup.has_any() {
+                mcp_tools_cleanup.close_all().await;
             }
+            outcome
         });
 
         let result = handle.await.map_err(|e| {
@@ -1951,6 +1991,7 @@ mod tests {
             enable_grounding: Some(false),
             allow_search_tools: Some(false),
             max_turns: Some(4),
+            allow_mcp_tools: Some(false),
         }];
         let enabled = vec!["researcher".to_string(), "legal_auditor".to_string()];
 

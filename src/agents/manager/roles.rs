@@ -13,6 +13,7 @@ pub enum AgentRole {
     Analyst,
     Reviewer,
     Summarizer,
+    DataArchitect,
     Custom(String),
 }
 
@@ -26,6 +27,7 @@ impl AgentRole {
             Self::Analyst => "analyst",
             Self::Reviewer => "reviewer",
             Self::Summarizer => "summarizer",
+            Self::DataArchitect => "data_architect",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -71,6 +73,7 @@ impl FromStr for AgentRole {
             "analyst" => Ok(Self::Analyst),
             "reviewer" => Ok(Self::Reviewer),
             "summarizer" => Ok(Self::Summarizer),
+            "dataarchitect" => Ok(Self::DataArchitect),
             _ => Ok(Self::Custom(trimmed.to_string())),
         }
     }
@@ -88,6 +91,7 @@ pub struct RoleSpec {
     pub thinking_level: Option<String>,
     pub enable_grounding: bool,
     pub allow_search_tools: bool,
+    pub allow_mcp_tools: bool,
     pub max_turns: Option<usize>,
 }
 
@@ -108,6 +112,7 @@ impl RoleSpec {
             thinking_level: None,
             enable_grounding: false,
             allow_search_tools: false,
+            allow_mcp_tools: false,
             max_turns: None,
         }
     }
@@ -157,6 +162,12 @@ impl RoleSpec {
     /// Controls whether external search tools (Exa / Octen) configured on the parent run are exposed to this role.
     pub fn with_allow_search_tools(mut self, allow_search_tools: bool) -> Self {
         self.allow_search_tools = allow_search_tools;
+        self
+    }
+
+    /// Controls whether MCP tools (e.g. `solid-api` SurrealDB schema/CRUD tools) configured on the parent run are exposed to this role.
+    pub fn with_allow_mcp_tools(mut self, allow_mcp_tools: bool) -> Self {
+        self.allow_mcp_tools = allow_mcp_tools;
         self
     }
 
@@ -240,6 +251,25 @@ impl RoleRegistry {
                     "You are a clear, concise synthesis and summarization specialist. Distill the provided inputs into an accurate, well-structured final response that preserves critical facts, caveats, and source citations.",
                 ),
             )
+            .with_role(
+                RoleSpec::new(
+                    AgentRole::DataArchitect,
+                    "Creates SurrealDB databases, SCHEMAFULL tables, typed fields, and unique indexes via solid-api MCP tools, persists researched records, and verifies stored schemas and row counts.",
+                    "You are a SurrealDB data architect operating through solid-api MCP tools.\n\
+                     Available typed tools include: list_databases, create_database, list_tables, create_table, define_field, define_index, describe_table, upsert_records, query_records, delete_records.\n\
+                     Strict rules:\n\
+                     1. NEVER target, modify, or create tables inside the protected 'main' database.\n\
+                     2. Inspect existing databases with list_databases and create a dedicated, clearly named research database with create_database when needed.\n\
+                     3. Design clean SCHEMAFULL tables with typed fields (e.g. string, option<string>, int, float, bool, datetime, array<string>) and unique indexes (define_index) for natural keys to keep upserts idempotent.\n\
+                     4. Verify every table schema with describe_table before inserting data.\n\
+                     5. Persist researched records with upsert_records (use RFC3339/ISO-8601 strings for datetime fields and omit or null optional fields safely).\n\
+                     6. Verify stored data with query_records and return a concise summary listing the database name, created tables, field definitions, indexes, and exact row counts.",
+                )
+                .with_allow_mcp_tools(true)
+                .with_allow_search_tools(false)
+                .with_enable_grounding(false)
+                .with_max_turns(15),
+            )
     }
 
     /// Registers or replaces a [`RoleSpec`], matching case- and separator-insensitively by role name.
@@ -292,6 +322,9 @@ impl RoleRegistry {
             let mut capabilities = Vec::new();
             if spec.allow_search_tools {
                 capabilities.push("search_tools".to_string());
+            }
+            if spec.allow_mcp_tools {
+                capabilities.push("mcp_tools".to_string());
             }
             if spec.enable_grounding {
                 capabilities.push("grounding".to_string());

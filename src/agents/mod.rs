@@ -38,9 +38,11 @@ pub use schema::{
 };
 pub use tools::{
     ExaContentsArgs, ExaContentsOutput, ExaContentsTool, ExaResultItem, ExaSearchArgs,
-    ExaSearchOutput, ExaSearchTool, ExaToolError, OctenExtractArgs, OctenExtractOutput,
-    OctenExtractTool, OctenResultItem, OctenSearchArgs, OctenSearchOutput, OctenSearchTool,
-    OctenToolError, ResolvedSearchTools, SearchToolsSelection, build_agent_with_search_tools,
-    build_search_tool_instructions, normalize_exa_date, parse_octen_results,
-    resolve_search_tool_instances,
+    ExaSearchOutput, ExaSearchTool, ExaToolError, McpSelection, McpToolDef, McpToolError,
+    McpTransportClient, OctenExtractArgs, OctenExtractOutput, OctenExtractTool, OctenResultItem,
+    OctenSearchArgs, OctenSearchOutput, OctenSearchTool, OctenToolError, ResolvedMcpTool,
+    ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, StdioMcpClient,
+    StreamableHttpMcpClient, build_agent_with_search_tools, build_agent_with_tools,
+    build_mcp_tool_instructions, build_search_tool_instructions, connect_mcp_server,
+    normalize_exa_date, parse_octen_results, resolve_mcp_tools, resolve_search_tool_instances,
 };

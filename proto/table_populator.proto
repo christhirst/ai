@@ -323,6 +323,7 @@ message AgentRoleSpec {
   optional bool enable_grounding = 8;
   optional bool allow_search_tools = 9;
   optional uint32 max_turns = 10;
+  optional bool allow_mcp_tools = 11;
 }
 
 // Request to execute the ManagerAgent orchestrator over an objective (and optional target SurrealDB table).
@@ -355,6 +356,13 @@ message RunManagerAgentRequest {
   optional string database = 26;
   optional string define_table_sql = 27;
   repeated string omit_fields = 28;
+  optional bool enable_mcp = 29;
+  optional string mcp_server_url = 30;
+  optional string mcp_auth_username = 31;
+  optional string mcp_auth_password = 32;
+  optional string mcp_bearer_token = 33;
+  repeated string mcp_allowed_tools = 34;
+  optional string target_database = 35;
 }
 
 // Execution trace for a single spawned sub-agent invocation within a ManagerAgent run.
