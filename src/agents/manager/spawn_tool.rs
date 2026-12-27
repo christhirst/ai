@@ -280,7 +280,7 @@ impl SpawnCoordinator {
 
         let prev = self
             .spawned_count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 let next = current.checked_add(count)?;
                 if next <= self.max_spawns {
                     Some(next)

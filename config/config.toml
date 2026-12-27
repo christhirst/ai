@@ -129,6 +129,11 @@ well_known_url = "https://auth.ux-ti.com/api/realms/master/.well-known/openid-co
 [vault]
 enabled = true
 address = "https://secrets.ux-ti.com"
+# Primary authentication: AppRole (can also be set via OPENBAO_ROLE_ID / VAULT_ROLE_ID and OPENBAO_SECRET_ID / VAULT_SECRET_ID)
+# role_id = ""
+# secret_id = ""
+# auth_mount = "approle" # Optional AppRole auth mount path (alias: approle_mount)
+# Fallback authentication: static token (used only when role_id and secret_id are not configured)
 #token = "" # Can also be set via OPENBAO_TOKEN / VAULT_TOKEN env var
 namespace = "civo"
 mount = "kv"

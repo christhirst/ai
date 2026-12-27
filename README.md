@@ -161,7 +161,7 @@ All LLM prompt execution, structured extraction, investigative fact-checking, se
   - **OAuth 2.0 Bearer Tokens**: Validates JWTs via remote OIDC/OAuth2 JWKS endpoints (Keycloak, Auth0, Google), PEM public keys (RSA/EC), or HMAC shared secrets.
   - **Admin Basic Auth**: Authenticates administrative callers using `Basic <base64>` credentials.
 - **OpenBao / HashiCorp Vault Secret Management**:
-  - Resolves secrets at startup with a background token renewer that automatically extends lease durations before expiration.
+  - Authenticates via **AppRole (`role_id` + `secret_id`)** as the primary method (with static `token` strictly as a fallback when AppRole credentials are not configured), resolves secrets at startup, and runs a background token renewer that automatically extends lease durations before expiration.
 - **Dual Storage Modes**:
   - Operates on an embedded in-memory database (`mem://`) for testing, or remote SurrealDB clusters (`ws://`, `wss://`, `http://`, `https://`).
 
@@ -561,11 +561,18 @@ audience = "ai-grpc-service"
 [vault]
 enabled = false
 address = "https://secrets.example.com"
+# Primary authentication: AppRole (recommended via env vars OPENBAO_ROLE_ID / OPENBAO_SECRET_ID or VAULT_ROLE_ID / VAULT_SECRET_ID)
+# role_id = "YOUR_APPROLE_ROLE_ID"
+# secret_id = "YOUR_APPROLE_SECRET_ID"
+auth_mount = "approle"      # Optional AppRole auth mount path (alias: approle_mount)
+# Fallback authentication: static token (used only when role_id and secret_id are not set)
+# token = "YOUR_VAULT_TOKEN"
 mount = "secret"
 path = "ai"
 namespace = "corp"
 kv_version = 2
 auto_renew = true
+# renew_increment = "1h"
 
 [vault.keys]
 # gemini_api_key = ["gemini_api_key", "api_key"]
@@ -619,13 +626,24 @@ auto_renew = true
 | `AWS_SECRET_ACCESS_KEY` | S3 secret key | `minioadmin` |
 | `GRPC_HOST` | gRPC server bind address | `127.0.0.1` or `0.0.0.0` |
 | `GRPC_PORT` | gRPC server listening port | `50051` |
-| `VAULT_ENABLED` | Enable OpenBao / Vault secret resolution | `true` / `false` |
-| `VAULT_ADDR` | Vault server address | `https://vault.internal:8200` |
-| `VAULT_TOKEN` / `OPENBAO_TOKEN` | Vault authentication token | `s.xyz...` |
-| `VAULT_NAMESPACE` | Vault enterprise / OpenBao namespace | `corp` |
-| `VAULT_MOUNT` | KV secret engine mount path | `secret` |
-| `VAULT_PATH` | Secret path inside mount | `ai` |
-| `VAULT_AUTO_RENEW` | Automatically renew Vault token lease | `true` |
+| `VAULT_ENABLED` / `OPENBAO_ENABLED` / `APP_VAULT_ENABLED` | Enable OpenBao / Vault secret resolution | `true` / `false` |
+| `VAULT_ADDR` / `OPENBAO_ADDR` / `APP_VAULT_ADDR` | OpenBao / Vault server address | `https://vault.internal:8200` |
+| `VAULT_ROLE_ID` / `OPENBAO_ROLE_ID` / `APP_VAULT_ROLE_ID` *(aliases: `VAULT_APPROLE_ROLE_ID`, `OPENBAO_APPROLE_ROLE_ID`)* | **Primary auth**: AppRole Role ID (must be set together with `*_SECRET_ID`) | `a1b2c3d4-...` |
+| `VAULT_SECRET_ID` / `OPENBAO_SECRET_ID` / `APP_VAULT_SECRET_ID` *(aliases: `VAULT_APPROLE_SECRET_ID`, `OPENBAO_APPROLE_SECRET_ID`)* | **Primary auth**: AppRole Secret ID (must be set together with `*_ROLE_ID`) | `e5f6g7h8-...` |
+| `VAULT_AUTH_MOUNT` / `OPENBAO_AUTH_MOUNT` / `APP_VAULT_AUTH_MOUNT` *(aliases: `VAULT_APPROLE_MOUNT`, `OPENBAO_APPROLE_MOUNT`, `APP_VAULT_APPROLE_MOUNT`)* | AppRole auth engine mount path (`/v1/auth/<mount>/login`) | `approle` |
+| `VAULT_TOKEN` / `OPENBAO_TOKEN` / `APP_VAULT_TOKEN` | **Fallback auth**: Static OpenBao / Vault token (used only when `role_id` and `secret_id` are not configured) | `s.xyz...` |
+| `VAULT_NAMESPACE` / `OPENBAO_NAMESPACE` / `APP_VAULT_NAMESPACE` | OpenBao / Vault namespace | `corp` |
+| `VAULT_MOUNT` / `OPENBAO_MOUNT` / `APP_VAULT_MOUNT` | KV secret engine mount path | `secret` |
+| `VAULT_PATH` / `OPENBAO_PATH` / `APP_VAULT_PATH` | Secret path inside KV mount | `ai` |
+| `VAULT_KV_VERSION` / `OPENBAO_KV_VERSION` / `APP_VAULT_KV_VERSION` | KV secret engine version (`1` or `2`) | `2` |
+| `VAULT_AUTO_RENEW` / `OPENBAO_AUTO_RENEW` / `APP_VAULT_AUTO_RENEW` | Automatically renew OpenBao / Vault token lease | `true` |
+| `VAULT_RENEW_INCREMENT` / `OPENBAO_RENEW_INCREMENT` / `APP_VAULT_RENEW_INCREMENT` | Optional lease renewal increment | `1h` |
+
+> [!NOTE]
+> OpenBao / Vault authentication follows strict fail-fast rules:
+> - When both `role_id` and `secret_id` are set, AppRole login is used and any login error fails startup immediately (it does **not** fall back to `token`).
+> - Setting only one of `role_id` or `secret_id` fails startup with an incomplete credentials error, even if a static `token` is also present.
+> - Static `token` is used only as a fallback when neither `role_id` nor `secret_id` is configured.
 
 ---
 

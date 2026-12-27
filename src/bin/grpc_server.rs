@@ -8,7 +8,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let mut config = AppConfig::load().await?;
-    let _vault_renewer = config.vault.start_token_renewer()?;
+    let _vault_renewer = config.vault.start_token_renewer().await?;
     if _vault_renewer.is_some() {
         println!("OpenBao/Vault automated token renewal: active.");
     }

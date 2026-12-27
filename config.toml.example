@@ -162,6 +162,11 @@ admin_user = "admin"
 # Note: If enabled and connection is not possible or secrets are missing, startup will fail.
 enabled = false
 address = "http://127.0.0.1:8200"
+# Primary authentication: AppRole (can also be set via OPENBAO_ROLE_ID / VAULT_ROLE_ID and OPENBAO_SECRET_ID / VAULT_SECRET_ID)
+# role_id = "YOUR_APPROLE_ROLE_ID"
+# secret_id = "YOUR_APPROLE_SECRET_ID"
+# auth_mount = "approle" # Optional AppRole auth mount path (alias: approle_mount; env: OPENBAO_AUTH_MOUNT / VAULT_AUTH_MOUNT)
+# Fallback authentication: static token (used ONLY when role_id and secret_id are not configured)
 # token = "YOUR_VAULT_TOKEN" # Can also be set via VAULT_TOKEN / OPENBAO_TOKEN env var
 mount = "secret"
 path = "ai"

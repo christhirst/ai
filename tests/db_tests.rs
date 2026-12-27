@@ -427,6 +427,56 @@ async fn test_vault_env_overrides() {
 }
 
 #[tokio::test]
+async fn test_vault_approle_env_overrides() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        std::env::set_var("GEMINI_API_KEY", "test_key");
+        std::env::set_var("VAULT_ENABLED", "false");
+        std::env::set_var("OPENBAO_ROLE_ID", "openbao_role_123");
+        std::env::set_var("OPENBAO_SECRET_ID", "openbao_secret_456");
+        std::env::set_var("OPENBAO_AUTH_MOUNT", "openbao_approle");
+    }
+
+    let config = AppConfig::load_from_config().expect("load_from_config should succeed");
+    assert_eq!(config.vault.role_id.as_deref(), Some("openbao_role_123"));
+    assert_eq!(
+        config.vault.secret_id.as_deref(),
+        Some("openbao_secret_456")
+    );
+    assert_eq!(config.vault.auth_mount, "openbao_approle");
+
+    // VAULT_* variables take precedence over OPENBAO_* aliases
+    unsafe {
+        std::env::set_var("VAULT_ROLE_ID", "vault_role_789");
+        std::env::set_var("VAULT_SECRET_ID", "vault_secret_012");
+        std::env::set_var("VAULT_AUTH_MOUNT", "vault_approle");
+    }
+
+    let config2 = AppConfig::load_from_config().expect("load_from_config should succeed");
+    assert_eq!(config2.vault.role_id.as_deref(), Some("vault_role_789"));
+    assert_eq!(config2.vault.secret_id.as_deref(), Some("vault_secret_012"));
+    assert_eq!(config2.vault.auth_mount, "vault_approle");
+
+    // VAULT_APPROLE_MOUNT alias applies when *_AUTH_MOUNT variables are unset
+    unsafe {
+        std::env::remove_var("VAULT_AUTH_MOUNT");
+        std::env::remove_var("OPENBAO_AUTH_MOUNT");
+        std::env::set_var("VAULT_APPROLE_MOUNT", "vault_approle_alias");
+    }
+
+    let config3 = AppConfig::load_from_config().expect("load_from_config should succeed");
+    assert_eq!(config3.vault.auth_mount, "vault_approle_alias");
+
+    unsafe {
+        std::env::remove_var("OPENBAO_ROLE_ID");
+        std::env::remove_var("OPENBAO_SECRET_ID");
+        std::env::remove_var("VAULT_ROLE_ID");
+        std::env::remove_var("VAULT_SECRET_ID");
+        std::env::remove_var("VAULT_APPROLE_MOUNT");
+    }
+}
+
+#[tokio::test]
 async fn test_vault_auto_renew_env_overrides() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
@@ -477,7 +527,7 @@ async fn test_vault_token_renewer_disabled_returns_none() {
         enabled: false,
         ..Default::default()
     };
-    let renewer = config.start_token_renewer().unwrap();
+    let renewer = config.start_token_renewer().await.unwrap();
     assert!(renewer.is_none());
 }
 
@@ -493,6 +543,7 @@ async fn test_vault_token_renewer_spawns_and_cancels() {
 
     let mut renewer = config
         .start_token_renewer()
+        .await
         .unwrap()
         .expect("Should return Some(RenewerHandle)");
     assert!(!renewer.is_finished());

@@ -5,7 +5,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use vaultrs::api::AuthInfo;
 use vaultrs::api::token::responses::LookupTokenResponse;
-use vaultrs::client::{VaultClient, VaultClientSettingsBuilder};
+use vaultrs::client::{Client, VaultClient, VaultClientSettingsBuilder};
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -16,9 +16,23 @@ pub enum VaultError {
     ClientBuild(String),
 
     #[error(
-        "OpenBao/Vault integration is enabled, but no authentication token was provided. Please set VAULT_TOKEN / OPENBAO_TOKEN or vault.token in config"
+        "OpenBao/Vault integration is enabled, but no authentication credentials were provided. Please set VAULT_ROLE_ID / OPENBAO_ROLE_ID and VAULT_SECRET_ID / OPENBAO_SECRET_ID (or vault.role_id and vault.secret_id in config), or provide a fallback token via VAULT_TOKEN / OPENBAO_TOKEN or vault.token"
     )]
-    MissingToken,
+    MissingCredentials,
+
+    #[error(
+        "Incomplete OpenBao/Vault AppRole credentials: both role_id and secret_id are required (missing {missing}). Set both VAULT_ROLE_ID / OPENBAO_ROLE_ID and VAULT_SECRET_ID / OPENBAO_SECRET_ID (or vault.role_id and vault.secret_id)"
+    )]
+    IncompleteAppRoleCredentials { missing: &'static str },
+
+    #[error(
+        "Failed to authenticate to OpenBao/Vault using AppRole at mount '{auth_mount}': {source}"
+    )]
+    AppRoleLogin {
+        auth_mount: String,
+        #[source]
+        source: vaultrs::error::ClientError,
+    },
 
     #[error(
         "Failed to read secret from OpenBao/Vault (KV v{kv_version}) at mount '{mount}', path '{path}': {source}"
@@ -44,14 +58,22 @@ pub enum VaultError {
     InvalidKvVersion(u32),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct VaultConfig {
     #[serde(default = "default_vault_enabled")]
     pub enabled: bool,
     #[serde(default = "default_vault_address")]
     pub address: String,
     #[serde(default)]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub secret_id: Option<String>,
+    #[serde(default = "default_vault_auth_mount", alias = "approle_mount")]
+    pub auth_mount: String,
+    #[serde(default)]
     pub token: Option<String>,
+    #[serde(skip)]
+    pub active_token: Option<String>,
     #[serde(default = "default_vault_mount")]
     pub mount: String,
     #[serde(default = "default_vault_path")]
@@ -68,12 +90,40 @@ pub struct VaultConfig {
     pub keys: VaultKeysConfig,
 }
 
+impl std::fmt::Debug for VaultConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultConfig")
+            .field("enabled", &self.enabled)
+            .field("address", &self.address)
+            .field("role_id", &self.role_id)
+            .field("secret_id", &self.secret_id.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_mount", &self.auth_mount)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "active_token",
+                &self.active_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("mount", &self.mount)
+            .field("path", &self.path)
+            .field("namespace", &self.namespace)
+            .field("kv_version", &self.kv_version)
+            .field("auto_renew", &self.auto_renew)
+            .field("renew_increment", &self.renew_increment)
+            .field("keys", &self.keys)
+            .finish()
+    }
+}
+
 impl Default for VaultConfig {
     fn default() -> Self {
         Self {
             enabled: default_vault_enabled(),
             address: default_vault_address(),
+            role_id: None,
+            secret_id: None,
+            auth_mount: default_vault_auth_mount(),
             token: None,
+            active_token: None,
             mount: default_vault_mount(),
             path: default_vault_path(),
             namespace: None,
@@ -420,6 +470,10 @@ pub fn default_vault_address() -> String {
     "http://127.0.0.1:8200".to_string()
 }
 
+pub fn default_vault_auth_mount() -> String {
+    "approle".to_string()
+}
+
 pub fn default_vault_mount() -> String {
     "secret".to_string()
 }
@@ -436,15 +490,117 @@ pub fn default_vault_auto_renew() -> bool {
     true
 }
 
+fn clean_opt(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn normalized_auth_mount(auth_mount: &str) -> &str {
+    let trimmed = auth_mount.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        "approle"
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultAuthMethod<'a> {
+    AppRole {
+        role_id: &'a str,
+        secret_id: &'a str,
+        auth_mount: &'a str,
+    },
+    Token(&'a str),
+}
+
+/// Resolves the OpenBao/Vault authentication method from `VaultConfig`.
+///
+/// Precedence:
+/// 1. AppRole (`role_id` + `secret_id`) when both are present.
+/// 2. Error (`IncompleteAppRoleCredentials`) when only one of `role_id` / `secret_id` is set.
+/// 3. Static `token` fallback only when neither `role_id` nor `secret_id` is configured.
+/// 4. Error (`MissingCredentials`) when no credentials are configured.
+pub fn resolve_auth_method(config: &VaultConfig) -> Result<VaultAuthMethod<'_>, VaultError> {
+    let role_id = clean_opt(config.role_id.as_deref());
+    let secret_id = clean_opt(config.secret_id.as_deref());
+
+    match (role_id, secret_id) {
+        (Some(role_id), Some(secret_id)) => Ok(VaultAuthMethod::AppRole {
+            role_id,
+            secret_id,
+            auth_mount: normalized_auth_mount(&config.auth_mount),
+        }),
+        (Some(_), None) => Err(VaultError::IncompleteAppRoleCredentials {
+            missing: "secret_id",
+        }),
+        (None, Some(_)) => Err(VaultError::IncompleteAppRoleCredentials { missing: "role_id" }),
+        (None, None) => clean_opt(config.token.as_deref())
+            .map(VaultAuthMethod::Token)
+            .ok_or(VaultError::MissingCredentials),
+    }
+}
+
+fn build_vault_client(
+    address: &str,
+    token: &str,
+    namespace: Option<&str>,
+) -> Result<VaultClient, VaultError> {
+    let mut builder = VaultClientSettingsBuilder::default();
+    builder.address(address);
+    // Always set token explicitly (even "") so vaultrs never silently reads $VAULT_TOKEN.
+    builder.token(token);
+    if let Some(ns) = clean_opt(namespace) {
+        builder.namespace(Some(ns.to_string()));
+    }
+
+    let settings = builder
+        .build()
+        .map_err(|e| VaultError::ClientBuild(e.to_string()))?;
+
+    VaultClient::new(settings).map_err(|e| VaultError::ClientBuild(e.to_string()))
+}
+
 impl VaultConfig {
+    /// Connects a `VaultClient`, reusing `active_token` if already authenticated,
+    /// otherwise authenticating via AppRole (primary) or static token (fallback)
+    /// and caching the resulting token in `active_token`.
+    pub async fn connect_client(&mut self) -> Result<VaultClient, VaultError> {
+        if let Some(active) = clean_opt(self.active_token.as_deref()) {
+            return build_vault_client(&self.address, active, self.namespace.as_deref());
+        }
+
+        let client = create_vault_client(self).await?;
+        self.active_token = Some(client.settings().token.clone());
+        Ok(client)
+    }
+
+    /// Fetches secret data from OpenBao/Vault and caches any acquired session token
+    /// in `active_token` so `start_token_renewer()` can reuse it without logging in again.
+    pub async fn fetch_secrets(
+        &mut self,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, VaultError> {
+        if !self.enabled {
+            return Ok(serde_json::Map::new());
+        }
+        let client = self.connect_client().await?;
+        fetch_secrets(&client, &self.mount, &self.path, self.kv_version).await
+    }
+
     /// Starts the automated background token renewer if `enabled` and `auto_renew` are both true.
+    /// Reuses `active_token` if already authenticated; otherwise authenticates via AppRole or
+    /// static token fallback.
     /// Returns `Ok(Some(RenewerHandle))` if spawned, or `Ok(None)` if disabled.
-    pub fn start_token_renewer(&self) -> Result<Option<RenewerHandle>, VaultError> {
+    pub async fn start_token_renewer(&self) -> Result<Option<RenewerHandle>, VaultError> {
         if !self.enabled || !self.auto_renew {
             return Ok(None);
         }
 
-        let client = create_vault_client(self)?;
+        let client = if let Some(active) = clean_opt(self.active_token.as_deref()) {
+            build_vault_client(&self.address, active, self.namespace.as_deref())?
+        } else {
+            create_vault_client(self).await?
+        };
+
         let options = TokenRenewalOptions {
             increment: self.renew_increment.clone(),
             ..Default::default()
@@ -454,30 +610,50 @@ impl VaultConfig {
     }
 }
 
-/// Builds a `VaultClient` from the provided `VaultConfig`.
-pub fn create_vault_client(config: &VaultConfig) -> Result<VaultClient, VaultError> {
-    let token = config
-        .token
-        .as_ref()
-        .filter(|t| !t.trim().is_empty())
-        .ok_or(VaultError::MissingToken)?;
+/// Builds and authenticates a `VaultClient` from the provided `VaultConfig`.
+///
+/// Uses AppRole (`role_id` + `secret_id`) as the primary authentication method and falls back
+/// to static `token` only when neither `role_id` nor `secret_id` is configured.
+pub async fn create_vault_client(config: &VaultConfig) -> Result<VaultClient, VaultError> {
+    match resolve_auth_method(config)? {
+        VaultAuthMethod::AppRole {
+            role_id,
+            secret_id,
+            auth_mount,
+        } => {
+            tracing::info!(
+                "Authenticating to OpenBao/Vault using AppRole (auth mount: '{auth_mount}')"
+            );
+            let mut client = build_vault_client(&config.address, "", config.namespace.as_deref())?;
+            let auth_info = vaultrs::auth::approle::login(&client, auth_mount, role_id, secret_id)
+                .await
+                .map_err(|source| VaultError::AppRoleLogin {
+                    auth_mount: auth_mount.to_string(),
+                    source,
+                })?;
 
-    let mut builder = VaultClientSettingsBuilder::default();
-    builder.address(&config.address);
-    builder.token(token);
-    if let Some(ref ns) = config.namespace
-        && !ns.trim().is_empty()
-    {
-        builder.namespace(Some(ns.clone()));
+            if auth_info.client_token.trim().is_empty() {
+                return Err(VaultError::ClientBuild(
+                    "OpenBao/Vault AppRole login succeeded but returned an empty client_token"
+                        .to_string(),
+                ));
+            }
+
+            client.set_token(&auth_info.client_token);
+            tracing::info!(
+                "OpenBao/Vault AppRole login succeeded (lease_duration: {}s, renewable: {})",
+                auth_info.lease_duration,
+                auth_info.renewable
+            );
+            Ok(client)
+        }
+        VaultAuthMethod::Token(token) => {
+            tracing::info!(
+                "Authenticating to OpenBao/Vault using static token fallback (role_id/secret_id not configured)"
+            );
+            build_vault_client(&config.address, token, config.namespace.as_deref())
+        }
     }
-
-    let settings = builder
-        .build()
-        .map_err(|e| VaultError::ClientBuild(e.to_string()))?;
-
-    let client = VaultClient::new(settings).map_err(|e| VaultError::ClientBuild(e.to_string()))?;
-
-    Ok(client)
 }
 
 /// Fetches secret data from OpenBao/Vault at the configured mount and path using KV v1 or KV v2.
@@ -523,7 +699,11 @@ pub async fn fetch_secrets_from_config(
     if !config.enabled {
         return Ok(serde_json::Map::new());
     }
-    let client = create_vault_client(config)?;
+    let client = if let Some(active) = clean_opt(config.active_token.as_deref()) {
+        build_vault_client(&config.address, active, config.namespace.as_deref())?
+    } else {
+        create_vault_client(config).await?
+    };
     fetch_secrets(&client, &config.mount, &config.path, config.kv_version).await
 }
 
@@ -768,6 +948,11 @@ mod tests {
         let config = VaultConfig::default();
         assert!(!config.enabled);
         assert_eq!(config.address, "http://127.0.0.1:8200");
+        assert!(config.role_id.is_none());
+        assert!(config.secret_id.is_none());
+        assert_eq!(config.auth_mount, "approle");
+        assert!(config.token.is_none());
+        assert!(config.active_token.is_none());
         assert_eq!(config.mount, "secret");
         assert_eq!(config.path, "ai");
         assert_eq!(config.kv_version, 2);
@@ -819,20 +1004,22 @@ mod tests {
         assert_eq!(calculate_sleep_duration(0, &options).as_secs(), 1);
     }
 
-    #[test]
-    fn test_create_vault_client_missing_token() {
+    #[tokio::test]
+    async fn test_create_vault_client_missing_credentials() {
         let config = VaultConfig {
             enabled: true,
             address: "http://127.0.0.1:8200".to_string(),
+            role_id: None,
+            secret_id: None,
             token: None,
             ..Default::default()
         };
-        let res = create_vault_client(&config);
-        assert!(matches!(res, Err(VaultError::MissingToken)));
+        let res = create_vault_client(&config).await;
+        assert!(matches!(res, Err(VaultError::MissingCredentials)));
     }
 
-    #[test]
-    fn test_create_vault_client_with_valid_settings() {
+    #[tokio::test]
+    async fn test_create_vault_client_with_valid_settings() {
         let config = VaultConfig {
             enabled: true,
             address: "http://127.0.0.1:8200".to_string(),
@@ -840,8 +1027,132 @@ mod tests {
             namespace: Some("test_ns".to_string()),
             ..Default::default()
         };
-        let res = create_vault_client(&config);
+        let res = create_vault_client(&config).await;
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn test_resolve_auth_method_precedence_and_partial_errors() {
+        // AppRole only
+        let cfg = VaultConfig {
+            role_id: Some("role-1".to_string()),
+            secret_id: Some("secret-1".to_string()),
+            auth_mount: "/custom_approle/".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_method(&cfg).unwrap(),
+            VaultAuthMethod::AppRole {
+                role_id: "role-1",
+                secret_id: "secret-1",
+                auth_mount: "custom_approle",
+            }
+        );
+
+        // AppRole takes precedence over fallback token; blank auth_mount defaults to "approle"
+        let cfg = VaultConfig {
+            role_id: Some("  role-2  ".to_string()),
+            secret_id: Some("  secret-2  ".to_string()),
+            auth_mount: "   ".to_string(),
+            token: Some("fallback-tok".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_method(&cfg).unwrap(),
+            VaultAuthMethod::AppRole {
+                role_id: "role-2",
+                secret_id: "secret-2",
+                auth_mount: "approle",
+            }
+        );
+
+        // Only role_id (without token)
+        let cfg = VaultConfig {
+            role_id: Some("role-only".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_auth_method(&cfg),
+            Err(VaultError::IncompleteAppRoleCredentials {
+                missing: "secret_id"
+            })
+        ));
+
+        // Only role_id (even with fallback token)
+        let cfg = VaultConfig {
+            role_id: Some("role-only".to_string()),
+            secret_id: Some("   ".to_string()),
+            token: Some("fallback-tok".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_auth_method(&cfg),
+            Err(VaultError::IncompleteAppRoleCredentials {
+                missing: "secret_id"
+            })
+        ));
+
+        // Only secret_id (without token)
+        let cfg = VaultConfig {
+            secret_id: Some("secret-only".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_auth_method(&cfg),
+            Err(VaultError::IncompleteAppRoleCredentials { missing: "role_id" })
+        ));
+
+        // Only secret_id (even with fallback token)
+        let cfg = VaultConfig {
+            role_id: Some("   ".to_string()),
+            secret_id: Some("secret-only".to_string()),
+            token: Some("fallback-tok".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_auth_method(&cfg),
+            Err(VaultError::IncompleteAppRoleCredentials { missing: "role_id" })
+        ));
+
+        // Static token fallback
+        let cfg = VaultConfig {
+            token: Some("  fallback-tok  ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_auth_method(&cfg).unwrap(),
+            VaultAuthMethod::Token("fallback-tok")
+        );
+
+        // None / whitespace-only
+        let cfg = VaultConfig {
+            role_id: Some("   ".to_string()),
+            secret_id: Some("".to_string()),
+            token: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_auth_method(&cfg),
+            Err(VaultError::MissingCredentials)
+        ));
+    }
+
+    #[test]
+    fn test_vault_config_debug_redacts_secrets() {
+        let cfg = VaultConfig {
+            enabled: true,
+            role_id: Some("public-role-id".to_string()),
+            secret_id: Some("super-secret-id".to_string()),
+            token: Some("static-fallback-token".to_string()),
+            active_token: Some("active-session-token".to_string()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("public-role-id"));
+        assert!(!dbg.contains("super-secret-id"));
+        assert!(!dbg.contains("static-fallback-token"));
+        assert!(!dbg.contains("active-session-token"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[tokio::test]
@@ -963,6 +1274,7 @@ mod tests {
             token: Some("dummy_token".to_string()),
             ..Default::default()
         })
+        .await
         .unwrap();
 
         for invalid_ver in [0, 3, 99] {
@@ -1036,6 +1348,7 @@ mod tests {
             token: Some("dummy_token".to_string()),
             ..Default::default()
         })
+        .await
         .unwrap();
 
         let options = TokenRenewalOptions {
@@ -1057,5 +1370,263 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert!(paths[0].contains("/v1/auth/token/lookup-self"));
         assert!(paths[1].contains("/v1/auth/token/renew-self"));
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, Vec<(String, String)>, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "Unexpected EOF before HTTP headers finished");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = header_str.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                let name_lower = name.trim().to_ascii_lowercase();
+                let val_trimmed = value.trim().to_string();
+                if name_lower == "content-length" {
+                    content_length = val_trimmed.parse::<usize>().unwrap_or(0);
+                }
+                headers.push((name_lower, val_trimmed));
+            }
+        }
+
+        let body_start = header_end + 4;
+        while buf.len() - body_start < content_length {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "Unexpected EOF before HTTP body finished");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        let body = buf[body_start..body_start + content_length].to_vec();
+        (request_line, headers, body)
+    }
+
+    async fn write_http_json_response(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        reason: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[tokio::test]
+    async fn test_approle_login_fetch_secrets_and_renewer_reuses_token() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut stream).await;
+                recorded.push(req);
+
+                let body = match idx {
+                    0 => {
+                        r#"{"request_id":"req-1","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"hvs.approle-session-token","accessor":"acc-1","policies":["default"],"token_policies":["default"],"metadata":{"role_name":"ai"},"lease_duration":3600,"renewable":true,"entity_id":"ent-1","token_type":"service","orphan":true}}"#
+                    }
+                    1 => {
+                        r#"{"request_id":"req-2","lease_id":"","renewable":false,"lease_duration":0,"data":{"data":{"gemini_api_key":"secret_from_approle"},"metadata":{"created_time":"2026-01-01T00:00:00Z","deletion_time":"","custom_metadata":null,"destroyed":false,"version":1}},"wrap_info":null,"warnings":null,"auth":null}"#
+                    }
+                    2 => {
+                        r#"{"request_id":"req-3","lease_id":"","renewable":false,"lease_duration":0,"data":{"accessor":"acc-1","creation_time":1,"creation_ttl":3600,"display_name":"approle","entity_id":"ent-1","expire_time":null,"explicit_max_ttl":0,"id":"hvs.approle-session-token","identity_policies":null,"issue_time":null,"meta":null,"num_uses":0,"orphan":true,"path":"auth/custom_approle/login","policies":["default"],"renewable":true,"role":"ai","ttl":0},"wrap_info":null,"warnings":null,"auth":null}"#
+                    }
+                    _ => unreachable!(),
+                };
+                write_http_json_response(&mut stream, 200, "OK", body).await;
+            }
+            recorded
+        });
+
+        let mut config = VaultConfig {
+            enabled: true,
+            address: format!("http://{addr}"),
+            role_id: Some("my-role-id".to_string()),
+            secret_id: Some("my-secret-id".to_string()),
+            auth_mount: "custom_approle".to_string(),
+            token: Some("unused_fallback_token".to_string()),
+            namespace: Some("civo".to_string()),
+            mount: "kv".to_string(),
+            path: "ai/config".to_string(),
+            kv_version: 2,
+            auto_renew: true,
+            ..Default::default()
+        };
+
+        let secrets = config.fetch_secrets().await.unwrap();
+        assert_eq!(
+            secrets.get("gemini_api_key").and_then(|v| v.as_str()),
+            Some("secret_from_approle")
+        );
+        assert_eq!(
+            config.active_token.as_deref(),
+            Some("hvs.approle-session-token")
+        );
+
+        let renewer = config
+            .start_token_renewer()
+            .await
+            .unwrap()
+            .expect("Expected renewer handle");
+        tokio::time::timeout(Duration::from_secs(2), renewer.wait_for_completion())
+            .await
+            .expect("Renewer should exit cleanly on ttl=0")
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+
+        // Request 1: AppRole login with namespace and NO X-Vault-Token header
+        let (line0, headers0, body0) = &requests[0];
+        assert!(
+            line0.starts_with("POST /v1/auth/custom_approle/login "),
+            "{line0}"
+        );
+        assert_eq!(header_value(headers0, "x-vault-namespace"), Some("civo"));
+        assert_eq!(header_value(headers0, "x-vault-token"), None);
+        let login_json: serde_json::Value = serde_json::from_slice(body0).unwrap();
+        assert_eq!(login_json["role_id"], "my-role-id");
+        assert_eq!(login_json["secret_id"], "my-secret-id");
+
+        // Request 2: KV v2 read using the AppRole-issued token
+        let (line1, headers1, _) = &requests[1];
+        let target1 = line1.split_whitespace().nth(1).unwrap_or_default();
+        assert_eq!(line1.split_whitespace().next(), Some("GET"));
+        assert_eq!(target1.trim_end_matches('?'), "/v1/kv/data/ai/config");
+        assert_eq!(
+            header_value(headers1, "x-vault-token"),
+            Some("hvs.approle-session-token")
+        );
+        assert_eq!(header_value(headers1, "x-vault-namespace"), Some("civo"));
+
+        // Request 3: token lookup-self reusing the cached AppRole token (no second login)
+        let (line2, headers2, _) = &requests[2];
+        let target2 = line2.split_whitespace().nth(1).unwrap_or_default();
+        assert_eq!(line2.split_whitespace().next(), Some("GET"));
+        assert_eq!(target2.trim_end_matches('?'), "/v1/auth/token/lookup-self");
+        assert_eq!(
+            header_value(headers2, "x-vault-token"),
+            Some("hvs.approle-session-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_approle_login_failure_fails_fast_without_token_fallback() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            write_http_json_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                r#"{"errors":["invalid secret id"]}"#,
+            )
+            .await;
+            // Ensure no fallback KV request arrives
+            let second = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+            assert!(
+                second.is_err(),
+                "Expected no fallback request after AppRole login failure"
+            );
+            req
+        });
+
+        let mut config = VaultConfig {
+            enabled: true,
+            address: format!("http://{addr}"),
+            role_id: Some("bad-role".to_string()),
+            secret_id: Some("bad-secret".to_string()),
+            token: Some("valid_looking_fallback_token".to_string()),
+            ..Default::default()
+        };
+
+        let err = config.fetch_secrets().await.unwrap_err();
+        assert!(
+            matches!(err, VaultError::AppRoleLogin { .. }),
+            "Expected AppRoleLogin error, got: {err:?}"
+        );
+        assert!(config.active_token.is_none());
+
+        let (line, _, _) = server.await.unwrap();
+        assert!(line.starts_with("POST /v1/auth/approle/login "), "{line}");
+    }
+
+    #[tokio::test]
+    async fn test_static_token_fallback_fetches_secrets() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            let body = r#"{"request_id":"req-fb","lease_id":"","renewable":false,"lease_duration":0,"data":{"data":{"gemini_api_key":"secret_from_fallback_token"},"metadata":{"created_time":"2026-01-01T00:00:00Z","deletion_time":"","custom_metadata":null,"destroyed":false,"version":1}},"wrap_info":null,"warnings":null,"auth":null}"#;
+            write_http_json_response(&mut stream, 200, "OK", body).await;
+            req
+        });
+
+        let mut config = VaultConfig {
+            enabled: true,
+            address: format!("http://{addr}"),
+            role_id: None,
+            secret_id: None,
+            token: Some("fallback_static_tok".to_string()),
+            mount: "secret".to_string(),
+            path: "ai".to_string(),
+            kv_version: 2,
+            ..Default::default()
+        };
+
+        let secrets = config.fetch_secrets().await.unwrap();
+        assert_eq!(
+            secrets.get("gemini_api_key").and_then(|v| v.as_str()),
+            Some("secret_from_fallback_token")
+        );
+        assert_eq!(config.active_token.as_deref(), Some("fallback_static_tok"));
+
+        let (line, headers, _) = server.await.unwrap();
+        let target = line.split_whitespace().nth(1).unwrap_or_default();
+        assert_eq!(line.split_whitespace().next(), Some("GET"));
+        assert_eq!(target.trim_end_matches('?'), "/v1/secret/data/ai");
+        assert_eq!(
+            header_value(&headers, "x-vault-token"),
+            Some("fallback_static_tok")
+        );
     }
 }

@@ -293,8 +293,9 @@ fn default_grpc_port() -> u16 {
 }
 
 pub use crate::vault::{
-    VaultConfig, VaultKeysConfig, default_vault_address, default_vault_auto_renew,
-    default_vault_enabled, default_vault_kv_version, default_vault_mount, default_vault_path,
+    VaultConfig, VaultKeysConfig, default_vault_address, default_vault_auth_mount,
+    default_vault_auto_renew, default_vault_enabled, default_vault_kv_version, default_vault_mount,
+    default_vault_path,
 };
 
 fn parse_single_model_list_item(
@@ -1423,6 +1424,37 @@ impl AppConfig {
             config.vault.address = addr;
         }
 
+        if let Some(role_id) = first_trimmed_env(&[
+            "VAULT_ROLE_ID",
+            "OPENBAO_ROLE_ID",
+            "APP_VAULT_ROLE_ID",
+            "VAULT_APPROLE_ROLE_ID",
+            "OPENBAO_APPROLE_ROLE_ID",
+        ]) {
+            config.vault.role_id = Some(role_id);
+        }
+
+        if let Some(secret_id) = first_trimmed_env(&[
+            "VAULT_SECRET_ID",
+            "OPENBAO_SECRET_ID",
+            "APP_VAULT_SECRET_ID",
+            "VAULT_APPROLE_SECRET_ID",
+            "OPENBAO_APPROLE_SECRET_ID",
+        ]) {
+            config.vault.secret_id = Some(secret_id);
+        }
+
+        if let Some(auth_mount) = first_trimmed_env(&[
+            "VAULT_AUTH_MOUNT",
+            "OPENBAO_AUTH_MOUNT",
+            "APP_VAULT_AUTH_MOUNT",
+            "VAULT_APPROLE_MOUNT",
+            "OPENBAO_APPROLE_MOUNT",
+            "APP_VAULT_APPROLE_MOUNT",
+        ]) {
+            config.vault.auth_mount = auth_mount;
+        }
+
         if let Some(token) = first_trimmed_env(&["VAULT_TOKEN", "OPENBAO_TOKEN", "APP_VAULT_TOKEN"])
         {
             config.vault.token = Some(token);
@@ -2008,7 +2040,9 @@ impl AppConfig {
             return Ok(());
         }
 
-        let secret_map = crate::vault::fetch_secrets_from_config(&self.vault)
+        let secret_map = self
+            .vault
+            .fetch_secrets()
             .await
             .map_err(|e| ConfigError::Message(e.to_string()))?;
 
@@ -2250,7 +2284,9 @@ address = "http://127.0.0.1:8200"
             vault: VaultConfig {
                 enabled: true,
                 address: "http://127.0.0.1:8200".to_string(),
-                token: None, // No token!
+                role_id: None,
+                secret_id: None,
+                token: None, // No credentials!
                 mount: "secret".to_string(),
                 path: "ai".to_string(),
                 namespace: None,
@@ -2263,7 +2299,140 @@ address = "http://127.0.0.1:8200"
         let res = config.apply_vault_secrets().await;
         assert!(res.is_err());
         let err_msg = res.unwrap_err().to_string();
-        assert!(err_msg.contains("no authentication token was provided"));
+        assert!(err_msg.contains("no authentication credentials were provided"));
+    }
+
+    #[test]
+    fn test_deserialize_vault_approle_config_from_toml() {
+        let toml_str = r#"
+[vault]
+enabled = true
+address = "https://openbao.internal:8200"
+role_id = "role-abc"
+secret_id = "secret-xyz"
+auth_mount = "corp-approle"
+"#;
+        let c = Config::builder()
+            .add_source(File::from_str(toml_str, FileFormat::Toml))
+            .build()
+            .unwrap();
+        let config: AppConfig = c.try_deserialize().unwrap();
+        assert_eq!(config.vault.role_id.as_deref(), Some("role-abc"));
+        assert_eq!(config.vault.secret_id.as_deref(), Some("secret-xyz"));
+        assert_eq!(config.vault.auth_mount, "corp-approle");
+
+        // Verify approle_mount alias works without duplicate field errors
+        let toml_alias = r#"
+[vault]
+enabled = true
+role_id = "role-alias"
+secret_id = "secret-alias"
+approle_mount = "alias-mount"
+"#;
+        let c2 = Config::builder()
+            .add_source(File::from_str(toml_alias, FileFormat::Toml))
+            .build()
+            .unwrap();
+        let config2: AppConfig = c2.try_deserialize().unwrap();
+        assert_eq!(config2.vault.auth_mount, "alias-mount");
+    }
+
+    #[tokio::test]
+    async fn test_apply_vault_secrets_fails_when_partial_approle_even_with_token() {
+        let mut config = AppConfig {
+            vault: VaultConfig {
+                enabled: true,
+                address: "http://127.0.0.1:8200".to_string(),
+                role_id: Some("role-only".to_string()),
+                secret_id: None,
+                token: Some("fallback_token".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let res = config.apply_vault_secrets().await;
+        assert!(res.is_err());
+        let err_msg = res.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("Incomplete OpenBao/Vault AppRole credentials"),
+            "Unexpected error: {err_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_vault_secrets_with_approle_caches_active_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end + 4;
+                while buf.len() - body_start < content_length {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+
+                let body = if idx == 0 {
+                    r#"{"request_id":"r1","lease_id":"","renewable":false,"lease_duration":0,"data":null,"wrap_info":null,"warnings":null,"auth":{"client_token":"cached-approle-token","accessor":"a1","policies":["default"],"token_policies":["default"],"metadata":null,"lease_duration":1800,"renewable":true,"entity_id":"e1","token_type":"service","orphan":true}}"#
+                } else {
+                    r#"{"request_id":"r2","lease_id":"","renewable":false,"lease_duration":0,"data":{"data":{"gemini_api_key":"approle-loaded-gemini-key"},"metadata":{"created_time":"2026-01-01T00:00:00Z","deletion_time":"","custom_metadata":null,"destroyed":false,"version":1}},"wrap_info":null,"warnings":null,"auth":null}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut config = AppConfig {
+            gemini_api_key: "orig".to_string(),
+            vault: VaultConfig {
+                enabled: true,
+                address: format!("http://{addr}"),
+                role_id: Some("r-id".to_string()),
+                secret_id: Some("s-id".to_string()),
+                mount: "secret".to_string(),
+                path: "ai".to_string(),
+                kv_version: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        config.apply_vault_secrets().await.unwrap();
+        assert_eq!(config.gemini_api_key, "approle-loaded-gemini-key");
+        assert_eq!(
+            config.vault.active_token.as_deref(),
+            Some("cached-approle-token")
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]
