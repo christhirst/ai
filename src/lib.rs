@@ -7,11 +7,13 @@ pub mod prompt_typed;
 pub mod vault;
 
 pub use agents::{
-    AgentError, AgentRole, AgentRunOptions, AgentRunOutcome, ExhaustedModelTracker,
+    AgentError, AgentRole, AgentRunOptions, AgentRunOutcome, AutonomousGoalConfig,
+    AutonomousGoalReport, AutonomousProgressEvent, AutonomousResearchEngine, ExhaustedModelTracker,
     FactCheckOutcome, FactCheckerAgent, ManagerAgent, ManagerConfig, ManagerRunResult,
     McpSelection, McpToolDef, McpToolError, ResolvedMcpTool, ResolvedMcpTools, RoleExecutionRecord,
     RoleExecutor, RoleRegistry, RoleSpec, RoleTaskRequest, SearchToolsSelection,
-    TableExtractorAgent, build_mcp_tool_instructions, resolve_mcp_tools,
+    TableExtractorAgent, TopicKind, TopicProfile, VerifyEntriesConfig, VerifyEntriesReport,
+    build_mcp_tool_instructions, resolve_mcp_tools,
 };
 pub use config::{
     AppConfig, DatabaseConfig, ExecutionVariant, GrpcConfig, McpConfig, McpServerConfig,
