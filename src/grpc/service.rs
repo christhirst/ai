@@ -1,15 +1,17 @@
 use crate::agents::{
-    AgentError, AgentRole, AgentRunOptions, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent,
-    ManagerConfig, McpSelection, ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec,
-    SearchToolsSelection, TableExtractorAgent, normalize_thinking_level, resolve_mcp_tools,
-    resolve_provider_and_model,
+    AgentError, AgentRole, AgentRunOptions, AutonomousGoalConfig, AutonomousGoalReport,
+    AutonomousProgressEvent as RustAutonomousProgressEvent, AutonomousResearchEngine,
+    ExhaustedModelTracker, FactCheckerAgent, ManagerAgent, ManagerConfig, McpSelection,
+    ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec, SearchToolsSelection,
+    TableExtractorAgent, VerifyEntriesConfig, VerifyEntriesReport, normalize_thinking_level,
+    resolve_mcp_tools, resolve_provider_and_model,
 };
 use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
-    AgentSkill, AppDb, TableSchemaSummary, delete_skill, escape_surreal_str, execute_surrealql,
-    format_surreal_ident, get_defined_tables, get_skill, get_table_schema_summary,
-    init_db_from_config, insert_dynamic_records, list_skills, parse_skill_markdown,
-    query_dead_ends, query_recent_runs, set_table_comment, upsert_skill,
+    AgentSkill, AppDb, TableSchemaSummary, default_state_table, delete_skill, escape_surreal_str,
+    execute_surrealql, format_surreal_ident, get_defined_tables, get_skill,
+    get_table_schema_summary, init_db_from_config, insert_dynamic_records, list_skills,
+    parse_skill_markdown, query_dead_ends, query_recent_runs, set_table_comment, upsert_skill,
 };
 use crate::grpc::file_attachment::DocumentAttachment;
 use crate::grpc::intervals::{
@@ -18,15 +20,18 @@ use crate::grpc::intervals::{
 };
 use crate::grpc::pb::table_populator_service_server::TablePopulatorService;
 use crate::grpc::pb::{
-    AgentRoleSpec, AgentSkillMessage, DeleteSkillRequest, DeleteSkillResponse,
-    ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
-    FactCheckEntriesResponse, FactCheckResult, GetSkillRequest, GetSkillResponse,
-    GetTableInfoRequest, GetTableInfoResponse, IntervalIterationResult, ListResearchRunsRequest,
-    ListResearchRunsResponse, ListSkillsRequest, ListSkillsResponse, ListTablesRequest,
-    ListTablesResponse, PopulateTableIntervalRequest, PopulateTableIntervalResponse,
-    PopulateTableRequest, PopulateTableResponse, ResearchDeadEndMessage, ResearchRunMessage,
-    RunManagerAgentRequest, RunManagerAgentResponse, SpawnedRoleRun, UploadSkillRequest,
-    UploadSkillResponse,
+    AgentRoleSpec, AgentSkillMessage, AutonomousProgressEvent, AutonomousResearchRequest,
+    AutonomousResearchResponse, AutonomousRoundSummaryMsg, DeleteSkillRequest,
+    DeleteSkillResponse, ExecuteSurrealQlRequest, ExecuteSurrealQlResponse,
+    FactCheckEntriesRequest, FactCheckEntriesResponse, FactCheckResult,
+    GetAutonomousResearchStatusRequest, GetAutonomousResearchStatusResponse, GetSkillRequest,
+    GetSkillResponse, GetTableInfoRequest, GetTableInfoResponse, IntervalIterationResult,
+    ListResearchRunsRequest, ListResearchRunsResponse, ListSkillsRequest, ListSkillsResponse,
+    ListTablesRequest, ListTablesResponse, PopulateTableIntervalRequest,
+    PopulateTableIntervalResponse, PopulateTableRequest, PopulateTableResponse,
+    ResearchDeadEndMessage, ResearchRunMessage, RunManagerAgentRequest, RunManagerAgentResponse,
+    SpawnedRoleRun, UploadSkillRequest, UploadSkillResponse, VerifiedEntryResult,
+    VerifyResearchEntriesRequest, VerifyResearchEntriesResponse, WorkSliceStatusMsg,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -157,6 +162,8 @@ impl_has_search_tool_fields!(
     PopulateTableIntervalRequest,
     FactCheckEntriesRequest,
     RunManagerAgentRequest,
+    AutonomousResearchRequest,
+    VerifyResearchEntriesRequest,
 );
 
 fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
@@ -224,12 +231,8 @@ fn build_table_comment(
     }
 }
 
-fn build_role_registry(
-    custom_roles: &[AgentRoleSpec],
-    enabled_roles: &[String],
-) -> Result<RoleRegistry, Status> {
-    let mut registry = RoleRegistry::with_defaults();
-
+fn convert_custom_roles(custom_roles: &[AgentRoleSpec]) -> Result<Vec<RoleSpec>, Status> {
+    let mut specs = Vec::with_capacity(custom_roles.len());
     for custom in custom_roles {
         let role = custom.role.parse::<AgentRole>().map_err(|e| {
             Status::invalid_argument(format!("Invalid custom role '{}': {e}", custom.role))
@@ -278,6 +281,18 @@ fn build_role_registry(
             spec = spec.with_max_turns(max_turns as usize);
         }
 
+        specs.push(spec);
+    }
+    Ok(specs)
+}
+
+fn build_role_registry(
+    custom_roles: &[AgentRoleSpec],
+    enabled_roles: &[String],
+) -> Result<RoleRegistry, Status> {
+    let mut registry = RoleRegistry::with_defaults();
+
+    for spec in convert_custom_roles(custom_roles)? {
         registry.register(spec);
     }
 
@@ -2115,6 +2130,643 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                 })
                 .collect(),
         }))
+    }
+
+    async fn run_autonomous_research(
+        &self,
+        request: Request<AutonomousResearchRequest>,
+    ) -> Result<Response<AutonomousResearchResponse>, Status> {
+        let prepared = self
+            .prepare_autonomous_run(request.into_inner(), "RunAutonomousResearch")
+            .await?;
+        let mut disconnect_guard = CallerDisconnectGuard::new(
+            "RunAutonomousResearch",
+            prepared.goal_cfg.result_table.clone(),
+        );
+
+        let handle = tokio::spawn(async move {
+            let outcome = prepared
+                .engine
+                .run(&prepared.goal_cfg, &prepared.options, None)
+                .await
+                .map_err(|e| map_agent_error(e, "Autonomous research failed"))
+                .map(|report| Response::new(map_autonomous_report(report)));
+
+            if prepared.mcp_tools_cleanup.has_any() {
+                prepared.mcp_tools_cleanup.close_all().await;
+            }
+            outcome
+        });
+
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!(
+                "RunAutonomousResearch background task failed: {e}"
+            ))
+        })?;
+        disconnect_guard.mark_completed();
+        result
+    }
+
+    type RunAutonomousResearchStreamStream =
+        ReceiverStream<Result<AutonomousProgressEvent, Status>>;
+
+    async fn run_autonomous_research_stream(
+        &self,
+        request: Request<AutonomousResearchRequest>,
+    ) -> Result<Response<Self::RunAutonomousResearchStreamStream>, Status> {
+        let prepared = self
+            .prepare_autonomous_run(request.into_inner(), "RunAutonomousResearchStream")
+            .await?;
+
+        let (out_tx, out_rx) =
+            tokio::sync::mpsc::channel::<Result<AutonomousProgressEvent, Status>>(64);
+        let (evt_tx, mut evt_rx) =
+            tokio::sync::mpsc::channel::<RustAutonomousProgressEvent>(64);
+
+        let fwd_tx = out_tx.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(evt) = evt_rx.recv().await {
+                if fwd_tx.send(Ok(map_autonomous_event(evt))).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let outcome = prepared
+                .engine
+                .run(&prepared.goal_cfg, &prepared.options, Some(evt_tx))
+                .await;
+            if prepared.mcp_tools_cleanup.has_any() {
+                prepared.mcp_tools_cleanup.close_all().await;
+            }
+            let _ = forwarder.await;
+            if let Err(err) = outcome {
+                let status = map_agent_error(err, "Autonomous research failed");
+                let _ = out_tx.send(Err(status)).await;
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn get_autonomous_research_status(
+        &self,
+        request: Request<GetAutonomousResearchStatusRequest>,
+    ) -> Result<Response<GetAutonomousResearchStatusResponse>, Status> {
+        let req = request.into_inner();
+        let goal_id = req.goal_id.trim().to_string();
+        if goal_id.is_empty() {
+            return Err(Status::invalid_argument("goal_id must not be empty"));
+        }
+
+        let state_table = if !req.state_table.trim().is_empty() {
+            req.state_table.trim().to_string()
+        } else if let Some(rt) = non_empty_trimmed(req.result_table.as_deref()) {
+            default_state_table(&rt)
+        } else {
+            return Err(Status::invalid_argument(
+                "Either state_table or result_table must be provided",
+            ));
+        };
+
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let engine = AutonomousResearchEngine::new(Arc::clone(&self.config), Arc::new(db));
+        let state_opt = engine
+            .get_status(&state_table, &goal_id)
+            .await
+            .map_err(|e| map_agent_error(e, "Failed to get autonomous research status"))?;
+
+        let Some(state) = state_opt else {
+            return Ok(Response::new(GetAutonomousResearchStatusResponse {
+                found: false,
+                goal_id,
+                state_table: state_table.clone(),
+                message: format!("Goal not found in state table '{state_table}'"),
+                ..Default::default()
+            }));
+        };
+
+        let slices = state
+            .slices
+            .into_iter()
+            .map(|s| WorkSliceStatusMsg {
+                slice_id: s.slice_id,
+                label: s.label,
+                query_focus: s.query_focus,
+                start_date: s.start_date,
+                end_date: s.end_date,
+                region_or_scope: s.region_or_scope,
+                status: s.status.as_str().to_string(),
+                attempts: s.attempts,
+                candidates_found: s.candidates_found,
+                last_error: s.last_error,
+                updated_at: s.updated_at,
+            })
+            .collect();
+
+        Ok(Response::new(GetAutonomousResearchStatusResponse {
+            found: true,
+            goal_id: state.goal_id,
+            goal: state.goal,
+            topic: state.topic,
+            result_table: state.result_table,
+            candidates_table: state.candidates_table,
+            state_table: state.state_table,
+            status: state.status.as_str().to_string(),
+            current_round: state.current_round,
+            max_rounds: state.max_rounds,
+            total_spawns_used: state.total_spawns_used,
+            slices,
+            coverage_notes: state.coverage_notes,
+            dead_ends: state.dead_ends,
+            discovered_count: state.discovered_count,
+            evaluated_count: state.evaluated_count,
+            enriched_count: state.enriched_count,
+            verified_count: state.verified_count,
+            promoted_count: state.promoted_count,
+            rejected_count: state.rejected_count,
+            stop_reason: state.stop_reason,
+            created_at: state.created_at,
+            updated_at: state.updated_at,
+            message: "Goal status retrieved successfully".to_string(),
+        }))
+    }
+
+    async fn verify_research_entries(
+        &self,
+        request: Request<VerifyResearchEntriesRequest>,
+    ) -> Result<Response<VerifyResearchEntriesResponse>, Status> {
+        let req = request.into_inner();
+        let result_table = req.result_table.trim().to_string();
+        if result_table.is_empty() {
+            return Err(Status::invalid_argument("result_table must not be empty"));
+        }
+        if req.max_parallel == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_parallel must be greater than 0",
+            ));
+        }
+
+        let (resolved_provider, effective_model) =
+            resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        normalize_thinking_level(req.thinking_level.as_deref())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let search_tools = self.resolve_request_search_tools(&req)?;
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+
+        let verify_citations = req
+            .verify_citations
+            .unwrap_or(self.config.research.verify_citations);
+        let audit_provider = non_empty_trimmed(req.audit_provider.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_provider.as_deref()));
+        let audit_model = non_empty_trimmed(req.audit_model.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_model.as_deref()));
+
+        let verify_cfg = VerifyEntriesConfig {
+            result_table: result_table.clone(),
+            record_ids: req.record_ids,
+            unverified_only: req.unverified_only.unwrap_or(false),
+            reverify_older_than_days: req.reverify_older_than_days,
+            status_filter: non_empty_trimmed(req.status_filter.as_deref()),
+            limit: req.limit,
+            max_parallel: req
+                .max_parallel
+                .unwrap_or(self.config.research.autonomous_max_parallel),
+            auto_define_verification_fields: req.auto_define_verification_fields.unwrap_or(true),
+            allow_record_enrichment: req.allow_record_enrichment.unwrap_or(false),
+            goal_context: non_empty_trimmed(req.goal_context.as_deref()),
+            topic: non_empty_trimmed(req.topic.as_deref()),
+            verification_criteria: req.verification_criteria,
+            audit_provider,
+            audit_model,
+            verify_citations,
+        };
+
+        tracing::info!(
+            provider = %resolved_provider,
+            model = %effective_model,
+            result_table = %result_table,
+            unverified_only = verify_cfg.unverified_only,
+            reverify_older_than_days = ?verify_cfg.reverify_older_than_days,
+            max_parallel = verify_cfg.max_parallel,
+            allow_record_enrichment = verify_cfg.allow_record_enrichment,
+            exa = search_tools.enable_exa,
+            octen = search_tools.enable_octen,
+            "VerifyResearchEntries starting batch verification"
+        );
+
+        let options = AgentRunOptions {
+            provider: req.provider,
+            model: req.model,
+            temperature: req.temperature,
+            preamble: req.preamble,
+            enable_grounding: req.enable_grounding.unwrap_or(true),
+            thinking_level: req.thinking_level,
+            base_url: req.base_url,
+            attachments: Vec::new(),
+            search_tools,
+            mcp_tools: ResolvedMcpTools::empty(),
+            fallback_models: req.fallback_models,
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+            evidence_ledger: None,
+            verify_citations,
+        };
+
+        let mut disconnect_guard =
+            CallerDisconnectGuard::new("VerifyResearchEntries", result_table);
+        let config = Arc::clone(&self.config);
+        let handle = tokio::spawn(async move {
+            let engine = AutonomousResearchEngine::new(config, Arc::new(db));
+            engine
+                .verify_entries(&verify_cfg, &options)
+                .await
+                .map_err(|e| map_agent_error(e, "VerifyResearchEntries failed"))
+                .map(|report| Response::new(map_verify_report(report)))
+        });
+
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!(
+                "VerifyResearchEntries background task failed: {e}"
+            ))
+        })?;
+        disconnect_guard.mark_completed();
+        result
+    }
+}
+
+fn map_agent_error(err: AgentError, context: &str) -> Status {
+    match err {
+        AgentError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
+        AgentError::Config(_) | AgentError::InvalidThinkingLevel(_) => {
+            Status::invalid_argument(err.to_string())
+        }
+        other => Status::internal(format!("{context}: {other}")),
+    }
+}
+
+fn map_autonomous_report(report: AutonomousGoalReport) -> AutonomousResearchResponse {
+    let success = report.status == "converged";
+    let message = format!(
+        "Autonomous research goal '{}' finished with status '{}' ({} round(s), {} promoted, {} rejected): {}",
+        report.goal_id,
+        report.status,
+        report.rounds_completed,
+        report.total_promoted,
+        report.total_rejected,
+        report.stop_reason
+    );
+    let rounds = report
+        .rounds
+        .into_iter()
+        .map(|r| AutonomousRoundSummaryMsg {
+            round: r.round,
+            slices_processed: r.slices_processed,
+            candidates_discovered: r.candidates_discovered,
+            duplicates_merged: r.duplicates_merged,
+            candidates_evaluated: r.candidates_evaluated,
+            candidates_enriched: r.candidates_enriched,
+            records_verified: r.records_verified,
+            records_promoted: r.records_promoted,
+            records_rejected: r.records_rejected,
+            spawns_used: r.spawns_used,
+            judge_verdict: r.judge_verdict,
+            judge_summary: r.judge_summary,
+            duration_ms: r.duration_ms,
+        })
+        .collect();
+
+    AutonomousResearchResponse {
+        success,
+        goal_id: report.goal_id,
+        status: report.status,
+        result_table: report.result_table,
+        candidates_table: report.candidates_table,
+        state_table: report.state_table,
+        topic: report.topic,
+        rounds_completed: report.rounds_completed,
+        total_spawns_used: report.total_spawns_used,
+        total_discovered: report.total_discovered,
+        total_evaluated: report.total_evaluated,
+        total_enriched: report.total_enriched,
+        total_verified: report.total_verified,
+        total_promoted: report.total_promoted,
+        total_rejected: report.total_rejected,
+        stop_reason: report.stop_reason,
+        rounds,
+        verified_sources: report.verified_sources,
+        unverified_sources: report.unverified_sources,
+        result_data_json: report.result_data_json,
+        total_duration_ms: report.total_duration_ms,
+        ledger_run_id: report.ledger_run_id,
+        message,
+    }
+}
+
+fn map_autonomous_event(evt: RustAutonomousProgressEvent) -> AutonomousProgressEvent {
+    AutonomousProgressEvent {
+        goal_id: evt.goal_id,
+        event_type: evt.event_type,
+        round: evt.round,
+        message: evt.message,
+        slice_id: evt.slice_id,
+        candidate_id: evt.candidate_id,
+        result_record_id: evt.result_record_id,
+        promoted_so_far: evt.promoted_so_far,
+        spawns_used: evt.spawns_used,
+        payload_json: evt.payload_json,
+        timestamp: evt.timestamp,
+    }
+}
+
+fn map_verify_report(report: VerifyEntriesReport) -> VerifyResearchEntriesResponse {
+    let success = report.failed_count == 0;
+    let message = format!(
+        "Processed {} record(s) in '{}': verified={}, partially_verified={}, disputed={}, unverifiable={}, failed={}",
+        report.total_processed,
+        report.result_table,
+        report.verified_count,
+        report.partially_verified_count,
+        report.disputed_count,
+        report.unverifiable_count,
+        report.failed_count
+    );
+    let entries = report
+        .entries
+        .into_iter()
+        .map(|e| VerifiedEntryResult {
+            record_id: e.record_id,
+            verdict: e.verdict,
+            credibility_score: e.credibility_score,
+            verified_at: e.verified_at,
+            verification_count: e.verification_count,
+            verification_dates: e.verification_dates,
+            explanation: e.explanation,
+            sources: e.sources,
+            unverified_sources: e.unverified_sources,
+            db_updated: e.db_updated,
+            success: e.success,
+            error: e.error,
+        })
+        .collect();
+
+    VerifyResearchEntriesResponse {
+        success,
+        result_table: report.result_table,
+        total_processed: report.total_processed,
+        verified_count: report.verified_count,
+        partially_verified_count: report.partially_verified_count,
+        disputed_count: report.disputed_count,
+        unverifiable_count: report.unverifiable_count,
+        failed_count: report.failed_count,
+        entries,
+        total_duration_ms: report.total_duration_ms,
+        message,
+    }
+}
+
+struct PreparedAutonomousRun {
+    engine: AutonomousResearchEngine,
+    goal_cfg: AutonomousGoalConfig,
+    options: AgentRunOptions,
+    mcp_tools_cleanup: ResolvedMcpTools,
+}
+
+impl TablePopulatorServiceImpl {
+    async fn prepare_autonomous_run(
+        &self,
+        req: AutonomousResearchRequest,
+        rpc_name: &'static str,
+    ) -> Result<PreparedAutonomousRun, Status> {
+        let result_table = req.result_table.trim().to_string();
+        if result_table.is_empty() {
+            return Err(Status::invalid_argument("result_table must not be empty"));
+        }
+        let goal = req.goal.trim().to_string();
+        let resume_goal_id = non_empty_trimmed(req.resume_goal_id.as_deref());
+        if goal.is_empty() && resume_goal_id.is_none() && req.file_names.is_empty() {
+            return Err(Status::invalid_argument(
+                "goal must not be empty unless resume_goal_id or file_names are provided",
+            ));
+        }
+
+        if req.max_rounds == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_rounds must be greater than 0",
+            ));
+        }
+        if req.max_spawns_per_round == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_spawns_per_round must be greater than 0",
+            ));
+        }
+        if req.max_total_spawns == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_total_spawns must be greater than 0",
+            ));
+        }
+        if req.max_parallel == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_parallel must be greater than 0",
+            ));
+        }
+        if req.slices_per_round == Some(0) {
+            return Err(Status::invalid_argument(
+                "slices_per_round must be greater than 0",
+            ));
+        }
+        if let Some(score) = req.min_credibility_score
+            && (!score.is_finite() || !(0.0..=1.0).contains(&score))
+        {
+            return Err(Status::invalid_argument(
+                "min_credibility_score must be a finite number between 0.0 and 1.0",
+            ));
+        }
+
+        let (resolved_provider, effective_model) =
+            resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        normalize_thinking_level(req.thinking_level.as_deref())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let custom_roles = convert_custom_roles(&req.custom_roles)?;
+        let search_tools = self.resolve_request_search_tools(&req)?;
+
+        let mcp_selection = McpSelection {
+            enabled: req.enable_mcp,
+            server_url: req.mcp_server_url.clone(),
+            auth_username: req.mcp_auth_username.clone(),
+            auth_password: req.mcp_auth_password.clone(),
+            bearer_token: req.mcp_bearer_token.clone(),
+            allowed_tools: req.mcp_allowed_tools.clone(),
+            target_database: req.target_database.clone(),
+        };
+        let mcp_tools = resolve_mcp_tools(&self.config, &mcp_selection)
+            .await
+            .map_err(|e| map_agent_error(e, "Failed to initialize MCP tools"))?;
+
+        let attachments = self
+            .fetch_request_attachments(
+                req.s3_connection.as_deref(),
+                req.s3_bucket.as_deref(),
+                &req.file_names,
+                rpc_name,
+            )
+            .await?;
+
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+
+        let base_goal = if !goal.is_empty() {
+            goal
+        } else if let Some(ref rid) = resume_goal_id {
+            format!("Resume autonomous research goal '{rid}'")
+        } else {
+            "Extract and verify all relevant records matching the research scope from the attached S3 document(s)."
+                .to_string()
+        };
+        let target_database = non_empty_trimmed(req.target_database.as_deref());
+        let effective_goal = if let Some(ref db_name) = target_database {
+            format!(
+                "{base_goal}\n\nTARGET SURREALDB DATABASE: '{db_name}'. Use or create this database via the MCP tools (NEVER target 'main')."
+            )
+        } else {
+            base_goal
+        };
+
+        let verify_citations = req
+            .verify_citations
+            .unwrap_or(self.config.research.verify_citations);
+        let ledger_enabled = req
+            .enable_ledger
+            .unwrap_or(self.config.research.ledger_enabled);
+        let audit_provider = non_empty_trimmed(req.audit_provider.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_provider.as_deref()));
+        let audit_model = non_empty_trimmed(req.audit_model.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_model.as_deref()));
+        let timeout_secs = req
+            .timeout_secs
+            .or(self.config.research.default_timeout_secs)
+            .filter(|&s| s > 0);
+        let enable_grounding = req.enable_grounding.unwrap_or(attachments.is_empty());
+
+        let defaults = AutonomousGoalConfig::default();
+        let goal_cfg = AutonomousGoalConfig {
+            goal: effective_goal,
+            result_table: result_table.clone(),
+            candidates_table: non_empty_trimmed(req.candidates_table.as_deref()),
+            state_table: non_empty_trimmed(req.state_table.as_deref()),
+            topic: non_empty_trimmed(req.topic.as_deref()),
+            result_table_ddl: non_empty_trimmed(req.result_table_ddl.as_deref()),
+            candidates_table_ddl: non_empty_trimmed(req.candidates_table_ddl.as_deref()),
+            state_table_ddl: non_empty_trimmed(req.state_table_ddl.as_deref()),
+            omit_fields: req.omit_fields,
+            auto_define_verification_fields: req
+                .auto_define_verification_fields
+                .unwrap_or(defaults.auto_define_verification_fields),
+            cleanup_temp_tables: req
+                .cleanup_temp_tables
+                .unwrap_or(defaults.cleanup_temp_tables),
+            resume_goal_id,
+            start_date: non_empty_trimmed(req.start_date.as_deref()),
+            end_date: non_empty_trimmed(req.end_date.as_deref()),
+            interval: non_empty_trimmed(req.interval.as_deref()),
+            region: non_empty_trimmed(req.region.as_deref()),
+            evaluation_criteria: req.evaluation_criteria,
+            enrichment_objectives: req.enrichment_objectives,
+            max_rounds: req
+                .max_rounds
+                .unwrap_or(self.config.research.autonomous_max_rounds),
+            max_spawns_per_round: req
+                .max_spawns_per_round
+                .unwrap_or(self.config.research.autonomous_max_spawns_per_round),
+            max_total_spawns: req
+                .max_total_spawns
+                .unwrap_or(self.config.research.autonomous_max_total_spawns),
+            max_parallel: req
+                .max_parallel
+                .unwrap_or(self.config.research.autonomous_max_parallel),
+            slices_per_round: req
+                .slices_per_round
+                .unwrap_or(self.config.research.autonomous_slices_per_round),
+            max_zero_yield_rounds: req
+                .max_zero_yield_rounds
+                .unwrap_or(defaults.max_zero_yield_rounds),
+            min_records_target: req.min_records_target,
+            min_credibility_score: req
+                .min_credibility_score
+                .unwrap_or(self.config.research.autonomous_min_credibility_score),
+            require_verification: req
+                .require_verification
+                .unwrap_or(defaults.require_verification),
+            enable_enrichment: req.enable_enrichment.unwrap_or(defaults.enable_enrichment),
+            fresh_eyes_judge: req.fresh_eyes_judge.unwrap_or(defaults.fresh_eyes_judge),
+            audit_provider,
+            audit_model,
+            ledger_enabled,
+            verify_citations,
+            timeout_secs,
+            preload_skills: req
+                .skills
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            custom_roles,
+        };
+
+        tracing::info!(
+            rpc = rpc_name,
+            provider = %resolved_provider,
+            model = %effective_model,
+            result_table = %result_table,
+            topic = ?goal_cfg.topic,
+            max_rounds = goal_cfg.max_rounds,
+            max_spawns_per_round = goal_cfg.max_spawns_per_round,
+            max_total_spawns = goal_cfg.max_total_spawns,
+            max_parallel = goal_cfg.max_parallel,
+            min_credibility_score = goal_cfg.min_credibility_score,
+            grounding = enable_grounding,
+            exa = search_tools.enable_exa,
+            octen = search_tools.enable_octen,
+            mcp_tools_count = mcp_tools.tool_names().len(),
+            "Starting autonomous research run"
+        );
+
+        let mcp_tools_cleanup = mcp_tools.clone();
+        let options = AgentRunOptions {
+            provider: req.provider,
+            model: req.model,
+            temperature: req.temperature,
+            preamble: req.preamble,
+            enable_grounding,
+            thinking_level: req.thinking_level,
+            base_url: req.base_url,
+            attachments,
+            search_tools,
+            mcp_tools,
+            fallback_models: req.fallback_models,
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+            evidence_ledger: None,
+            verify_citations,
+        };
+
+        let engine = AutonomousResearchEngine::new(Arc::clone(&self.config), Arc::new(db));
+        Ok(PreparedAutonomousRun {
+            engine,
+            goal_cfg,
+            options,
+            mcp_tools_cleanup,
+        })
     }
 }
 

@@ -64,6 +64,18 @@ service TablePopulatorService {
 
   // Queries recent research runs and recorded dead ends from the SurrealDB research ledger.
   rpc ListResearchRuns (ListResearchRunsRequest) returns (ListResearchRunsResponse);
+
+  // Runs an autonomous goal-driven multi-round research loop (discover -> evaluate -> enrich -> verify -> promote).
+  rpc RunAutonomousResearch (AutonomousResearchRequest) returns (AutonomousResearchResponse);
+
+  // Streaming variant of RunAutonomousResearch emitting structured progress events as rounds and records complete.
+  rpc RunAutonomousResearchStream (AutonomousResearchRequest) returns (stream AutonomousProgressEvent);
+
+  // Retrieves persisted checkpoint status and work slices for an autonomous research goal.
+  rpc GetAutonomousResearchStatus (GetAutonomousResearchStatusRequest) returns (GetAutonomousResearchStatusResponse);
+
+  // Batch verifies or re-verifies existing records in a result table, appending verification date history.
+  rpc VerifyResearchEntries (VerifyResearchEntriesRequest) returns (VerifyResearchEntriesResponse);
 }
 
 message PopulateTableRequest {
@@ -531,6 +543,245 @@ message ListResearchRunsRequest {
 message ListResearchRunsResponse {
   repeated ResearchRunMessage runs = 1;
   repeated ResearchDeadEndMessage dead_ends = 2;
+}
+
+// Request to execute an autonomous goal-driven research loop across staging and result tables.
+message AutonomousResearchRequest {
+  string goal = 1;
+  string result_table = 2;
+  // Temp table #1 for staged candidate occurrences (defaults to "<result_table>_candidates").
+  optional string candidates_table = 3;
+  // Temp table #2 for goal checkpoint state and work slices (defaults to "<result_table>_goal_state").
+  optional string state_table = 4;
+  // Optional topic profile (e.g. "homicides", "fires", "party_corruption", "ngo_public_spending", "foreign_public_spending", or custom).
+  optional string topic = 5;
+  optional string namespace = 6;
+  optional string database = 7;
+  optional string result_table_ddl = 8;
+  optional string candidates_table_ddl = 9;
+  optional string state_table_ddl = 10;
+  repeated string omit_fields = 11;
+  optional bool auto_define_verification_fields = 12;
+  optional bool cleanup_temp_tables = 13;
+  optional string resume_goal_id = 14;
+  optional string start_date = 15;
+  optional string end_date = 16;
+  optional string interval = 17;
+  optional string region = 18;
+  repeated string evaluation_criteria = 19;
+  repeated string enrichment_objectives = 20;
+  optional uint32 max_rounds = 21;
+  optional uint32 max_spawns_per_round = 22;
+  optional uint32 max_total_spawns = 23;
+  optional uint32 max_parallel = 24;
+  optional uint32 slices_per_round = 25;
+  optional uint32 max_zero_yield_rounds = 26;
+  optional uint64 min_records_target = 27;
+  optional double min_credibility_score = 28;
+  optional bool require_verification = 29;
+  optional bool enable_enrichment = 30;
+  optional bool fresh_eyes_judge = 31;
+  optional string provider = 32;
+  optional string model = 33;
+  optional double temperature = 34;
+  optional string preamble = 35;
+  optional bool enable_grounding = 36;
+  optional string thinking_level = 37;
+  optional string base_url = 38;
+  repeated string fallback_models = 39;
+  optional string audit_provider = 40;
+  optional string audit_model = 41;
+  optional string s3_connection = 42;
+  repeated string file_names = 43;
+  optional string s3_bucket = 44;
+  optional string exa_api_key = 45;
+  optional bool enable_exa = 46;
+  optional string tool_search = 47;
+  optional string tool_search_api_key = 48;
+  optional string octen_api_key = 49;
+  optional bool enable_octen = 50;
+  optional bool enable_literature = 51;
+  optional bool enable_mcp = 52;
+  optional string mcp_server_url = 53;
+  optional string mcp_auth_username = 54;
+  optional string mcp_auth_password = 55;
+  optional string mcp_bearer_token = 56;
+  repeated string mcp_allowed_tools = 57;
+  optional string target_database = 58;
+  optional bool enable_ledger = 59;
+  optional bool verify_citations = 60;
+  optional uint64 timeout_secs = 61;
+  repeated string skills = 62;
+  repeated AgentRoleSpec custom_roles = 63;
+}
+
+message AutonomousRoundSummaryMsg {
+  uint32 round = 1;
+  uint32 slices_processed = 2;
+  uint64 candidates_discovered = 3;
+  uint64 duplicates_merged = 4;
+  uint64 candidates_evaluated = 5;
+  uint64 candidates_enriched = 6;
+  uint64 records_verified = 7;
+  uint64 records_promoted = 8;
+  uint64 records_rejected = 9;
+  uint32 spawns_used = 10;
+  string judge_verdict = 11;
+  string judge_summary = 12;
+  uint64 duration_ms = 13;
+}
+
+message AutonomousResearchResponse {
+  bool success = 1;
+  string goal_id = 2;
+  string status = 3;
+  string result_table = 4;
+  string candidates_table = 5;
+  string state_table = 6;
+  string topic = 7;
+  uint32 rounds_completed = 8;
+  uint32 total_spawns_used = 9;
+  uint64 total_discovered = 10;
+  uint64 total_evaluated = 11;
+  uint64 total_enriched = 12;
+  uint64 total_verified = 13;
+  uint64 total_promoted = 14;
+  uint64 total_rejected = 15;
+  string stop_reason = 16;
+  repeated AutonomousRoundSummaryMsg rounds = 17;
+  repeated string verified_sources = 18;
+  repeated string unverified_sources = 19;
+  string result_data_json = 20;
+  uint64 total_duration_ms = 21;
+  optional string ledger_run_id = 22;
+  string message = 23;
+}
+
+message AutonomousProgressEvent {
+  string goal_id = 1;
+  string event_type = 2;
+  uint32 round = 3;
+  string message = 4;
+  optional string slice_id = 5;
+  optional string candidate_id = 6;
+  optional string result_record_id = 7;
+  uint64 promoted_so_far = 8;
+  uint32 spawns_used = 9;
+  string payload_json = 10;
+  string timestamp = 11;
+}
+
+message GetAutonomousResearchStatusRequest {
+  string goal_id = 1;
+  string state_table = 2;
+  optional string result_table = 3;
+  optional string namespace = 4;
+  optional string database = 5;
+}
+
+message WorkSliceStatusMsg {
+  string slice_id = 1;
+  string label = 2;
+  string query_focus = 3;
+  optional string start_date = 4;
+  optional string end_date = 5;
+  optional string region_or_scope = 6;
+  string status = 7;
+  uint32 attempts = 8;
+  uint64 candidates_found = 9;
+  optional string last_error = 10;
+  string updated_at = 11;
+}
+
+message GetAutonomousResearchStatusResponse {
+  bool found = 1;
+  string goal_id = 2;
+  string goal = 3;
+  string topic = 4;
+  string result_table = 5;
+  string candidates_table = 6;
+  string state_table = 7;
+  string status = 8;
+  uint32 current_round = 9;
+  uint32 max_rounds = 10;
+  uint32 total_spawns_used = 11;
+  repeated WorkSliceStatusMsg slices = 12;
+  repeated string coverage_notes = 13;
+  repeated string dead_ends = 14;
+  uint64 discovered_count = 15;
+  uint64 evaluated_count = 16;
+  uint64 enriched_count = 17;
+  uint64 verified_count = 18;
+  uint64 promoted_count = 19;
+  uint64 rejected_count = 20;
+  string stop_reason = 21;
+  string created_at = 22;
+  string updated_at = 23;
+  string message = 24;
+}
+
+message VerifyResearchEntriesRequest {
+  string result_table = 1;
+  optional string namespace = 2;
+  optional string database = 3;
+  repeated string record_ids = 4;
+  optional bool unverified_only = 5;
+  optional uint32 reverify_older_than_days = 6;
+  optional string status_filter = 7;
+  optional uint64 limit = 8;
+  optional uint32 max_parallel = 9;
+  optional bool auto_define_verification_fields = 10;
+  optional bool allow_record_enrichment = 11;
+  optional string goal_context = 12;
+  optional string topic = 13;
+  repeated string verification_criteria = 14;
+  optional string provider = 15;
+  optional string model = 16;
+  optional double temperature = 17;
+  optional string preamble = 18;
+  optional bool enable_grounding = 19;
+  optional string thinking_level = 20;
+  optional string base_url = 21;
+  repeated string fallback_models = 22;
+  optional string audit_provider = 23;
+  optional string audit_model = 24;
+  optional string exa_api_key = 25;
+  optional bool enable_exa = 26;
+  optional string tool_search = 27;
+  optional string tool_search_api_key = 28;
+  optional string octen_api_key = 29;
+  optional bool enable_octen = 30;
+  optional bool enable_literature = 31;
+  optional bool verify_citations = 32;
+}
+
+message VerifiedEntryResult {
+  string record_id = 1;
+  string verdict = 2;
+  double credibility_score = 3;
+  string verified_at = 4;
+  uint64 verification_count = 5;
+  repeated string verification_dates = 6;
+  string explanation = 7;
+  repeated string sources = 8;
+  repeated string unverified_sources = 9;
+  bool db_updated = 10;
+  bool success = 11;
+  optional string error = 12;
+}
+
+message VerifyResearchEntriesResponse {
+  bool success = 1;
+  string result_table = 2;
+  uint64 total_processed = 3;
+  uint64 verified_count = 4;
+  uint64 partially_verified_count = 5;
+  uint64 disputed_count = 6;
+  uint64 unverifiable_count = 7;
+  uint64 failed_count = 8;
+  repeated VerifiedEntryResult entries = 9;
+  uint64 total_duration_ms = 10;
+  string message = 11;
 }
 
 

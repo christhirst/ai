@@ -699,6 +699,10 @@ Defined in [proto/table_populator.proto](proto/table_populator.proto):
 | `FactCheckEntries` | `FactCheckEntriesRequest` | `FactCheckEntriesResponse` | Audits existing database records against real-time web sources (native search or `tool_search`) and updates status. |
 | `FactCheckEntriesStream` | `FactCheckEntriesRequest` | `stream FactCheckResult` | Streams fact-checking results record-by-record as they are verified. |
 | `RunManagerAgent` | `RunManagerAgentRequest` | `RunManagerAgentResponse` | Runs the `ManagerAgent` orchestrator to delegate subtasks to built-in or custom role sub-agents (in parallel or sequentially) and optionally populate a SurrealDB table. |
+| `RunAutonomousResearch` | `AutonomousResearchRequest` | `AutonomousResearchResponse` | Runs the closed-loop autonomous goal-driven research loop (`plan -> discover -> deduplicate -> evaluate -> enrich -> verify -> promote -> judge`). |
+| `RunAutonomousResearchStream` | `AutonomousResearchRequest` | `stream AutonomousProgressEvent` | Streaming variant emitting structured progress events (`goal_started`, `plan_created`, `round_started`, `record_verified`, `record_promoted`, `goal_completed`). |
+| `GetAutonomousResearchStatus` | `GetAutonomousResearchStatusRequest` | `GetAutonomousResearchStatusResponse` | Retrieves persisted checkpoint state, progress counters, and work slices for a goal ID from `state_table` (or `<result_table>_goal_state`). |
+| `VerifyResearchEntries` | `VerifyResearchEntriesRequest` | `VerifyResearchEntriesResponse` | Batch verifies or re-verifies existing records in a result table, appending new timestamps and audit entries to verification history. |
 | `UploadSkill` | `UploadSkillRequest` | `UploadSkillResponse` | Uploads (inserts or replaces) a markdown `SKILL.md` playbook into SurrealDB (`_agent_skills`), auto-parsing optional YAML frontmatter (`name:`, `description:`). |
 | `ListSkills` | `ListSkillsRequest` | `ListSkillsResponse` | Lists agent skills stored in SurrealDB (`_agent_skills`), optionally filtered by `enabled_only` or `tag`. |
 | `GetSkill` | `GetSkillRequest` | `GetSkillResponse` | Retrieves a single stored agent skill by name. |
@@ -812,6 +816,85 @@ grpcurl -plaintext \
   -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64 -w0)" \
   -d "$SKILL_JSON" \
   127.0.0.1:50051 table_populator.TablePopulatorService/UploadSkill
+```
+
+### Autonomous Goal-Driven Research (`RunAutonomousResearch` & `VerifyResearchEntries`)
+
+For long-running, high-recall investigative datasets, the service provides a closed-loop multi-round research engine backed by a **3-table SurrealDB architecture**:
+
+1. **`candidates_table`** (temp table #1; defaults to `<result_table>_candidates`): Stages raw discovered occurrences, handles deterministic `(goal_id, dedup_key)` deduplication, credibility scores, and enrichment payloads before promotion.
+2. **`state_table`** (temp table #2; defaults to `<result_table>_goal_state`): Persists `GoalStateRecord` checkpoints, work slices (`pending` / `in_progress` / `completed` / `exhausted` / `failed`), spawn usage, coverage notes, and dead ends so interrupted runs can be inspected (`GetAutonomousResearchStatus`) or resumed (`resume_goal_id`).
+3. **`result_table`**: Holds only verified, schema-conforming records promoted from staging, with optional `cleanup_temp_tables = true` to prune staging rows once converged.
+
+#### Built-in Topic Profiles
+
+Specify `topic` (or let the engine infer from `goal`):
+
+- `homicides`: Murder/manslaughter cases with police, prosecutor, court verdict, conviction charge, and sentence/punishment enrichment.
+- `fires`: Major fires, wildfires, and arson investigations with official cause, casualties, and damage estimates.
+- `party_corruption`: Political party corruption, illegal donations, bribery, kickbacks, and parliamentary/court outcomes.
+- `ngo_public_spending`: Federal/state grants, subsidies, and budget disbursements to NGOs (`Förderkatalog`, `Drucksachen`, `Bundeshaushalt`).
+- `foreign_public_spending`: Foreign aid, development funding, grants vs. loans (`BMZ`, `GIZ`, `KfW`, `OECD`).
+- Custom topic strings fall back cleanly to general investigative criteria while respecting custom `evaluation_criteria`, `enrichment_objectives`, and `result_table_ddl`.
+
+#### Verification History Fields
+
+When `auto_define_verification_fields = true` (default), `SCHEMAFULL` result tables automatically receive:
+
+- `verification_status` (`verified`, `partially_verified`, `disputed`, `unverifiable`)
+- `last_verified_at` (latest verification timestamp)
+- `verification_dates` (append-only array of all verification timestamps)
+- `verification_count` (incremented on every verification pass)
+- `credibility_score` (`0.0..=1.0`)
+- `dedup_key` (normalized deduplication key)
+- `verifications` (append-only audit entries with verifier role, model, provider, verdict, score, sources, and notes)
+
+#### CLI Examples (`grpc_client`)
+
+```bash
+# Run autonomous research with live streaming progress events
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --autonomous --stream \
+  --topic homicides \
+  --table german_homicides \
+  --candidates-table german_homicides_candidates \
+  --state-table german_homicides_goal_state \
+  --start-date 2020-01-01 --end-date 2026-12-31 --interval yearly \
+  --max-rounds 6 --max-spawns-per-round 12 --max-total-spawns 60 \
+  --slices-per-round 4 --max-parallel 4 --min-credibility 0.7 \
+  --tool-search both --provider qwen --model qwen-plus \
+  --audit-provider gemini --audit-model gemini-3.7-flash \
+  --prompt "Discover and verify homicides in Germany with court convictions and sentences"
+
+# Check persisted checkpoint status & work slices
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --autonomous-status "<GOAL_ID>" \
+  --table german_homicides
+
+# Resume a checkpointed goal
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --autonomous --table german_homicides \
+  --resume-goal-id "<GOAL_ID>"
+
+# Re-verify entries older than 30 days (appends new timestamps to verification_dates)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --verify-entries --table german_homicides \
+  --topic homicides --reverify-older-than-days 30 \
+  --allow-record-enrichment --tool-search both
+```
+
+#### Example `grpcurl` Payloads
+
+Ready-to-use JSON payloads are included under `proto/`:
+
+- [request_autonomous_homicides.json](proto/request_autonomous_homicides.json) — Germany 2000–2026 homicides with conviction/punishment enrichment.
+- [request_autonomous_ngo_spending.json](proto/request_autonomous_ngo_spending.json) — Public spending for NGOs in Germany.
+
+```bash
+grpcurl -plaintext \
+  -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64 -w0)" \
+  -d @proto/request_autonomous_homicides.json \
+  127.0.0.1:50051 table_populator.TablePopulatorService/RunAutonomousResearch
 ```
 
 ### External Search & Key Request Fields
