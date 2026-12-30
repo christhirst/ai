@@ -45,6 +45,18 @@ pub struct AutonomousGoalConfig {
     #[serde(default)]
     pub topic: Option<String>,
     #[serde(default)]
+    pub topics_table: Option<String>,
+    #[serde(default)]
+    pub save_topic: bool,
+    #[serde(default = "default_true")]
+    pub topic_enabled: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub discovery_guidance: Option<String>,
+    #[serde(default)]
+    pub recommended_result_fields: Vec<String>,
+    #[serde(default)]
     pub result_table_ddl: Option<String>,
     #[serde(default)]
     pub candidates_table_ddl: Option<String>,
@@ -116,6 +128,12 @@ impl Default for AutonomousGoalConfig {
             candidates_table: None,
             state_table: None,
             topic: None,
+            topics_table: None,
+            save_topic: false,
+            topic_enabled: default_true(),
+            description: None,
+            discovery_guidance: None,
+            recommended_result_fields: Vec::new(),
             result_table_ddl: None,
             candidates_table_ddl: None,
             state_table_ddl: None,
@@ -163,6 +181,31 @@ impl AutonomousGoalConfig {
 
     pub fn with_topic(mut self, topic: impl Into<String>) -> Self {
         self.topic = Some(topic.into());
+        self
+    }
+
+    pub fn with_topics_table(mut self, topics_table: impl Into<String>) -> Self {
+        self.topics_table = Some(topics_table.into());
+        self
+    }
+
+    pub fn with_save_topic(mut self, save_topic: bool) -> Self {
+        self.save_topic = save_topic;
+        self
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn with_discovery_guidance(mut self, guidance: impl Into<String>) -> Self {
+        self.discovery_guidance = Some(guidance.into());
+        self
+    }
+
+    pub fn with_recommended_result_fields(mut self, fields: Vec<String>) -> Self {
+        self.recommended_result_fields = fields;
         self
     }
 
@@ -382,5 +425,125 @@ pub struct VerifyEntriesReport {
     pub unverifiable_count: u64,
     pub failed_count: u64,
     pub entries: Vec<VerifiedEntryReport>,
+    pub total_duration_ms: u64,
+}
+
+/// Configuration for running incremental updates across one or more DB-backed research topics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicUpdateConfig {
+    #[serde(default)]
+    pub topics: Vec<String>,
+    #[serde(default)]
+    pub run_all_enabled: bool,
+    #[serde(default)]
+    pub topics_table: Option<String>,
+    #[serde(default)]
+    pub target_end_date: Option<String>,
+    #[serde(default)]
+    pub fallback_start_date: Option<String>,
+    #[serde(default)]
+    pub overlap_days: u32,
+    #[serde(default)]
+    pub force_rerun: bool,
+    #[serde(default)]
+    pub interval_override: Option<String>,
+    #[serde(default = "default_max_rounds")]
+    pub max_rounds: u32,
+    #[serde(default = "default_max_spawns_per_round")]
+    pub max_spawns_per_round: u32,
+    #[serde(default = "default_max_total_spawns")]
+    pub max_total_spawns: u32,
+    #[serde(default = "default_max_parallel")]
+    pub max_parallel: u32,
+    #[serde(default = "default_slices_per_round")]
+    pub slices_per_round: u32,
+    #[serde(default = "default_max_zero_yield_rounds")]
+    pub max_zero_yield_rounds: u32,
+    #[serde(default)]
+    pub min_credibility_score: Option<f64>,
+    #[serde(default)]
+    pub require_verification: Option<bool>,
+    #[serde(default)]
+    pub enable_enrichment: Option<bool>,
+    #[serde(default = "default_true")]
+    pub fresh_eyes_judge: bool,
+    #[serde(default)]
+    pub audit_provider: Option<String>,
+    #[serde(default)]
+    pub audit_model: Option<String>,
+    #[serde(default)]
+    pub ledger_enabled: bool,
+    #[serde(default = "default_true")]
+    pub verify_citations: bool,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub preload_skills: Vec<String>,
+    #[serde(default)]
+    pub custom_roles: Vec<RoleSpec>,
+}
+
+impl Default for TopicUpdateConfig {
+    fn default() -> Self {
+        Self {
+            topics: Vec::new(),
+            run_all_enabled: false,
+            topics_table: None,
+            target_end_date: None,
+            fallback_start_date: None,
+            overlap_days: 0,
+            force_rerun: false,
+            interval_override: None,
+            max_rounds: default_max_rounds(),
+            max_spawns_per_round: default_max_spawns_per_round(),
+            max_total_spawns: default_max_total_spawns(),
+            max_parallel: default_max_parallel(),
+            slices_per_round: default_slices_per_round(),
+            max_zero_yield_rounds: default_max_zero_yield_rounds(),
+            min_credibility_score: None,
+            require_verification: None,
+            enable_enrichment: None,
+            fresh_eyes_judge: default_true(),
+            audit_provider: None,
+            audit_model: None,
+            ledger_enabled: false,
+            verify_citations: default_true(),
+            timeout_secs: None,
+            preload_skills: Vec::new(),
+            custom_roles: Vec::new(),
+        }
+    }
+}
+
+/// Per-topic result entry returned from [`crate::agents::AutonomousResearchEngine::run_topic_update`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicUpdateEntryReport {
+    pub topic: String,
+    pub result_table: String,
+    pub window_start_date: Option<String>,
+    pub window_end_date: Option<String>,
+    pub previous_covered_date: Option<String>,
+    pub new_covered_date: Option<String>,
+    pub skipped: bool,
+    pub success: bool,
+    pub goal_id: Option<String>,
+    pub status: String,
+    pub records_promoted: u64,
+    pub records_rejected: u64,
+    pub duration_ms: u64,
+    pub message: String,
+}
+
+/// Aggregated report returned from [`crate::agents::AutonomousResearchEngine::run_topic_update`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicUpdateReport {
+    pub topics_table: String,
+    pub target_end_date: String,
+    pub topics_processed: u32,
+    pub topics_updated: u32,
+    pub topics_skipped: u32,
+    pub topics_failed: u32,
+    pub total_promoted: u64,
+    pub results: Vec<TopicUpdateEntryReport>,
     pub total_duration_ms: u64,
 }

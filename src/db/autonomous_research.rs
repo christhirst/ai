@@ -8,6 +8,8 @@ use std::fmt;
 
 pub type DbResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+pub const DEFAULT_TOPICS_TABLE: &str = "_autonomous_research_topics";
+
 pub const VERIFICATION_FIELD_NAMES: &[&str] = &[
     "verification_status",
     "last_verified_at",
@@ -37,6 +39,469 @@ fn to_send_err(err: Box<dyn std::error::Error>) -> Box<dyn std::error::Error + S
 
 fn default_empty_object() -> serde_json::Value {
     serde_json::json!({})
+}
+
+fn default_topic_enabled() -> bool {
+    true
+}
+
+/// Persistent DB-backed research topic definition and incremental run watermark.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResearchTopicRecord {
+    pub topic: String,
+    pub goal: String,
+    #[serde(default)]
+    pub description: String,
+    pub result_table: String,
+    pub candidates_table: String,
+    pub state_table: String,
+    #[serde(default)]
+    pub result_table_ddl: Option<String>,
+    #[serde(default)]
+    pub candidates_table_ddl: Option<String>,
+    #[serde(default)]
+    pub state_table_ddl: Option<String>,
+    #[serde(default)]
+    pub omit_fields: Vec<String>,
+    #[serde(default)]
+    pub discovery_guidance: Option<String>,
+    #[serde(default)]
+    pub evaluation_criteria: Vec<String>,
+    #[serde(default)]
+    pub enrichment_objectives: Vec<String>,
+    #[serde(default)]
+    pub recommended_result_fields: Vec<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub default_interval: Option<String>,
+    #[serde(default)]
+    pub min_credibility_score: Option<f64>,
+    #[serde(default)]
+    pub require_verification: Option<bool>,
+    #[serde(default)]
+    pub enable_enrichment: Option<bool>,
+    #[serde(default)]
+    pub auto_define_verification_fields: Option<bool>,
+    #[serde(default = "default_topic_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub initial_start_date: Option<String>,
+    #[serde(default)]
+    pub last_covered_date: Option<String>,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_goal_id: Option<String>,
+    #[serde(default)]
+    pub last_run_status: Option<String>,
+    #[serde(default)]
+    pub total_runs: u64,
+    #[serde(default)]
+    pub total_promoted_records: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Normalizes and validates a research topic slug (`[a-z0-9][a-z0-9_-]{0,95}`).
+pub fn normalize_and_validate_topic_name(raw: &str) -> Result<String, String> {
+    let lowered = raw.trim().to_lowercase();
+    let replaced = lowered.replace([' ', '/'], "_");
+    let mut normalized = String::with_capacity(replaced.len());
+    let mut prev_underscore = false;
+    for ch in replaced.chars() {
+        if ch == '_' {
+            if !prev_underscore {
+                normalized.push('_');
+            }
+            prev_underscore = true;
+        } else {
+            normalized.push(ch);
+            prev_underscore = false;
+        }
+    }
+
+    if normalized.is_empty() {
+        return Err("Topic name must not be empty".to_string());
+    }
+    if normalized.len() > 96 {
+        return Err(format!(
+            "Topic name '{normalized}' exceeds maximum length of 96 characters"
+        ));
+    }
+    let Some(first) = normalized.chars().next() else {
+        return Err("Topic name must not be empty".to_string());
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!(
+            "Invalid topic name '{normalized}': must start with an ASCII letter or digit"
+        ));
+    }
+    if !normalized
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "Invalid topic name '{normalized}': only [a-z0-9_-] characters are allowed"
+        ));
+    }
+
+    Ok(normalized)
+}
+
+/// Ensures the research topics registry table exists as `SCHEMALESS`.
+pub async fn ensure_topics_table(db: &AppDb, topics_table: &str) -> DbResult<()> {
+    let safe_table = format_surreal_ident(topics_table)?;
+    let sql = format!("DEFINE TABLE IF NOT EXISTS {safe_table} SCHEMALESS;");
+    execute_surrealql(db, &sql).await.map_err(to_send_err)?;
+    Ok(())
+}
+
+fn is_newer_covered_date(existing: Option<&str>, candidate: &str) -> bool {
+    let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    match (
+        crate::grpc::intervals::parse_flexible_date(prev, true),
+        crate::grpc::intervals::parse_flexible_date(candidate, true),
+    ) {
+        (Ok(prev_d), Ok(cand_d)) => cand_d > prev_d,
+        _ => candidate > prev,
+    }
+}
+
+async fn write_research_topic_record(
+    db: &AppDb,
+    topics_table: &str,
+    safe_table: &str,
+    record: &ResearchTopicRecord,
+) -> DbResult<()> {
+    let cleaned = strip_null_fields(&serde_json::to_value(record)?);
+    let topic = record.topic.as_str();
+
+    match db {
+        AppDb::Local(local) => {
+            match local
+                .query(format!("DELETE FROM {safe_table} WHERE topic = $topic"))
+                .bind(("topic", topic.to_string()))
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("does not exist") => {}
+                Err(e) => return Err(Box::new(e)),
+            }
+            let _: Vec<serde_json::Value> =
+                local.insert(topics_table).content(vec![cleaned]).await?;
+            Ok(())
+        }
+        AppDb::Remote(remote) => {
+            let esc_topic = escape_surreal_str(topic);
+            let json = serde_json::to_string(&cleaned)?;
+            let sql = format!(
+                "DELETE FROM {safe_table} WHERE topic = '{esc_topic}'; \
+                 INSERT INTO {safe_table} {json};"
+            );
+            let _ = remote.query_raw(&sql).await.map_err(to_send_err)?;
+            Ok(())
+        }
+    }
+}
+
+/// Inserts or updates a research topic definition, preserving run history and watermarks on update.
+pub async fn upsert_research_topic(
+    db: &AppDb,
+    topics_table: &str,
+    record: &ResearchTopicRecord,
+) -> DbResult<ResearchTopicRecord> {
+    let safe_table = format_surreal_ident(topics_table)?;
+    let slug = normalize_and_validate_topic_name(&record.topic)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    format_surreal_ident(&record.result_table)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    format_surreal_ident(&record.candidates_table)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    format_surreal_ident(&record.state_table)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    let existing = get_research_topic(db, topics_table, &slug).await?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut merged = record.clone();
+    merged.topic = slug;
+    merged.updated_at = now.clone();
+
+    if let Some(prev) = existing {
+        if !prev.created_at.trim().is_empty() {
+            merged.created_at = prev.created_at;
+        } else if merged.created_at.trim().is_empty() {
+            merged.created_at = now;
+        }
+        merged.last_run_at = prev.last_run_at;
+        merged.last_goal_id = prev.last_goal_id;
+        merged.last_run_status = prev.last_run_status;
+        merged.total_runs = prev.total_runs;
+        merged.total_promoted_records = prev.total_promoted_records;
+
+        let caller_covered = merged
+            .last_covered_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match caller_covered {
+            Some(cand) if is_newer_covered_date(prev.last_covered_date.as_deref(), cand) => {
+                merged.last_covered_date = Some(cand.to_string());
+            }
+            _ => {
+                merged.last_covered_date = prev.last_covered_date;
+            }
+        }
+    } else if merged.created_at.trim().is_empty() {
+        merged.created_at = now;
+    }
+
+    write_research_topic_record(db, topics_table, &safe_table, &merged).await?;
+    Ok(merged)
+}
+
+/// Fetches a single research topic definition by slug, returning `None` if absent.
+pub async fn get_research_topic(
+    db: &AppDb,
+    topics_table: &str,
+    topic: &str,
+) -> DbResult<Option<ResearchTopicRecord>> {
+    let safe_table = format_surreal_ident(topics_table)?;
+    let slug = normalize_and_validate_topic_name(topic)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    let rows = match db {
+        AppDb::Local(_) => {
+            run_select_json(
+                db,
+                &format!("SELECT * FROM {safe_table} WHERE topic = $topic LIMIT 1"),
+                vec![("topic", slug)],
+            )
+            .await?
+        }
+        AppDb::Remote(_) => {
+            let esc = escape_surreal_str(&slug);
+            run_select_json(
+                db,
+                &format!("SELECT * FROM {safe_table} WHERE topic = '{esc}' LIMIT 1;"),
+                vec![],
+            )
+            .await?
+        }
+    };
+
+    let Some(first) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let rec: ResearchTopicRecord = serde_json::from_value(first)?;
+    Ok(Some(rec))
+}
+
+/// Lists all research topics sorted by `topic ASC`, optionally filtering to enabled topics only.
+pub async fn list_research_topics(
+    db: &AppDb,
+    topics_table: &str,
+    enabled_only: bool,
+) -> DbResult<Vec<ResearchTopicRecord>> {
+    let safe_table = format_surreal_ident(topics_table)?;
+    let rows = match db {
+        AppDb::Local(_) => {
+            run_select_json(db, &format!("SELECT * FROM {safe_table}"), vec![]).await?
+        }
+        AppDb::Remote(_) => {
+            run_select_json(db, &format!("SELECT * FROM {safe_table};"), vec![]).await?
+        }
+    };
+
+    let mut out = Vec::new();
+    for row in rows {
+        let rec: ResearchTopicRecord = serde_json::from_value(row)?;
+        if !enabled_only || rec.enabled {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| a.topic.cmp(&b.topic));
+    Ok(out)
+}
+
+/// Deletes a research topic by slug, returning `true` if a record existed and was deleted.
+pub async fn delete_research_topic(
+    db: &AppDb,
+    topics_table: &str,
+    topic: &str,
+) -> DbResult<bool> {
+    let safe_table = format_surreal_ident(topics_table)?;
+    let slug = normalize_and_validate_topic_name(topic)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    match db {
+        AppDb::Local(local) => {
+            let mut resp = match local
+                .query(format!(
+                    "DELETE FROM {safe_table} WHERE topic = $topic RETURN BEFORE"
+                ))
+                .bind(("topic", slug))
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.to_string().contains("does not exist") => return Ok(false),
+                Err(e) => return Err(Box::new(e)),
+            };
+            match resp.take::<Vec<serde_json::Value>>(0) {
+                Ok(rows) => Ok(!rows.is_empty()),
+                Err(e) if e.to_string().contains("does not exist") => Ok(false),
+                Err(e) => Err(Box::new(e)),
+            }
+        }
+        AppDb::Remote(remote) => {
+            let esc = escape_surreal_str(&slug);
+            let res = remote
+                .query_raw(&format!(
+                    "DELETE FROM {safe_table} WHERE topic = '{esc}' RETURN BEFORE;"
+                ))
+                .await
+                .map_err(to_send_err)?;
+            match res {
+                serde_json::Value::Null => Ok(false),
+                serde_json::Value::Array(arr) => Ok(!arr.is_empty()),
+                serde_json::Value::Object(_) => Ok(true),
+                other => Err(format!("Unexpected remote delete response: {other}").into()),
+            }
+        }
+    }
+}
+
+/// Updates run metadata and monotonically advances `last_covered_date` for an existing topic.
+pub async fn update_research_topic_run_watermark(
+    db: &AppDb,
+    topics_table: &str,
+    topic: &str,
+    goal_id: &str,
+    status: &str,
+    covered_end_date: Option<&str>,
+    promoted_delta: u64,
+) -> DbResult<Option<ResearchTopicRecord>> {
+    let safe_table = format_surreal_ident(topics_table)?;
+    let slug = normalize_and_validate_topic_name(topic)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    let Some(mut existing) = get_research_topic(db, topics_table, &slug).await? else {
+        return Ok(None);
+    };
+
+    let now = chrono::Utc::now().to_rfc3339();
+    existing.last_run_at = Some(now.clone());
+    existing.last_goal_id = Some(goal_id.to_string());
+    existing.last_run_status = Some(status.to_string());
+    existing.total_runs = existing.total_runs.saturating_add(1);
+    existing.total_promoted_records = existing
+        .total_promoted_records
+        .saturating_add(promoted_delta);
+    existing.updated_at = now;
+
+    if let Some(raw_end) = covered_end_date.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed_new = crate::grpc::intervals::parse_flexible_date(raw_end, true)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        let normalized_new = parsed_new.format("%Y-%m-%d").to_string();
+        if is_newer_covered_date(existing.last_covered_date.as_deref(), &normalized_new) {
+            existing.last_covered_date = Some(normalized_new);
+        }
+    }
+
+    write_research_topic_record(db, topics_table, &safe_table, &existing).await?;
+    Ok(Some(existing))
+}
+
+/// Computes the next incremental `(start_date, end_date)` window for a topic update run.
+///
+/// Returns `Ok(None)` when the topic's watermark already covers `target_end_date` and
+/// `force_rerun` is `false`.
+pub fn compute_incremental_update_window(
+    topic: &ResearchTopicRecord,
+    target_end_date: &str,
+    fallback_start_date: Option<&str>,
+    overlap_days: u32,
+    force_rerun: bool,
+) -> Result<Option<(String, String)>, String> {
+    use chrono::{Days, NaiveDate};
+
+    let target_end = crate::grpc::intervals::parse_flexible_date(target_end_date, true)?;
+
+    let prev_end: Option<NaiveDate> = if let Some(raw_covered) = topic
+        .last_covered_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(crate::grpc::intervals::parse_flexible_date(
+            raw_covered,
+            true,
+        )?)
+    } else if let Some(raw_run_at) = topic
+        .last_run_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= 10)
+    {
+        NaiveDate::parse_from_str(&raw_run_at[..10], "%Y-%m-%d").ok()
+    } else {
+        None
+    };
+
+    if let Some(prev_end) = prev_end {
+        if prev_end >= target_end && !force_rerun {
+            return Ok(None);
+        }
+        let start = if overlap_days > 0 {
+            prev_end
+                .checked_sub_days(Days::new((overlap_days - 1) as u64))
+                .ok_or_else(|| "Date underflow computing incremental overlap window".to_string())?
+                .min(target_end)
+        } else if prev_end < target_end {
+            prev_end
+                .checked_add_days(Days::new(1))
+                .ok_or_else(|| "Date overflow computing incremental start date".to_string())?
+        } else {
+            target_end
+        };
+        return Ok(Some((
+            start.format("%Y-%m-%d").to_string(),
+            target_end.format("%Y-%m-%d").to_string(),
+        )));
+    }
+
+    let start = if let Some(raw_init) = topic
+        .initial_start_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::grpc::intervals::parse_flexible_date(raw_init, false)?
+    } else if let Some(raw_fallback) = fallback_start_date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::grpc::intervals::parse_flexible_date(raw_fallback, false)?
+    } else {
+        target_end
+            .checked_sub_days(Days::new(30))
+            .ok_or_else(|| "Date underflow computing default 30-day lookback".to_string())?
+    };
+
+    if start > target_end {
+        return Err(format!(
+            "Incremental start date '{}' is after target end date '{}'",
+            start.format("%Y-%m-%d"),
+            target_end.format("%Y-%m-%d")
+        ));
+    }
+
+    Ok(Some((
+        start.format("%Y-%m-%d").to_string(),
+        target_end.format("%Y-%m-%d").to_string(),
+    )))
 }
 
 /// Lifecycle status of an autonomous goal-driven research job.
@@ -1491,5 +1956,261 @@ mod tests {
         assert!(reqs[1].contains("SELECT * FROM events_goal_state WHERE goal_id = 'g1' LIMIT 1;"));
         assert!(reqs[2].contains("DELETE FROM events_candidates WHERE goal_id = 'g1';"));
         assert!(reqs[3].contains("DELETE FROM events_goal_state WHERE goal_id = 'g1';"));
+    }
+
+    #[test]
+    fn test_normalize_and_validate_topic_name() {
+        assert_eq!(
+            normalize_and_validate_topic_name("  Climate / Policy  Reports ").unwrap(),
+            "climate_policy_reports"
+        );
+        assert_eq!(
+            normalize_and_validate_topic_name("energy-grid_2026").unwrap(),
+            "energy-grid_2026"
+        );
+        assert_eq!(
+            normalize_and_validate_topic_name("2026_updates").unwrap(),
+            "2026_updates"
+        );
+        assert!(normalize_and_validate_topic_name("").is_err());
+        assert!(normalize_and_validate_topic_name("   ").is_err());
+        assert!(normalize_and_validate_topic_name("_leading").is_err());
+        assert!(normalize_and_validate_topic_name("-leading").is_err());
+        assert!(normalize_and_validate_topic_name("bad;drop").is_err());
+        assert!(normalize_and_validate_topic_name(&"a".repeat(97)).is_err());
+    }
+
+    #[test]
+    fn test_compute_incremental_update_window_cases() {
+        let base = ResearchTopicRecord {
+            topic: "grid_outages".to_string(),
+            goal: "Track grid outages".to_string(),
+            description: String::new(),
+            result_table: "grid_outages".to_string(),
+            candidates_table: "grid_outages_candidates".to_string(),
+            state_table: "grid_outages_goal_state".to_string(),
+            result_table_ddl: None,
+            candidates_table_ddl: None,
+            state_table_ddl: None,
+            omit_fields: vec![],
+            discovery_guidance: None,
+            evaluation_criteria: vec![],
+            enrichment_objectives: vec![],
+            recommended_result_fields: vec![],
+            region: None,
+            default_interval: None,
+            min_credibility_score: None,
+            require_verification: None,
+            enable_enrichment: None,
+            auto_define_verification_fields: None,
+            enabled: true,
+            initial_start_date: None,
+            last_covered_date: None,
+            last_run_at: None,
+            last_goal_id: None,
+            last_run_status: None,
+            total_runs: 0,
+            total_promoted_records: 0,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+
+        // Never run, no start dates -> 30 day lookback.
+        assert_eq!(
+            compute_incremental_update_window(&base, "2026-02-15", None, 0, false).unwrap(),
+            Some(("2026-01-16".to_string(), "2026-02-15".to_string()))
+        );
+
+        // Fallback start date when initial_start_date absent.
+        assert_eq!(
+            compute_incremental_update_window(&base, "2026-02-15", Some("2026-02"), 0, false)
+                .unwrap(),
+            Some(("2026-02-01".to_string(), "2026-02-15".to_string()))
+        );
+
+        // initial_start_date takes precedence over fallback.
+        let mut with_init = base.clone();
+        with_init.initial_start_date = Some("2026-01-05".to_string());
+        assert_eq!(
+            compute_incremental_update_window(&with_init, "2026-02-15", Some("2026-02"), 0, false)
+                .unwrap(),
+            Some(("2026-01-05".to_string(), "2026-02-15".to_string()))
+        );
+
+        // start > target_end errors.
+        assert!(
+            compute_incremental_update_window(&with_init, "2026-01-01", None, 0, false).is_err()
+        );
+
+        // Covered watermark advances strictly by +1 day when overlap_days == 0.
+        let mut covered = base.clone();
+        covered.last_covered_date = Some("2026-02-10".to_string());
+        assert_eq!(
+            compute_incremental_update_window(&covered, "2026-02-15", None, 0, false).unwrap(),
+            Some(("2026-02-11".to_string(), "2026-02-15".to_string()))
+        );
+
+        // Already up to date -> Ok(None).
+        assert_eq!(
+            compute_incremental_update_window(&covered, "2026-02-10", None, 0, false).unwrap(),
+            None
+        );
+
+        // force_rerun with overlap_days == 0 -> single target_end day.
+        assert_eq!(
+            compute_incremental_update_window(&covered, "2026-02-10", None, 0, true).unwrap(),
+            Some(("2026-02-10".to_string(), "2026-02-10".to_string()))
+        );
+
+        // overlap_days == 3 -> prev_end - 2 days.
+        assert_eq!(
+            compute_incremental_update_window(&covered, "2026-02-15", None, 3, false).unwrap(),
+            Some(("2026-02-08".to_string(), "2026-02-15".to_string()))
+        );
+
+        // Falls back to first 10 chars of last_run_at when last_covered_date is None.
+        let mut run_only = base;
+        run_only.last_run_at = Some("2026-02-12T15:30:00Z".to_string());
+        assert_eq!(
+            compute_incremental_update_window(&run_only, "2026-02-15", None, 0, false).unwrap(),
+            Some(("2026-02-13".to_string(), "2026-02-15".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remote_topics_registry_crud_and_watermark() {
+        let existing_json = serde_json::json!({
+            "topic": "grid_outages",
+            "goal": "Track grid outages",
+            "description": "Power grid events",
+            "result_table": "grid_outages",
+            "candidates_table": "grid_outages_candidates",
+            "state_table": "grid_outages_goal_state",
+            "enabled": true,
+            "last_covered_date": "2026-02-10",
+            "total_runs": 1,
+            "total_promoted_records": 4,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-02-10T00:00:00Z"
+        });
+        let existing_str = serde_json::to_string(&existing_json).unwrap();
+        let existing_str_2 = existing_str.clone();
+        let existing_str_3 = existing_str.clone();
+
+        let (addr, server) = spawn_sequence_http_server(7, move |idx, _req| match idx {
+            // ensure_topics_table
+            0 => (200, r#"[{"status":"OK","result":[]}]"#.to_string()),
+            // upsert_research_topic: GET existing
+            1 => (
+                200,
+                format!(r#"[{{"status":"OK","result":[{existing_str}]}}]"#),
+            ),
+            // upsert_research_topic: DELETE + INSERT
+            2 => (200, r#"[{"status":"OK","result":[]}]"#.to_string()),
+            // list_research_topics
+            3 => (
+                200,
+                format!(r#"[{{"status":"OK","result":[{existing_str_2}]}}]"#),
+            ),
+            // update_research_topic_run_watermark: GET existing
+            4 => (
+                200,
+                format!(r#"[{{"status":"OK","result":[{existing_str_3}]}}]"#),
+            ),
+            // update_research_topic_run_watermark: DELETE + INSERT
+            5 => (200, r#"[{"status":"OK","result":[]}]"#.to_string()),
+            // delete_research_topic
+            6 => (
+                200,
+                r#"[{"status":"OK","result":[{"topic":"grid_outages"}]}]"#.to_string(),
+            ),
+            _ => unreachable!(),
+        })
+        .await;
+
+        let db = remote_db(addr);
+        ensure_topics_table(&db, DEFAULT_TOPICS_TABLE)
+            .await
+            .unwrap();
+
+        let rec = ResearchTopicRecord {
+            topic: "Grid Outages".to_string(),
+            goal: "Updated goal".to_string(),
+            description: "Updated desc".to_string(),
+            result_table: "grid_outages".to_string(),
+            candidates_table: "grid_outages_candidates".to_string(),
+            state_table: "grid_outages_goal_state".to_string(),
+            result_table_ddl: None,
+            candidates_table_ddl: None,
+            state_table_ddl: None,
+            omit_fields: vec![],
+            discovery_guidance: Some("Check utility bulletins".to_string()),
+            evaluation_criteria: vec![],
+            enrichment_objectives: vec![],
+            recommended_result_fields: vec![],
+            region: None,
+            default_interval: None,
+            min_credibility_score: None,
+            require_verification: None,
+            enable_enrichment: None,
+            auto_define_verification_fields: None,
+            enabled: true,
+            initial_start_date: None,
+            last_covered_date: Some("2026-01-01".to_string()), // older -> must NOT overwrite 2026-02-10
+            last_run_at: None,
+            last_goal_id: None,
+            last_run_status: None,
+            total_runs: 0,
+            total_promoted_records: 0,
+            created_at: "2026-03-01T00:00:00Z".to_string(), // must preserve 2026-01-01
+            updated_at: "2026-03-01T00:00:00Z".to_string(),
+        };
+
+        let saved = upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &rec)
+            .await
+            .unwrap();
+        assert_eq!(saved.topic, "grid_outages");
+        assert_eq!(saved.created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(saved.last_covered_date.as_deref(), Some("2026-02-10"));
+        assert_eq!(saved.total_runs, 1);
+        assert_eq!(saved.total_promoted_records, 4);
+
+        let listed = list_research_topics(&db, DEFAULT_TOPICS_TABLE, true)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+
+        let updated = update_research_topic_run_watermark(
+            &db,
+            DEFAULT_TOPICS_TABLE,
+            "grid_outages",
+            "g2",
+            "converged",
+            Some("2026-02-20"),
+            3,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.last_covered_date.as_deref(), Some("2026-02-20"));
+        assert_eq!(updated.last_goal_id.as_deref(), Some("g2"));
+        assert_eq!(updated.total_runs, 2);
+        assert_eq!(updated.total_promoted_records, 7);
+
+        let deleted = delete_research_topic(&db, DEFAULT_TOPICS_TABLE, "grid_outages")
+            .await
+            .unwrap();
+        assert!(deleted);
+
+        let reqs = server.await.unwrap();
+        assert!(reqs[0].contains("DEFINE TABLE IF NOT EXISTS _autonomous_research_topics SCHEMALESS;"));
+        assert!(reqs[1].contains("SELECT * FROM _autonomous_research_topics WHERE topic = 'grid_outages' LIMIT 1;"));
+        assert!(reqs[2].contains("DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages';"));
+        assert!(reqs[2].contains("INSERT INTO _autonomous_research_topics"));
+        assert!(reqs[3].contains("SELECT * FROM _autonomous_research_topics;"));
+        assert!(reqs[5].contains("\"last_covered_date\":\"2026-02-20\""));
+        assert!(reqs[5].contains("\"total_runs\":2"));
+        assert!(reqs[5].contains("\"total_promoted_records\":7"));
+        assert!(reqs[6].contains("DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages' RETURN BEFORE;"));
     }
 }
