@@ -815,3 +815,511 @@ async fn test_research_config_env_overrides() {
         }
     }
 }
+
+#[test]
+fn test_autonomous_research_helpers() {
+    use ai::db::{
+        CandidateStageStatus, GoalStatus, WorkSliceStatus, compute_candidate_dedup_key,
+        default_candidates_table, default_state_table, extract_record_id_string,
+    };
+
+    assert_eq!(default_candidates_table("cases"), "cases_candidates");
+    assert_eq!(default_state_table("cases"), "cases_goal_state");
+
+    assert_eq!(GoalStatus::Pending.as_str(), "pending");
+    assert_eq!(GoalStatus::Running.to_string(), "running");
+    assert_eq!(GoalStatus::Converged.as_str(), "converged");
+    assert_eq!(GoalStatus::StoppedBudget.as_str(), "stopped_budget");
+    assert_eq!(GoalStatus::StoppedMaxRounds.as_str(), "stopped_max_rounds");
+    assert_eq!(GoalStatus::StoppedTimeout.as_str(), "stopped_timeout");
+    assert_eq!(GoalStatus::Failed.as_str(), "failed");
+
+    assert_eq!(WorkSliceStatus::InProgress.as_str(), "in_progress");
+    assert_eq!(WorkSliceStatus::Exhausted.as_str(), "exhausted");
+    assert_eq!(CandidateStageStatus::Enriched.as_str(), "enriched");
+    assert_eq!(CandidateStageStatus::Duplicate.as_str(), "duplicate");
+
+    let k1 = compute_candidate_dedup_key(
+        "Party Funding!",
+        "Big   Donation (Case #1)",
+        Some("2025-03-14"),
+        Some("Berlin, DE"),
+    );
+    let k2 = compute_candidate_dedup_key(
+        "party funding",
+        "big donation case 1",
+        Some("2025-03-14"),
+        Some("berlin de"),
+    );
+    assert_eq!(k1, k2);
+    assert_eq!(k1, "party-funding-big-donation-case-1-2025-03-14-berlin-de");
+
+    assert_eq!(
+        extract_record_id_string(&serde_json::json!("events:abc")),
+        Some("events:abc".to_string())
+    );
+    assert_eq!(
+        extract_record_id_string(&serde_json::json!({"tb": "events", "id": "xyz"})),
+        Some("events:xyz".to_string())
+    );
+    assert_eq!(
+        extract_record_id_string(&serde_json::json!({"tb": "events", "id": {"String": "u1"}})),
+        Some("events:u1".to_string())
+    );
+    assert_eq!(
+        extract_record_id_string(&serde_json::json!({"tb": "events", "id": {"Number": 42}})),
+        Some("events:42".to_string())
+    );
+    assert_eq!(
+        extract_record_id_string(&serde_json::json!(99)),
+        Some("99".to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_autonomous_research_staging_state_and_candidates_lifecycle() {
+    use ai::db::{
+        AppDb, CandidateOccurrence, CandidateStageStatus, GoalStateRecord, GoalStatus, WorkSlice,
+        WorkSliceStatus, cleanup_goal_temp_data, compute_candidate_dedup_key,
+        default_candidates_table, default_state_table, ensure_staging_tables,
+        list_candidates_for_goal, load_goal_state, save_goal_state, update_candidate,
+        upsert_candidates,
+    };
+
+    let db = AppDb::Local(
+        init_memory_db("test_auto_stage_ns", "test_auto_stage_db")
+            .await
+            .unwrap(),
+    );
+    let candidates_table = default_candidates_table("cases");
+    let state_table = default_state_table("cases");
+
+    // Reading before tables exist returns empty / None.
+    assert!(load_goal_state(&db, &state_table, "g1").await.unwrap().is_none());
+    assert!(
+        list_candidates_for_goal(&db, &candidates_table, "g1", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Ensure staging tables (one default SCHEMALESS, one custom DDL).
+    ensure_staging_tables(
+        &db,
+        &candidates_table,
+        None,
+        &state_table,
+        Some("DEFINE TABLE IF NOT EXISTS cases_goal_state SCHEMALESS;"),
+    )
+    .await
+    .unwrap();
+
+    // Save, overwrite, and reload GoalStateRecord.
+    let mut state = GoalStateRecord {
+        goal_id: "g1".to_string(),
+        goal: "Catalog 2025 incidents".to_string(),
+        topic: "incidents".to_string(),
+        result_table: "cases".to_string(),
+        candidates_table: candidates_table.clone(),
+        state_table: state_table.clone(),
+        status: GoalStatus::Running,
+        current_round: 1,
+        max_rounds: 4,
+        total_spawns_used: 3,
+        slices: vec![WorkSlice {
+            slice_id: "s1".to_string(),
+            label: "Q1 2025".to_string(),
+            query_focus: "incidents 2025 Q1".to_string(),
+            start_date: Some("2025-01-01".to_string()),
+            end_date: Some("2025-03-31".to_string()),
+            region_or_scope: Some("DE".to_string()),
+            status: WorkSliceStatus::Completed,
+            attempts: 1,
+            candidates_found: 2,
+            last_error: None,
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }],
+        coverage_notes: vec!["Q1 covered".to_string()],
+        dead_ends: vec!["bad query".to_string()],
+        discovered_count: 2,
+        evaluated_count: 1,
+        enriched_count: 0,
+        verified_count: 0,
+        promoted_count: 0,
+        rejected_count: 0,
+        stop_reason: String::new(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    save_goal_state(&db, &state_table, &state).await.unwrap();
+    state.current_round = 2;
+    state.status = GoalStatus::Converged;
+    state.stop_reason = "All slices exhausted".to_string();
+    save_goal_state(&db, &state_table, &state).await.unwrap();
+
+    let loaded = load_goal_state(&db, &state_table, "g1")
+        .await
+        .unwrap()
+        .expect("Goal state should exist");
+    assert_eq!(loaded, state);
+
+    // Upsert candidates with duplicates (both within batch and across calls).
+    let dedup = compute_candidate_dedup_key("incidents", "Case Alpha", Some("2025-02-10"), Some("Berlin"));
+    let c1 = CandidateOccurrence {
+        candidate_id: "c1".to_string(),
+        goal_id: "g1".to_string(),
+        dedup_key: dedup.clone(),
+        topic: "incidents".to_string(),
+        title: "Case Alpha".to_string(),
+        summary: "Initial summary".to_string(),
+        occurrence_date: Some("2025-02-10".to_string()),
+        location: Some("Berlin".to_string()),
+        entities: vec!["Entity A".to_string()],
+        raw_data: serde_json::json!({"amount_eur": 12500.5, "nested": {"flag": true, "tags": ["x", "y"]}}),
+        enrichment_data: serde_json::json!({}),
+        source_urls: vec!["https://example.org/a".to_string()],
+        unverified_source_urls: vec!["https://unverified.example/1".to_string()],
+        discovery_query: "case alpha berlin".to_string(),
+        slice_id: "s1".to_string(),
+        stage_status: CandidateStageStatus::Discovered,
+        credibility_score: None,
+        credibility_verdict: None,
+        credibility_notes: None,
+        follow_up_needed: false,
+        follow_up_questions: vec![],
+        promoted_record_id: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let c1_dup = CandidateOccurrence {
+        candidate_id: "c1_dup".to_string(),
+        entities: vec!["Entity A".to_string(), "Entity B".to_string()],
+        source_urls: vec![
+            "https://example.org/a".to_string(),
+            "https://example.org/b".to_string(),
+        ],
+        unverified_source_urls: vec!["https://unverified.example/2".to_string()],
+        updated_at: "2026-01-02T00:00:00Z".to_string(),
+        ..c1.clone()
+    };
+    let c2 = CandidateOccurrence {
+        candidate_id: "c2".to_string(),
+        goal_id: "g2".to_string(),
+        dedup_key: dedup.clone(),
+        stage_status: CandidateStageStatus::Verified,
+        ..c1.clone()
+    };
+
+    let (ins, merged) = upsert_candidates(&db, &candidates_table, &[c1, c1_dup, c2])
+        .await
+        .unwrap();
+    assert_eq!((ins, merged), (2, 1));
+
+    let g1_cands = list_candidates_for_goal(&db, &candidates_table, "g1", None)
+        .await
+        .unwrap();
+    assert_eq!(g1_cands.len(), 1);
+    assert_eq!(
+        g1_cands[0].source_urls,
+        vec!["https://example.org/a", "https://example.org/b"]
+    );
+    assert_eq!(
+        g1_cands[0].unverified_source_urls,
+        vec!["https://unverified.example/1", "https://unverified.example/2"]
+    );
+    assert_eq!(g1_cands[0].entities, vec!["Entity A", "Entity B"]);
+    assert_eq!(
+        g1_cands[0].raw_data["nested"]["tags"],
+        serde_json::json!(["x", "y"])
+    );
+
+    // Update candidate stage and verify stage filter.
+    let mut updated = g1_cands[0].clone();
+    updated.stage_status = CandidateStageStatus::Enriched;
+    updated.enrichment_data = serde_json::json!({"outcome": "Convicted", "punishment": "Fine"});
+    updated.credibility_score = Some(0.88);
+    updated.follow_up_needed = true;
+    updated.follow_up_questions = vec!["Confirm fine amount".to_string()];
+    update_candidate(&db, &candidates_table, &updated)
+        .await
+        .unwrap();
+
+    let enriched_only = list_candidates_for_goal(
+        &db,
+        &candidates_table,
+        "g1",
+        Some(&[CandidateStageStatus::Enriched]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(enriched_only.len(), 1);
+    assert_eq!(enriched_only[0].enrichment_data["outcome"], "Convicted");
+    assert_eq!(enriched_only[0].credibility_score, Some(0.88));
+
+    let none_discovered = list_candidates_for_goal(
+        &db,
+        &candidates_table,
+        "g1",
+        Some(&[CandidateStageStatus::Discovered]),
+    )
+    .await
+    .unwrap();
+    assert!(none_discovered.is_empty());
+
+    // Cleanup removes only g1, leaving g2 untouched.
+    cleanup_goal_temp_data(&db, &candidates_table, &state_table, "g1")
+        .await
+        .unwrap();
+    assert!(load_goal_state(&db, &state_table, "g1").await.unwrap().is_none());
+    assert!(
+        list_candidates_for_goal(&db, &candidates_table, "g1", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        list_candidates_for_goal(&db, &candidates_table, "g2", None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_autonomous_research_schemafull_verification_and_promotion() {
+    use ai::db::{
+        AppDb, VerificationEntry, ensure_result_verification_fields, execute_surrealql,
+        promote_verified_record, query_result_entries_for_verification,
+        record_verification_on_result_entry,
+    };
+
+    let db = AppDb::Local(
+        init_memory_db("test_auto_schema_ns", "test_auto_schema_db")
+            .await
+            .unwrap(),
+    );
+
+    execute_surrealql(
+        &db,
+        "DEFINE TABLE cases SCHEMAFULL; \
+         DEFINE FIELD title ON TABLE cases TYPE string; \
+         DEFINE FIELD summary ON TABLE cases TYPE option<string>; \
+         DEFINE FIELD location ON TABLE cases TYPE option<string>; \
+         DEFINE FIELD outcome ON TABLE cases TYPE option<string>;",
+    )
+    .await
+    .unwrap();
+
+    // Without auto_define, none of the 7 verification fields exist yet.
+    let before = ensure_result_verification_fields(&db, "cases", false)
+        .await
+        .unwrap();
+    assert!(before.is_empty());
+
+    // With auto_define=true on SCHEMAFULL, all 7 verification fields are defined cleanly in SurrealDB 3.2.4.
+    let added = ensure_result_verification_fields(&db, "cases", true)
+        .await
+        .unwrap();
+    assert_eq!(added.len(), 7);
+    for field in [
+        "verification_status",
+        "last_verified_at",
+        "verification_dates",
+        "verification_count",
+        "credibility_score",
+        "dedup_key",
+        "verifications",
+    ] {
+        assert!(added.contains(&field.to_string()), "Missing field {field}");
+    }
+
+    // Calling again is idempotent.
+    let again = ensure_result_verification_fields(&db, "cases", true)
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 7);
+
+    let allowed = vec![
+        "title".to_string(),
+        "summary".to_string(),
+        "location".to_string(),
+        "outcome".to_string(),
+    ];
+
+    let v1 = VerificationEntry {
+        verified_at: "2024-01-10T12:00:00Z".to_string(),
+        verdict: "verified".to_string(),
+        credibility_score: 0.75,
+        verifier_role: "initial_verifier".to_string(),
+        verifier_model: "m1".to_string(),
+        verifier_provider: "p1".to_string(),
+        sources: vec!["https://source.example/1".to_string()],
+        unverified_sources: vec![],
+        notes: "First check".to_string(),
+    };
+
+    // Promote new record; disallowed field `rogue_field` must be filtered out.
+    let (rid1, inserted) = promote_verified_record(
+        &db,
+        "cases",
+        serde_json::json!({
+            "title": "Case One",
+            "location": "Munich",
+            "rogue_field": "should_be_ignored"
+        }),
+        "cases-case-one-2024-01-10-munich",
+        &v1,
+        &allowed,
+    )
+    .await
+    .unwrap();
+    assert!(rid1.starts_with("cases:"));
+    assert_eq!(inserted["verification_count"], 1);
+    assert_eq!(inserted["verification_status"], "verified");
+    assert_eq!(inserted["verification_dates"].as_array().unwrap().len(), 1);
+    assert!(inserted.get("rogue_field").is_none());
+
+    // Promote duplicate dedup_key: merges non-empty fields and appends verification without overwriting history.
+    let v2 = VerificationEntry {
+        verified_at: "2025-06-15T08:30:00Z".to_string(),
+        verdict: "verified".to_string(),
+        credibility_score: 0.92,
+        verifier_role: "second_verifier".to_string(),
+        verifier_model: "m2".to_string(),
+        verifier_provider: "p2".to_string(),
+        sources: vec!["https://source.example/2".to_string()],
+        unverified_sources: vec![],
+        notes: "Second check".to_string(),
+    };
+    let (rid2, merged) = promote_verified_record(
+        &db,
+        "cases",
+        serde_json::json!({
+            "title": "Case One",
+            "summary": "Enriched summary",
+            "location": ""
+        }),
+        "cases-case-one-2024-01-10-munich",
+        &v2,
+        &allowed,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rid2, rid1);
+    assert_eq!(merged["location"], "Munich");
+    assert_eq!(merged["summary"], "Enriched summary");
+    assert_eq!(merged["verification_count"], 2);
+    assert_eq!(merged["verification_dates"].as_array().unwrap().len(), 2);
+    assert_eq!(merged["verifications"].as_array().unwrap().len(), 2);
+
+    // Explicitly re-verify record with field update.
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    let v3 = VerificationEntry {
+        verified_at: now_ts.clone(),
+        verdict: "disputed".to_string(),
+        credibility_score: 0.55,
+        verifier_role: "audit_verifier".to_string(),
+        verifier_model: "m3".to_string(),
+        verifier_provider: "p3".to_string(),
+        sources: vec!["https://source.example/3".to_string()],
+        unverified_sources: vec!["https://unverified.example/x".to_string()],
+        notes: "Conflicting court filing".to_string(),
+    };
+    let mut updates = serde_json::Map::new();
+    updates.insert("outcome".to_string(), serde_json::json!("Appealed"));
+    updates.insert("disallowed".to_string(), serde_json::json!("ignored"));
+
+    let reverified = record_verification_on_result_entry(
+        &db,
+        "cases",
+        &rid1,
+        &v3,
+        Some(&updates),
+        &allowed,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reverified["verification_count"], 3);
+    assert_eq!(reverified["verification_status"], "disputed");
+    assert_eq!(reverified["outcome"], "Appealed");
+    assert_eq!(
+        reverified["verification_dates"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(reverified["verifications"].as_array().unwrap().len(), 3);
+    assert!(reverified.get("disallowed").is_none());
+
+    // Insert an unverified row directly via SurrealQL.
+    execute_surrealql(
+        &db,
+        "INSERT INTO cases { title: 'Unverified Case', summary: 'Needs check' };",
+    )
+    .await
+    .unwrap();
+
+    // Query tests
+    let unverified = query_result_entries_for_verification(&db, "cases", &[], true, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(unverified.len(), 1);
+    assert_eq!(unverified[0]["title"], "Unverified Case");
+
+    let disputed = query_result_entries_for_verification(
+        &db,
+        "cases",
+        &[],
+        false,
+        None,
+        Some("DISPUTED"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(disputed.len(), 1);
+    assert_eq!(disputed[0]["title"], "Case One");
+
+    let stale = query_result_entries_for_verification(&db, "cases", &[], false, Some(7), None, None)
+        .await
+        .unwrap();
+    // Case One was just re-verified (`now_ts`), so only Unverified Case (no last_verified_at) matches.
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["title"], "Unverified Case");
+
+    let by_id = query_result_entries_for_verification(
+        &db,
+        "cases",
+        std::slice::from_ref(&rid1),
+        false,
+        None,
+        None,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0]["title"], "Case One");
+
+    // Also verify `<datetime>` literal insertion into the SCHEMAFULL union fields succeeds on SurrealDB 3.2.4.
+    execute_surrealql(
+        &db,
+        "INSERT INTO cases { \
+            title: 'Datetime Case', \
+            verification_status: 'verified', \
+            last_verified_at: <datetime>'2020-01-01T00:00:00Z', \
+            verification_dates: [<datetime>'2020-01-01T00:00:00Z'], \
+            verification_count: 1, \
+            credibility_score: 0.9, \
+            dedup_key: 'dt-case-1', \
+            verifications: [{ verified_at: <datetime>'2020-01-01T00:00:00Z', verdict: 'verified', credibility_score: 0.9, notes: 'ok' }] \
+        };",
+    )
+    .await
+    .unwrap();
+
+    let stale_after_dt =
+        query_result_entries_for_verification(&db, "cases", &[], false, Some(30), None, None)
+            .await
+            .unwrap();
+    assert_eq!(stale_after_dt.len(), 2); // Unverified Case + Datetime Case (2020)
+}
