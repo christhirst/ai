@@ -103,6 +103,30 @@ pub fn semantic_hint_for_field(name: &str, type_str: &str) -> &'static str {
         "status" => "Initial processing lifecycle status; defaults to 'Pending'",
         "crime_id" => "Optional record pointer to parent crime record (omit or null if unlinked)",
         "fetched_at" => "Timestamp when retrieved (defaults to current time if omitted)",
+        "verification_status" => {
+            "Verification lifecycle status (e.g. 'unverified', 'verified', 'disputed', 'retracted', 'needs_review')"
+        }
+        "last_verified_at" => "ISO-8601 timestamp/date of the most recent verification check",
+        "verification_dates" => {
+            "Array of ISO-8601 timestamps/dates recording every verification check performed"
+        }
+        "verification_count" => "Total number of verification passes completed on this record",
+        "verifications" => "Append-only array of structured verification audit entries",
+        "credibility_score" => "Numeric credibility or confidence score between 0.0 and 1.0",
+        "dedup_key" => "Deterministic lowercase normalized key used to deduplicate records",
+        "topic" => "Short topic or category slug classifying this record",
+        "sources" => "Array of verified source URLs or citation references supporting this record",
+        "source_urls" => "Array of verified HTTP(S) source URLs supporting this record",
+        "outcome" => "Reported outcome, resolution, or final result of the event or case",
+        "conviction" => "Legal conviction or verdict details, if applicable",
+        "punishment" => "Penalty, fine, prison sentence, or sanction imposed, if applicable",
+        "amount_eur" => "Monetary amount in euros (EUR) as a numeric value",
+        "recipient" => "Person, organization, or entity receiving the funds, benefit, or action",
+        "donor" => "Person, organization, or entity providing the funds or donation",
+        "party" => "Political party, organization, or affiliated group involved",
+        "cause" => "Stated cause, motive, or underlying reason for the event or action",
+        "location" => "City, region, country, or venue where the event occurred",
+        "summary" => "Concise factual summary of the event, finding, or record",
         _ => {
             if type_str.contains("datetime") {
                 "ISO-8601 date string (YYYY-MM-DD)"
@@ -129,6 +153,38 @@ pub fn example_value_for_field(name: &str, type_str: &str) -> Option<serde_json:
         "status" => Some(serde_json::json!("Pending")),
         "crime_id" => None,
         "fetched_at" => None,
+        "verification_status" => Some(serde_json::json!("verified")),
+        "last_verified_at" => Some(serde_json::json!("2026-01-15T12:00:00Z")),
+        "verification_dates" => Some(serde_json::json!(["2026-01-15T12:00:00Z"])),
+        "verification_count" => Some(serde_json::json!(1)),
+        "verifications" => Some(serde_json::json!([{
+            "verified_at": "2026-01-15T12:00:00Z",
+            "verdict": "verified",
+            "credibility_score": 0.9,
+            "verifier_role": "fact_checker",
+            "verifier_model": "example-model",
+            "verifier_provider": "example-provider",
+            "sources": ["https://www.example.org/source-report"],
+            "unverified_sources": [],
+            "notes": "Confirmed by primary source."
+        }])),
+        "credibility_score" => Some(serde_json::json!(0.85)),
+        "dedup_key" => Some(serde_json::json!("topic-example-title-2026-01-15-berlin")),
+        "topic" => Some(serde_json::json!("general")),
+        "sources" => Some(serde_json::json!(["https://www.example.org/source-report"])),
+        "source_urls" => Some(serde_json::json!(["https://www.example.org/source-report"])),
+        "outcome" => Some(serde_json::json!("Resolved")),
+        "conviction" => Some(serde_json::json!("Guilty")),
+        "punishment" => Some(serde_json::json!("2 years probation")),
+        "amount_eur" => Some(serde_json::json!(25000.0)),
+        "recipient" => Some(serde_json::json!("Example Foundation")),
+        "donor" => Some(serde_json::json!("Example Donor")),
+        "party" => Some(serde_json::json!("Example Party")),
+        "cause" => Some(serde_json::json!("Contract dispute")),
+        "location" => Some(serde_json::json!("Berlin, Germany")),
+        "summary" => Some(serde_json::json!(
+            "Concise factual summary of the verified event."
+        )),
         _ => {
             if type_str.contains("datetime") {
                 Some(serde_json::json!("2000-02-15"))
@@ -185,5 +241,45 @@ mod tests {
         assert!(section.contains("STRICT SCHEMA CONFORMANCE REQUIRED FOR TABLE 'incident_source'"));
         assert!(section.contains("- `url` (type: string)"));
         assert!(section.contains("[default: 'Pending']"));
+    }
+
+    #[test]
+    fn test_verification_and_topic_agnostic_hints_and_examples() {
+        let fields = [
+            "verification_status",
+            "last_verified_at",
+            "verification_dates",
+            "verification_count",
+            "verifications",
+            "credibility_score",
+            "dedup_key",
+            "topic",
+            "sources",
+            "source_urls",
+            "outcome",
+            "conviction",
+            "punishment",
+            "amount_eur",
+            "recipient",
+            "donor",
+            "party",
+            "cause",
+            "location",
+            "summary",
+        ];
+        for field in fields {
+            let hint = semantic_hint_for_field(field, "string");
+            assert_ne!(
+                hint, "Factual data string",
+                "Expected specific semantic hint for {field}"
+            );
+            let example = example_value_for_field(field, "string")
+                .unwrap_or_else(|| panic!("Expected example value for {field}"));
+            assert_ne!(
+                example,
+                serde_json::json!("example value"),
+                "Expected specific example value for {field}"
+            );
+        }
     }
 }

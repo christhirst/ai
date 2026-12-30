@@ -215,7 +215,7 @@ impl EvidenceLedger {
         VerifiedSources { verified, dropped }
     }
 
-    /// Audits `sources` arrays and `url` / `source_url` fields on extracted JSON records.
+    /// Audits `sources` and `source_urls` arrays and `url` / `source_url` fields on extracted JSON records.
     ///
     /// When no external tool calls were recorded (native-grounding-only runs), records are
     /// returned unmodified with an empty summary.
@@ -237,27 +237,29 @@ impl EvidenceLedger {
                 continue;
             };
 
-            if let Some(serde_json::Value::Array(arr)) = obj.get_mut("sources") {
-                let raw_sources: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect();
-                let res = self.verify_sources(raw_sources);
-                for u in &res.verified {
-                    if seen_verified.insert(u.clone()) {
-                        verified_urls.push(u.clone());
+            for array_field in ["sources", "source_urls"] {
+                if let Some(serde_json::Value::Array(arr)) = obj.get_mut(array_field) {
+                    let raw_sources: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect();
+                    let res = self.verify_sources(raw_sources);
+                    for u in &res.verified {
+                        if seen_verified.insert(u.clone()) {
+                            verified_urls.push(u.clone());
+                        }
                     }
-                }
-                for u in &res.dropped {
-                    if seen_dropped.insert(u.clone()) {
-                        dropped_urls.push(u.clone());
+                    for u in &res.dropped {
+                        if seen_dropped.insert(u.clone()) {
+                            dropped_urls.push(u.clone());
+                        }
                     }
+                    *arr = res
+                        .verified
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect();
                 }
-                *arr = res
-                    .verified
-                    .into_iter()
-                    .map(serde_json::Value::String)
-                    .collect();
             }
 
             for field in ["url", "source_url"] {
@@ -493,5 +495,43 @@ mod tests {
             serde_json::json!(["https://official.example/report"])
         );
         assert!(records[1].get("url").is_none());
+    }
+
+    #[test]
+    fn test_verify_extracted_records_filters_source_urls() {
+        let ledger = EvidenceLedger::new();
+        ledger.record_query("exa_search", "funding report", 1);
+        ledger.record_discovered_url("https://official.example/primary");
+        ledger.record_discovered_url("https://official.example/secondary");
+
+        let mut records = vec![serde_json::json!({
+            "title": "Funding Event",
+            "sources": ["https://official.example/primary"],
+            "source_urls": [
+                "https://official.example/primary",
+                "https://official.example/secondary",
+                "https://fake.example/unobserved"
+            ]
+        })];
+
+        let summary = ledger.verify_extracted_records(&mut records);
+        assert_eq!(
+            summary.verified_urls,
+            vec![
+                "https://official.example/primary",
+                "https://official.example/secondary"
+            ]
+        );
+        assert_eq!(
+            summary.dropped_urls,
+            vec!["https://fake.example/unobserved"]
+        );
+        assert_eq!(
+            records[0]["source_urls"],
+            serde_json::json!([
+                "https://official.example/primary",
+                "https://official.example/secondary"
+            ])
+        );
     }
 }

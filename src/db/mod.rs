@@ -1,3 +1,4 @@
+pub mod autonomous_research;
 pub mod delete;
 pub mod init;
 pub mod read;
@@ -6,6 +7,7 @@ pub mod schema;
 pub mod skills;
 pub mod write;
 
+pub use autonomous_research::*;
 pub use delete::*;
 pub use init::*;
 pub use read::*;
