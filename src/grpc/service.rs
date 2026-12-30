@@ -3,15 +3,18 @@ use crate::agents::{
     AutonomousProgressEvent as RustAutonomousProgressEvent, AutonomousResearchEngine,
     ExhaustedModelTracker, FactCheckerAgent, ManagerAgent, ManagerConfig, McpSelection,
     ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec, SearchToolsSelection,
-    TableExtractorAgent, VerifyEntriesConfig, VerifyEntriesReport, normalize_thinking_level,
-    resolve_mcp_tools, resolve_provider_and_model,
+    TableExtractorAgent, TopicUpdateConfig, TopicUpdateReport, VerifyEntriesConfig,
+    VerifyEntriesReport, normalize_thinking_level, resolve_mcp_tools, resolve_provider_and_model,
 };
 use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
-    AgentSkill, AppDb, TableSchemaSummary, default_state_table, delete_skill, escape_surreal_str,
-    execute_surrealql, format_surreal_ident, get_defined_tables, get_skill,
-    get_table_schema_summary, init_db_from_config, insert_dynamic_records, list_skills,
-    parse_skill_markdown, query_dead_ends, query_recent_runs, set_table_comment, upsert_skill,
+    AgentSkill, AppDb, DEFAULT_TOPICS_TABLE, ResearchTopicRecord, TableSchemaSummary,
+    default_candidates_table, default_state_table, delete_research_topic, delete_skill,
+    ensure_topics_table, escape_surreal_str, execute_surrealql, format_surreal_ident,
+    get_defined_tables, get_research_topic, get_skill, get_table_schema_summary,
+    init_db_from_config, insert_dynamic_records, list_research_topics, list_skills,
+    normalize_and_validate_topic_name, parse_skill_markdown, query_dead_ends, query_recent_runs,
+    set_table_comment, upsert_research_topic, upsert_skill,
 };
 use crate::grpc::file_attachment::DocumentAttachment;
 use crate::grpc::intervals::{
@@ -21,17 +24,21 @@ use crate::grpc::intervals::{
 use crate::grpc::pb::table_populator_service_server::TablePopulatorService;
 use crate::grpc::pb::{
     AgentRoleSpec, AgentSkillMessage, AutonomousProgressEvent, AutonomousResearchRequest,
-    AutonomousResearchResponse, AutonomousRoundSummaryMsg, DeleteSkillRequest, DeleteSkillResponse,
-    ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
-    FactCheckEntriesResponse, FactCheckResult, GetAutonomousResearchStatusRequest,
-    GetAutonomousResearchStatusResponse, GetSkillRequest, GetSkillResponse, GetTableInfoRequest,
-    GetTableInfoResponse, IntervalIterationResult, ListResearchRunsRequest,
-    ListResearchRunsResponse, ListSkillsRequest, ListSkillsResponse, ListTablesRequest,
-    ListTablesResponse, PopulateTableIntervalRequest, PopulateTableIntervalResponse,
-    PopulateTableRequest, PopulateTableResponse, ResearchDeadEndMessage, ResearchRunMessage,
-    RunManagerAgentRequest, RunManagerAgentResponse, SpawnedRoleRun, UploadSkillRequest,
-    UploadSkillResponse, VerifiedEntryResult, VerifyResearchEntriesRequest,
-    VerifyResearchEntriesResponse, WorkSliceStatusMsg,
+    AutonomousResearchResponse, AutonomousRoundSummaryMsg, DeleteResearchTopicRequest,
+    DeleteResearchTopicResponse, DeleteSkillRequest, DeleteSkillResponse, ExecuteSurrealQlRequest,
+    ExecuteSurrealQlResponse, FactCheckEntriesRequest, FactCheckEntriesResponse, FactCheckResult,
+    GetAutonomousResearchStatusRequest, GetAutonomousResearchStatusResponse,
+    GetResearchTopicRequest, GetResearchTopicResponse, GetSkillRequest, GetSkillResponse,
+    GetTableInfoRequest, GetTableInfoResponse, IntervalIterationResult, ListResearchRunsRequest,
+    ListResearchRunsResponse, ListResearchTopicsRequest, ListResearchTopicsResponse,
+    ListSkillsRequest, ListSkillsResponse, ListTablesRequest, ListTablesResponse,
+    PopulateTableIntervalRequest, PopulateTableIntervalResponse, PopulateTableRequest,
+    PopulateTableResponse, ResearchDeadEndMessage, ResearchRunMessage, ResearchTopicMessage,
+    RunManagerAgentRequest, RunManagerAgentResponse, RunResearchTopicUpdateRequest,
+    RunResearchTopicUpdateResponse, SpawnedRoleRun, TopicUpdateEntryMsg, UploadSkillRequest,
+    UploadSkillResponse, UpsertResearchTopicRequest, UpsertResearchTopicResponse,
+    VerifiedEntryResult, VerifyResearchEntriesRequest, VerifyResearchEntriesResponse,
+    WorkSliceStatusMsg,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -164,6 +171,7 @@ impl_has_search_tool_fields!(
     RunManagerAgentRequest,
     AutonomousResearchRequest,
     VerifyResearchEntriesRequest,
+    RunResearchTopicUpdateRequest,
 );
 
 fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
@@ -2395,6 +2403,324 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         disconnect_guard.mark_completed();
         result
     }
+
+    async fn upsert_research_topic(
+        &self,
+        request: Request<UpsertResearchTopicRequest>,
+    ) -> Result<Response<UpsertResearchTopicResponse>, Status> {
+        let req = request.into_inner();
+        let topic =
+            normalize_and_validate_topic_name(&req.topic).map_err(Status::invalid_argument)?;
+        let goal = req.goal.trim().to_string();
+        if goal.is_empty() {
+            return Err(Status::invalid_argument("goal must not be empty"));
+        }
+        let result_table = req.result_table.trim().to_string();
+        if result_table.is_empty() {
+            return Err(Status::invalid_argument("result_table must not be empty"));
+        }
+        format_surreal_ident(&result_table).map_err(Status::invalid_argument)?;
+
+        let topics_table = resolve_topics_table(req.topics_table.as_deref())?;
+        let candidates_table = non_empty_trimmed(req.candidates_table.as_deref())
+            .unwrap_or_else(|| default_candidates_table(&result_table));
+        let state_table = non_empty_trimmed(req.state_table.as_deref())
+            .unwrap_or_else(|| default_state_table(&result_table));
+        format_surreal_ident(&candidates_table).map_err(Status::invalid_argument)?;
+        format_surreal_ident(&state_table).map_err(Status::invalid_argument)?;
+
+        validate_min_credibility_score(req.min_credibility_score)?;
+        if let Some(raw_init) = non_empty_trimmed(req.initial_start_date.as_deref()) {
+            parse_flexible_date(&raw_init, false).map_err(Status::invalid_argument)?;
+        }
+        if let Some(raw_cov) = non_empty_trimmed(req.last_covered_date.as_deref()) {
+            parse_flexible_date(&raw_cov, true).map_err(Status::invalid_argument)?;
+        }
+        if let Some(raw_interval) = non_empty_trimmed(req.default_interval.as_deref()) {
+            parse_interval(&raw_interval).map_err(Status::invalid_argument)?;
+        }
+
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        ensure_topics_table(&db, &topics_table).await.map_err(|e| {
+            Status::internal(format!(
+                "Failed to ensure topics table '{topics_table}': {e}"
+            ))
+        })?;
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let record = ResearchTopicRecord {
+            topic: topic.clone(),
+            goal,
+            description: non_empty_trimmed(req.description.as_deref()).unwrap_or_default(),
+            result_table,
+            candidates_table,
+            state_table,
+            result_table_ddl: non_empty_trimmed(req.result_table_ddl.as_deref()),
+            candidates_table_ddl: non_empty_trimmed(req.candidates_table_ddl.as_deref()),
+            state_table_ddl: non_empty_trimmed(req.state_table_ddl.as_deref()),
+            omit_fields: clean_string_list(req.omit_fields),
+            discovery_guidance: non_empty_trimmed(req.discovery_guidance.as_deref()),
+            evaluation_criteria: clean_string_list(req.evaluation_criteria),
+            enrichment_objectives: clean_string_list(req.enrichment_objectives),
+            recommended_result_fields: clean_string_list(req.recommended_result_fields),
+            region: non_empty_trimmed(req.region.as_deref()),
+            default_interval: non_empty_trimmed(req.default_interval.as_deref()),
+            min_credibility_score: req.min_credibility_score,
+            require_verification: req.require_verification,
+            enable_enrichment: req.enable_enrichment,
+            auto_define_verification_fields: req.auto_define_verification_fields,
+            enabled: req.enabled.unwrap_or(true),
+            initial_start_date: non_empty_trimmed(req.initial_start_date.as_deref()),
+            last_covered_date: non_empty_trimmed(req.last_covered_date.as_deref()),
+            last_run_at: None,
+            last_goal_id: None,
+            last_run_status: None,
+            total_runs: 0,
+            total_promoted_records: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        let stored = upsert_research_topic(&db, &topics_table, &record)
+            .await
+            .map_err(|e| {
+                Status::invalid_argument(format!("Failed to upsert research topic: {e}"))
+            })?;
+        let message = format!(
+            "Upserted research topic '{}' in '{topics_table}'",
+            stored.topic
+        );
+        Ok(Response::new(UpsertResearchTopicResponse {
+            success: true,
+            topic: Some(map_research_topic_msg(stored)),
+            message,
+        }))
+    }
+
+    async fn list_research_topics(
+        &self,
+        request: Request<ListResearchTopicsRequest>,
+    ) -> Result<Response<ListResearchTopicsResponse>, Status> {
+        let req = request.into_inner();
+        let topics_table = resolve_topics_table(req.topics_table.as_deref())?;
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let topics = list_research_topics(&db, &topics_table, req.enabled_only.unwrap_or(false))
+            .await
+            .map_err(|e| Status::internal(format!("Failed to list research topics: {e}")))?;
+        Ok(Response::new(ListResearchTopicsResponse {
+            topics_table,
+            topics: topics.into_iter().map(map_research_topic_msg).collect(),
+        }))
+    }
+
+    async fn get_research_topic(
+        &self,
+        request: Request<GetResearchTopicRequest>,
+    ) -> Result<Response<GetResearchTopicResponse>, Status> {
+        let req = request.into_inner();
+        let topic_slug =
+            normalize_and_validate_topic_name(&req.topic).map_err(Status::invalid_argument)?;
+        let topics_table = resolve_topics_table(req.topics_table.as_deref())?;
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let found = get_research_topic(&db, &topics_table, &topic_slug)
+            .await
+            .map_err(|e| Status::invalid_argument(format!("Failed to get research topic: {e}")))?;
+        Ok(Response::new(GetResearchTopicResponse {
+            found: found.is_some(),
+            topic: found.map(map_research_topic_msg),
+        }))
+    }
+
+    async fn delete_research_topic(
+        &self,
+        request: Request<DeleteResearchTopicRequest>,
+    ) -> Result<Response<DeleteResearchTopicResponse>, Status> {
+        let req = request.into_inner();
+        let topic_slug =
+            normalize_and_validate_topic_name(&req.topic).map_err(Status::invalid_argument)?;
+        let topics_table = resolve_topics_table(req.topics_table.as_deref())?;
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+        let deleted = delete_research_topic(&db, &topics_table, &topic_slug)
+            .await
+            .map_err(|e| {
+                Status::invalid_argument(format!("Failed to delete research topic: {e}"))
+            })?;
+        let message = if deleted {
+            format!("Deleted research topic '{topic_slug}' from '{topics_table}'")
+        } else {
+            format!("Research topic '{topic_slug}' was not found in '{topics_table}'")
+        };
+        Ok(Response::new(DeleteResearchTopicResponse {
+            success: true,
+            deleted,
+            message,
+        }))
+    }
+
+    async fn run_research_topic_update(
+        &self,
+        request: Request<RunResearchTopicUpdateRequest>,
+    ) -> Result<Response<RunResearchTopicUpdateResponse>, Status> {
+        let req = request.into_inner();
+        let topics_table = resolve_topics_table(req.topics_table.as_deref())?;
+        let topics = clean_string_list(req.topics.clone());
+        let run_all_enabled = req.run_all_enabled.unwrap_or(false);
+        if topics.is_empty() && !run_all_enabled {
+            return Err(Status::invalid_argument(
+                "Provide at least one topic in `topics` or set `run_all_enabled = true`",
+            ));
+        }
+
+        validate_autonomous_limits(
+            req.max_rounds,
+            req.max_spawns_per_round,
+            req.max_total_spawns,
+            req.max_parallel,
+            req.slices_per_round,
+        )?;
+        validate_min_credibility_score(req.min_credibility_score)?;
+
+        if let Some(raw_end) = non_empty_trimmed(req.target_end_date.as_deref()) {
+            parse_flexible_date(&raw_end, true).map_err(Status::invalid_argument)?;
+        }
+        if let Some(raw_start) = non_empty_trimmed(req.fallback_start_date.as_deref()) {
+            parse_flexible_date(&raw_start, false).map_err(Status::invalid_argument)?;
+        }
+        if let Some(raw_interval) = non_empty_trimmed(req.interval.as_deref()) {
+            parse_interval(&raw_interval).map_err(Status::invalid_argument)?;
+        }
+
+        let (resolved_provider, effective_model) =
+            resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        normalize_thinking_level(req.thinking_level.as_deref())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let custom_roles = convert_custom_roles(&req.custom_roles)?;
+        let search_tools = self.resolve_request_search_tools(&req)?;
+        let db = self
+            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .await?;
+
+        let defaults = AutonomousGoalConfig::default();
+        let verify_citations = req
+            .verify_citations
+            .unwrap_or(self.config.research.verify_citations);
+        let ledger_enabled = req
+            .enable_ledger
+            .unwrap_or(self.config.research.ledger_enabled);
+        let audit_provider = non_empty_trimmed(req.audit_provider.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_provider.as_deref()));
+        let audit_model = non_empty_trimmed(req.audit_model.as_deref())
+            .or_else(|| non_empty_trimmed(self.config.research.audit_model.as_deref()));
+        let timeout_secs = req
+            .timeout_secs
+            .or(self.config.research.default_timeout_secs)
+            .filter(|&s| s > 0);
+
+        let update_cfg = TopicUpdateConfig {
+            topics: topics.clone(),
+            run_all_enabled,
+            topics_table: Some(topics_table.clone()),
+            target_end_date: non_empty_trimmed(req.target_end_date.as_deref()),
+            fallback_start_date: non_empty_trimmed(req.fallback_start_date.as_deref()),
+            overlap_days: req.overlap_days.unwrap_or(0),
+            force_rerun: req.force_rerun.unwrap_or(false),
+            interval_override: non_empty_trimmed(req.interval.as_deref()),
+            max_rounds: req
+                .max_rounds
+                .unwrap_or(self.config.research.autonomous_max_rounds),
+            max_spawns_per_round: req
+                .max_spawns_per_round
+                .unwrap_or(self.config.research.autonomous_max_spawns_per_round),
+            max_total_spawns: req
+                .max_total_spawns
+                .unwrap_or(self.config.research.autonomous_max_total_spawns),
+            max_parallel: req
+                .max_parallel
+                .unwrap_or(self.config.research.autonomous_max_parallel),
+            slices_per_round: req
+                .slices_per_round
+                .unwrap_or(self.config.research.autonomous_slices_per_round),
+            max_zero_yield_rounds: req
+                .max_zero_yield_rounds
+                .unwrap_or(defaults.max_zero_yield_rounds),
+            min_credibility_score: req.min_credibility_score,
+            require_verification: req.require_verification,
+            enable_enrichment: req.enable_enrichment,
+            fresh_eyes_judge: req.fresh_eyes_judge.unwrap_or(defaults.fresh_eyes_judge),
+            audit_provider,
+            audit_model,
+            ledger_enabled,
+            verify_citations,
+            timeout_secs,
+            preload_skills: clean_string_list(req.skills),
+            custom_roles,
+        };
+
+        tracing::info!(
+            provider = %resolved_provider,
+            model = %effective_model,
+            topics_table = %topics_table,
+            topics = ?topics,
+            run_all_enabled,
+            target_end_date = ?update_cfg.target_end_date,
+            overlap_days = update_cfg.overlap_days,
+            force_rerun = update_cfg.force_rerun,
+            "RunResearchTopicUpdate starting incremental update job"
+        );
+
+        let options = AgentRunOptions {
+            provider: req.provider,
+            model: req.model,
+            temperature: req.temperature,
+            preamble: req.preamble,
+            enable_grounding: req.enable_grounding.unwrap_or(true),
+            thinking_level: req.thinking_level,
+            base_url: req.base_url,
+            attachments: Vec::new(),
+            search_tools,
+            mcp_tools: ResolvedMcpTools::empty(),
+            fallback_models: req.fallback_models,
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+            evidence_ledger: None,
+            verify_citations,
+        };
+
+        let guard_label = if !topics.is_empty() {
+            topics.join(",")
+        } else {
+            format!("{topics_table}:all_enabled")
+        };
+        let mut disconnect_guard =
+            CallerDisconnectGuard::new("RunResearchTopicUpdate", guard_label);
+        let config = Arc::clone(&self.config);
+        let handle = tokio::spawn(async move {
+            let engine = AutonomousResearchEngine::new(config, Arc::new(db));
+            engine
+                .run_topic_update(&update_cfg, &options)
+                .await
+                .map_err(|e| map_agent_error(e, "RunResearchTopicUpdate failed"))
+                .map(|report| Response::new(map_topic_update_report(report)))
+        });
+
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!(
+                "RunResearchTopicUpdate background task failed: {e}"
+            ))
+        })?;
+        disconnect_guard.mark_completed();
+        result
+    }
 }
 
 fn map_agent_error(err: AgentError, context: &str) -> Status {
@@ -2540,50 +2866,34 @@ impl TablePopulatorServiceImpl {
         req: AutonomousResearchRequest,
         rpc_name: &'static str,
     ) -> Result<PreparedAutonomousRun, Status> {
+        let topic = non_empty_trimmed(req.topic.as_deref());
+        let topics_table = resolve_topics_table(req.topics_table.as_deref())?;
         let result_table = req.result_table.trim().to_string();
-        if result_table.is_empty() {
-            return Err(Status::invalid_argument("result_table must not be empty"));
+        if result_table.is_empty() && topic.is_none() {
+            return Err(Status::invalid_argument(
+                "result_table must not be empty unless topic is provided",
+            ));
         }
         let goal = req.goal.trim().to_string();
         let resume_goal_id = non_empty_trimmed(req.resume_goal_id.as_deref());
-        if goal.is_empty() && resume_goal_id.is_none() && req.file_names.is_empty() {
+        if goal.is_empty()
+            && topic.is_none()
+            && resume_goal_id.is_none()
+            && req.file_names.is_empty()
+        {
             return Err(Status::invalid_argument(
-                "goal must not be empty unless resume_goal_id or file_names are provided",
+                "goal must not be empty unless topic, resume_goal_id, or file_names are provided",
             ));
         }
 
-        if req.max_rounds == Some(0) {
-            return Err(Status::invalid_argument(
-                "max_rounds must be greater than 0",
-            ));
-        }
-        if req.max_spawns_per_round == Some(0) {
-            return Err(Status::invalid_argument(
-                "max_spawns_per_round must be greater than 0",
-            ));
-        }
-        if req.max_total_spawns == Some(0) {
-            return Err(Status::invalid_argument(
-                "max_total_spawns must be greater than 0",
-            ));
-        }
-        if req.max_parallel == Some(0) {
-            return Err(Status::invalid_argument(
-                "max_parallel must be greater than 0",
-            ));
-        }
-        if req.slices_per_round == Some(0) {
-            return Err(Status::invalid_argument(
-                "slices_per_round must be greater than 0",
-            ));
-        }
-        if let Some(score) = req.min_credibility_score
-            && (!score.is_finite() || !(0.0..=1.0).contains(&score))
-        {
-            return Err(Status::invalid_argument(
-                "min_credibility_score must be a finite number between 0.0 and 1.0",
-            ));
-        }
+        validate_autonomous_limits(
+            req.max_rounds,
+            req.max_spawns_per_round,
+            req.max_total_spawns,
+            req.max_parallel,
+            req.slices_per_round,
+        )?;
+        validate_min_credibility_score(req.min_credibility_score)?;
 
         let (resolved_provider, effective_model) =
             resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
@@ -2622,6 +2932,8 @@ impl TablePopulatorServiceImpl {
 
         let base_goal = if !goal.is_empty() {
             goal
+        } else if topic.is_some() {
+            String::new()
         } else if let Some(ref rid) = resume_goal_id {
             format!("Resume autonomous research goal '{rid}'")
         } else {
@@ -2630,9 +2942,13 @@ impl TablePopulatorServiceImpl {
         };
         let target_database = non_empty_trimmed(req.target_database.as_deref());
         let effective_goal = if let Some(ref db_name) = target_database {
-            format!(
-                "{base_goal}\n\nTARGET SURREALDB DATABASE: '{db_name}'. Use or create this database via the MCP tools (NEVER target 'main')."
-            )
+            if base_goal.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{base_goal}\n\nTARGET SURREALDB DATABASE: '{db_name}'. Use or create this database via the MCP tools (NEVER target 'main')."
+                )
+            }
         } else {
             base_goal
         };
@@ -2654,12 +2970,20 @@ impl TablePopulatorServiceImpl {
         let enable_grounding = req.enable_grounding.unwrap_or(attachments.is_empty());
 
         let defaults = AutonomousGoalConfig::default();
+        let save_topic = req.save_topic.unwrap_or(topic.is_some());
+        let topic_enabled = req.topic_enabled.unwrap_or(true);
         let goal_cfg = AutonomousGoalConfig {
             goal: effective_goal,
             result_table: result_table.clone(),
             candidates_table: non_empty_trimmed(req.candidates_table.as_deref()),
             state_table: non_empty_trimmed(req.state_table.as_deref()),
-            topic: non_empty_trimmed(req.topic.as_deref()),
+            topic,
+            topics_table: Some(topics_table),
+            save_topic,
+            topic_enabled,
+            description: non_empty_trimmed(req.description.as_deref()),
+            discovery_guidance: non_empty_trimmed(req.discovery_guidance.as_deref()),
+            recommended_result_fields: clean_string_list(req.recommended_result_fields),
             result_table_ddl: non_empty_trimmed(req.result_table_ddl.as_deref()),
             candidates_table_ddl: non_empty_trimmed(req.candidates_table_ddl.as_deref()),
             state_table_ddl: non_empty_trimmed(req.state_table_ddl.as_deref()),
@@ -2709,14 +3033,8 @@ impl TablePopulatorServiceImpl {
             ledger_enabled,
             verify_citations,
             timeout_secs,
-            preload_skills: req
-                .skills
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            preload_skills: clean_string_list(req.skills),
             custom_roles,
-            ..defaults
         };
 
         tracing::info!(
@@ -2763,6 +3081,149 @@ impl TablePopulatorServiceImpl {
             options,
             mcp_tools_cleanup,
         })
+    }
+}
+
+fn resolve_topics_table(raw: Option<&str>) -> Result<String, Status> {
+    let table = non_empty_trimmed(raw).unwrap_or_else(|| DEFAULT_TOPICS_TABLE.to_string());
+    format_surreal_ident(&table).map_err(Status::invalid_argument)?;
+    Ok(table)
+}
+
+fn clean_string_list(items: Vec<String>) -> Vec<String> {
+    items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn validate_autonomous_limits(
+    max_rounds: Option<u32>,
+    max_spawns_per_round: Option<u32>,
+    max_total_spawns: Option<u32>,
+    max_parallel: Option<u32>,
+    slices_per_round: Option<u32>,
+) -> Result<(), Status> {
+    if max_rounds == Some(0) {
+        return Err(Status::invalid_argument(
+            "max_rounds must be greater than 0",
+        ));
+    }
+    if max_spawns_per_round == Some(0) {
+        return Err(Status::invalid_argument(
+            "max_spawns_per_round must be greater than 0",
+        ));
+    }
+    if max_total_spawns == Some(0) {
+        return Err(Status::invalid_argument(
+            "max_total_spawns must be greater than 0",
+        ));
+    }
+    if max_parallel == Some(0) {
+        return Err(Status::invalid_argument(
+            "max_parallel must be greater than 0",
+        ));
+    }
+    if slices_per_round == Some(0) {
+        return Err(Status::invalid_argument(
+            "slices_per_round must be greater than 0",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_min_credibility_score(score: Option<f64>) -> Result<(), Status> {
+    if let Some(s) = score
+        && (!s.is_finite() || !(0.0..=1.0).contains(&s))
+    {
+        return Err(Status::invalid_argument(
+            "min_credibility_score must be a finite number between 0.0 and 1.0",
+        ));
+    }
+    Ok(())
+}
+
+fn map_research_topic_msg(rec: ResearchTopicRecord) -> ResearchTopicMessage {
+    ResearchTopicMessage {
+        topic: rec.topic,
+        goal: rec.goal,
+        description: rec.description,
+        result_table: rec.result_table,
+        candidates_table: rec.candidates_table,
+        state_table: rec.state_table,
+        result_table_ddl: rec.result_table_ddl,
+        candidates_table_ddl: rec.candidates_table_ddl,
+        state_table_ddl: rec.state_table_ddl,
+        omit_fields: rec.omit_fields,
+        discovery_guidance: rec.discovery_guidance,
+        evaluation_criteria: rec.evaluation_criteria,
+        enrichment_objectives: rec.enrichment_objectives,
+        recommended_result_fields: rec.recommended_result_fields,
+        region: rec.region,
+        default_interval: rec.default_interval,
+        min_credibility_score: rec.min_credibility_score,
+        require_verification: rec.require_verification,
+        enable_enrichment: rec.enable_enrichment,
+        auto_define_verification_fields: rec.auto_define_verification_fields,
+        enabled: rec.enabled,
+        initial_start_date: rec.initial_start_date,
+        last_covered_date: rec.last_covered_date,
+        last_run_at: rec.last_run_at,
+        last_goal_id: rec.last_goal_id,
+        last_run_status: rec.last_run_status,
+        total_runs: rec.total_runs,
+        total_promoted_records: rec.total_promoted_records,
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+    }
+}
+
+fn map_topic_update_report(report: TopicUpdateReport) -> RunResearchTopicUpdateResponse {
+    let success = report.topics_failed == 0;
+    let message = format!(
+        "Topic update through {} on '{}': processed={}, updated={}, skipped={}, failed={}, total_promoted={}",
+        report.target_end_date,
+        report.topics_table,
+        report.topics_processed,
+        report.topics_updated,
+        report.topics_skipped,
+        report.topics_failed,
+        report.total_promoted
+    );
+    let results = report
+        .results
+        .into_iter()
+        .map(|r| TopicUpdateEntryMsg {
+            topic: r.topic,
+            result_table: r.result_table,
+            window_start_date: r.window_start_date,
+            window_end_date: r.window_end_date,
+            previous_covered_date: r.previous_covered_date,
+            new_covered_date: r.new_covered_date,
+            skipped: r.skipped,
+            success: r.success,
+            goal_id: r.goal_id,
+            status: r.status,
+            records_promoted: r.records_promoted,
+            records_rejected: r.records_rejected,
+            duration_ms: r.duration_ms,
+            message: r.message,
+        })
+        .collect();
+
+    RunResearchTopicUpdateResponse {
+        success,
+        topics_table: report.topics_table,
+        target_end_date: report.target_end_date,
+        topics_processed: report.topics_processed,
+        topics_updated: report.topics_updated,
+        topics_skipped: report.topics_skipped,
+        topics_failed: report.topics_failed,
+        total_promoted: report.total_promoted,
+        results,
+        total_duration_ms: report.total_duration_ms,
+        message,
     }
 }
 

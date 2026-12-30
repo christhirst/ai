@@ -5400,10 +5400,510 @@ fn test_file_descriptor_set_contains_autonomous_symbols() {
         "AutonomousResearchRequest",
         "AutonomousProgressEvent",
         "VerifyResearchEntriesResponse",
+        "UpsertResearchTopic",
+        "ListResearchTopics",
+        "GetResearchTopic",
+        "DeleteResearchTopic",
+        "RunResearchTopicUpdate",
+        "ResearchTopicMessage",
+        "RunResearchTopicUpdateRequest",
+        "RunResearchTopicUpdateResponse",
     ] {
         assert!(
             contains(symbol),
             "FILE_DESCRIPTOR_SET missing symbol '{symbol}'"
         );
     }
+}
+
+#[tokio::test]
+async fn test_research_topic_registry_crud_roundtrip() {
+    use ai::grpc::{
+        DeleteResearchTopicRequest, GetResearchTopicRequest, ListResearchTopicsRequest,
+        UpsertResearchTopicRequest,
+    };
+
+    let (llm_addr, shutdown_tx, llm_handle) = spawn_mock_autonomous_llm_server(vec![]).await;
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("topic_crud_ns", "topic_crud_db", llm_addr).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    // Upsert enabled topic
+    let up_enabled = client
+        .upsert_research_topic(UpsertResearchTopicRequest {
+            topic: "Energy Grants".to_string(),
+            goal: "Track federal energy subsidies".to_string(),
+            result_table: "energy_grants".to_string(),
+            description: Some("Federal renewable & grid subsidy grants".to_string()),
+            discovery_guidance: Some("Search official subsidy registries".to_string()),
+            evaluation_criteria: vec!["Primary official grant notice".to_string()],
+            enrichment_objectives: vec!["Exact EUR amount".to_string()],
+            recommended_result_fields: vec!["title".to_string(), "amount_eur".to_string()],
+            region: Some("Germany".to_string()),
+            default_interval: Some("monthly".to_string()),
+            min_credibility_score: Some(0.75),
+            require_verification: Some(true),
+            enable_enrichment: Some(true),
+            auto_define_verification_fields: Some(true),
+            enabled: Some(true),
+            initial_start_date: Some("2025-01-01".to_string()),
+            last_covered_date: Some("2025-01-31".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("Upsert enabled topic failed")
+        .into_inner();
+    assert!(up_enabled.success);
+    let saved = up_enabled.topic.expect("expected topic payload");
+    assert_eq!(saved.topic, "energy_grants");
+    assert_eq!(saved.candidates_table, "energy_grants_candidates");
+    assert_eq!(saved.state_table, "energy_grants_goal_state");
+    assert!(saved.enabled);
+    assert_eq!(saved.last_covered_date.as_deref(), Some("2025-01-31"));
+
+    // Upsert disabled topic
+    let up_disabled = client
+        .upsert_research_topic(UpsertResearchTopicRequest {
+            topic: "archived_topic".to_string(),
+            goal: "Paused topic".to_string(),
+            result_table: "archived_results".to_string(),
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("Upsert disabled topic failed")
+        .into_inner();
+    assert!(up_disabled.success);
+    assert!(!up_disabled.topic.unwrap().enabled);
+
+    // Get existing & missing
+    let got = client
+        .get_research_topic(GetResearchTopicRequest {
+            topic: "energy_grants".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("GetResearchTopic failed")
+        .into_inner();
+    assert!(got.found);
+    let got_topic = got.topic.expect("expected topic");
+    assert_eq!(
+        got_topic.discovery_guidance.as_deref(),
+        Some("Search official subsidy registries")
+    );
+    assert_eq!(
+        got_topic.recommended_result_fields,
+        vec!["title", "amount_eur"]
+    );
+
+    let missing = client
+        .get_research_topic(GetResearchTopicRequest {
+            topic: "does_not_exist".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("GetResearchTopic missing failed")
+        .into_inner();
+    assert!(!missing.found);
+    assert!(missing.topic.is_none());
+
+    // List all vs enabled_only
+    let all = client
+        .list_research_topics(ListResearchTopicsRequest {
+            enabled_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("ListResearchTopics all failed")
+        .into_inner();
+    assert_eq!(all.topics_table, "_autonomous_research_topics");
+    assert_eq!(all.topics.len(), 2);
+
+    let only_enabled = client
+        .list_research_topics(ListResearchTopicsRequest {
+            enabled_only: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("ListResearchTopics enabled_only failed")
+        .into_inner();
+    assert_eq!(only_enabled.topics.len(), 1);
+    assert_eq!(only_enabled.topics[0].topic, "energy_grants");
+
+    // Delete existing and verify deleted=false on second delete
+    let del1 = client
+        .delete_research_topic(DeleteResearchTopicRequest {
+            topic: "energy_grants".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("DeleteResearchTopic failed")
+        .into_inner();
+    assert!(del1.success);
+    assert!(del1.deleted);
+
+    let del2 = client
+        .delete_research_topic(DeleteResearchTopicRequest {
+            topic: "energy_grants".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("Second DeleteResearchTopic failed")
+        .into_inner();
+    assert!(del2.success);
+    assert!(!del2.deleted);
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_research_topic_and_update_validation_errors() {
+    use ai::grpc::{RunResearchTopicUpdateRequest, UpsertResearchTopicRequest};
+
+    let (llm_addr, shutdown_tx, llm_handle) = spawn_mock_autonomous_llm_server(vec![]).await;
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("topic_val_ns", "topic_val_db", llm_addr).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    // UpsertResearchTopic validation: empty topic, empty goal, empty result_table
+    for bad_req in [
+        UpsertResearchTopicRequest {
+            topic: "   ".to_string(),
+            goal: "g".to_string(),
+            result_table: "tbl".to_string(),
+            ..Default::default()
+        },
+        UpsertResearchTopicRequest {
+            topic: "valid_topic".to_string(),
+            goal: "   ".to_string(),
+            result_table: "tbl".to_string(),
+            ..Default::default()
+        },
+        UpsertResearchTopicRequest {
+            topic: "valid_topic".to_string(),
+            goal: "g".to_string(),
+            result_table: "   ".to_string(),
+            ..Default::default()
+        },
+    ] {
+        let err = client.upsert_research_topic(bad_req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    // RunResearchTopicUpdate validation: neither topics nor run_all_enabled
+    let err = client
+        .run_research_topic_update(RunResearchTopicUpdateRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // Invalid min_credibility_score
+    let err = client
+        .run_research_topic_update(RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            min_credibility_score: Some(1.2),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // Zero limits
+    for bad_update in [
+        RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            max_rounds: Some(0),
+            ..Default::default()
+        },
+        RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            max_spawns_per_round: Some(0),
+            ..Default::default()
+        },
+        RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            max_total_spawns: Some(0),
+            ..Default::default()
+        },
+        RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            max_parallel: Some(0),
+            ..Default::default()
+        },
+        RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            slices_per_round: Some(0),
+            ..Default::default()
+        },
+    ] {
+        let err = client
+            .run_research_topic_update(bad_update)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+async fn spawn_mock_incremental_llm_server(
+    result_sources: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let req = read_full_http_request(&mut stream).await;
+            let is_feb = req.contains("2025-02-01") || req.contains("2025-02-28");
+            let content = if req.contains("Decompose this autonomous research goal") {
+                if is_feb {
+                    json!([{
+                        "slice_id": "s_feb",
+                        "label": "Feb 2025",
+                        "query_focus": "Rail incidents Feb 2025",
+                        "start_date": "2025-02-01",
+                        "end_date": "2025-02-28",
+                        "region_or_scope": "Germany"
+                    }])
+                    .to_string()
+                } else {
+                    json!([{
+                        "slice_id": "s_jan",
+                        "label": "Jan 2025",
+                        "query_focus": "Rail incidents Jan 2025",
+                        "start_date": "2025-01-01",
+                        "end_date": "2025-01-31",
+                        "region_or_scope": "Germany"
+                    }])
+                    .to_string()
+                }
+            } else if req.contains("Discover all distinct real-world occurrences") {
+                let (title, date) = if is_feb {
+                    ("Hamburg Signal Outage Feb 2025", "2025-02-14")
+                } else {
+                    ("Munich Rail Disruption Jan 2025", "2025-01-12")
+                };
+                json!({
+                    "occurrences": [{
+                        "title": title,
+                        "summary": format!("Verified incident: {title}"),
+                        "occurrence_date": date,
+                        "location": "Germany",
+                        "entities": ["Deutsche Bahn"],
+                        "source_urls": result_sources
+                    }],
+                    "dead_ends": []
+                })
+                .to_string()
+            } else if req.contains("Evaluate the relevance and credibility") {
+                json!({
+                    "relevance": "high",
+                    "is_relevant": true,
+                    "credibility_score": 0.92,
+                    "verdict": "verified",
+                    "notes": "Matches scope and date window.",
+                    "follow_up_needed": false,
+                    "follow_up_questions": [],
+                    "sources": result_sources
+                })
+                .to_string()
+            } else if req.contains("Independently verify this record from table") {
+                json!({
+                    "verdict": "verified",
+                    "credibility_score": 0.94,
+                    "explanation": "Confirmed by official operator notice.",
+                    "sources": result_sources
+                })
+                .to_string()
+            } else if req.contains("expand_slices") {
+                json!({
+                    "verdict": "converged",
+                    "summary": "Window covered and verified.",
+                    "coverage_notes": ["Window completed"],
+                    "new_slices": []
+                })
+                .to_string()
+            } else {
+                json!({
+                    "verdict": "verified",
+                    "credibility_score": 0.9,
+                    "explanation": "Fallback verification.",
+                    "sources": result_sources
+                })
+                .to_string()
+            };
+
+            let body = mock_chat_completion_text("chatcmpl-inc", "mock-inc", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    (addr, shutdown_tx, handle)
+}
+
+#[tokio::test]
+async fn test_autonomous_save_topic_and_incremental_topic_update() {
+    use ai::grpc::{
+        AutonomousResearchRequest, GetResearchTopicRequest, RunResearchTopicUpdateRequest,
+    };
+
+    let (llm_addr, shutdown_tx, llm_handle) =
+        spawn_mock_incremental_llm_server(vec!["https://example.org/rail-notice".to_string()])
+            .await;
+    let (grpc_addr, app_db, server_handle) =
+        spawn_grpc_test_server("topic_inc_ns", "topic_inc_db", llm_addr).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let ddl = "DEFINE TABLE IF NOT EXISTS rail_disruptions SCHEMAFULL; \
+               DEFINE FIELD IF NOT EXISTS title ON TABLE rail_disruptions TYPE string; \
+               DEFINE FIELD IF NOT EXISTS summary ON TABLE rail_disruptions TYPE option<string>; \
+               DEFINE FIELD IF NOT EXISTS incident_date ON TABLE rail_disruptions TYPE option<string>;";
+
+    // Step 1: RunAutonomousResearch with request-provided topic definition & save_topic: true
+    let initial = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            goal: "Discover and verify major rail disruptions in Germany".to_string(),
+            result_table: "rail_disruptions".to_string(),
+            topic: Some("rail_disruptions".to_string()),
+            description: Some("German rail service disruptions".to_string()),
+            discovery_guidance: Some("Search official operator and police advisories".to_string()),
+            evaluation_criteria: vec!["Confirmed service outage".to_string()],
+            enrichment_objectives: vec!["Capture affected corridor".to_string()],
+            recommended_result_fields: vec!["title".to_string(), "incident_date".to_string()],
+            save_topic: Some(true),
+            result_table_ddl: Some(ddl.to_string()),
+            start_date: Some("2025-01-01".to_string()),
+            end_date: Some("2025-01-31".to_string()),
+            max_rounds: Some(2),
+            max_spawns_per_round: Some(10),
+            max_total_spawns: Some(20),
+            max_parallel: Some(2),
+            require_verification: Some(true),
+            enable_enrichment: Some(false),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("Initial RunAutonomousResearch failed")
+        .into_inner();
+    assert!(initial.success, "initial run failed: {}", initial.message);
+    assert_eq!(initial.total_promoted, 1);
+
+    // Confirm topic persisted in _autonomous_research_topics with last_covered_date == 2025-01-31
+    let saved = client
+        .get_research_topic(GetResearchTopicRequest {
+            topic: "rail_disruptions".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("GetResearchTopic failed")
+        .into_inner();
+    assert!(saved.found);
+    let saved_topic = saved.topic.expect("expected persisted topic");
+    assert_eq!(saved_topic.last_covered_date.as_deref(), Some("2025-01-31"));
+    assert_eq!(
+        saved_topic.discovery_guidance.as_deref(),
+        Some("Search official operator and police advisories")
+    );
+    assert_eq!(saved_topic.total_runs, 1);
+    assert_eq!(saved_topic.total_promoted_records, 1);
+
+    // Step 2: RunResearchTopicUpdate advancing to 2025-02-28
+    let update = client
+        .run_research_topic_update(RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            target_end_date: Some("2025-02-28".to_string()),
+            overlap_days: Some(0),
+            max_rounds: Some(2),
+            max_spawns_per_round: Some(10),
+            max_total_spawns: Some(20),
+            max_parallel: Some(2),
+            require_verification: Some(true),
+            enable_enrichment: Some(false),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("RunResearchTopicUpdate failed")
+        .into_inner();
+    assert!(update.success, "update failed: {}", update.message);
+    assert_eq!(update.topics_processed, 1);
+    assert_eq!(update.topics_updated, 1);
+    assert_eq!(update.topics_skipped, 0);
+    assert_eq!(update.topics_failed, 0);
+    assert_eq!(update.total_promoted, 1);
+    let entry = &update.results[0];
+    assert_eq!(entry.window_start_date.as_deref(), Some("2025-02-01"));
+    assert_eq!(entry.window_end_date.as_deref(), Some("2025-02-28"));
+    assert_eq!(entry.previous_covered_date.as_deref(), Some("2025-01-31"));
+    assert_eq!(entry.new_covered_date.as_deref(), Some("2025-02-28"));
+    assert!(!entry.skipped);
+    assert!(entry.success);
+
+    // Verify both entries exist in the result table
+    let rows = execute_surrealql(&*app_db, "SELECT * FROM rail_disruptions;")
+        .await
+        .unwrap();
+    let arr = rows.as_array().expect("Expected array of rows");
+    assert_eq!(arr.len(), 2);
+
+    // Step 3: Calling RunResearchTopicUpdate again with 2025-02-28 skips
+    let skipped = client
+        .run_research_topic_update(RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            target_end_date: Some("2025-02-28".to_string()),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("Second RunResearchTopicUpdate failed")
+        .into_inner();
+    assert!(skipped.success);
+    assert_eq!(skipped.topics_processed, 1);
+    assert_eq!(skipped.topics_updated, 0);
+    assert_eq!(skipped.topics_skipped, 1);
+    assert_eq!(skipped.topics_failed, 0);
+    assert!(skipped.results[0].skipped);
+    assert_eq!(skipped.results[0].status, "up_to_date");
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
 }
