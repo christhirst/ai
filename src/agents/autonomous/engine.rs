@@ -1,9 +1,10 @@
 use crate::agents::autonomous::topics::{
-    TopicProfile, build_autonomous_role_registry, resolve_topic_profile,
+    TopicProfile, build_autonomous_role_registry, resolve_topic_profile_from_inputs,
 };
 use crate::agents::autonomous::types::{
     AutonomousGoalConfig, AutonomousGoalReport, AutonomousProgressEvent, AutonomousRoundSummary,
-    VerifiedEntryReport, VerifyEntriesConfig, VerifyEntriesReport,
+    TopicUpdateConfig, TopicUpdateEntryReport, TopicUpdateReport, VerifiedEntryReport,
+    VerifyEntriesConfig, VerifyEntriesReport,
 };
 use crate::agents::error::AgentError;
 use crate::agents::evidence::EvidenceLedger;
@@ -14,17 +15,20 @@ use crate::agents::manager::{LlmRoleExecutor, RoleExecutor, RoleRegistry, RoleTa
 use crate::agents::runtime::{AgentRunOptions, parse_json_response};
 use crate::config::AppConfig;
 use crate::db::{
-    AppDb, CandidateOccurrence, CandidateStageStatus, GoalStateRecord, GoalStatus, ResearchDeadEnd,
-    ResearchRunEntry, VERIFICATION_FIELD_NAMES, VerificationEntry, WorkSlice, WorkSliceStatus,
-    cleanup_goal_temp_data, compute_candidate_dedup_key, default_candidates_table,
+    AppDb, CandidateOccurrence, CandidateStageStatus, DEFAULT_TOPICS_TABLE, GoalStateRecord,
+    GoalStatus, ResearchDeadEnd, ResearchRunEntry, ResearchTopicRecord, VERIFICATION_FIELD_NAMES,
+    VerificationEntry, WorkSlice, WorkSliceStatus, cleanup_goal_temp_data,
+    compute_candidate_dedup_key, compute_incremental_update_window, default_candidates_table,
     default_state_table, ensure_result_verification_fields, ensure_staging_tables,
-    execute_surrealql, extract_record_id_string, format_surreal_ident, get_skill,
-    get_table_schema_summary, list_candidates_for_goal, load_goal_state, promote_verified_record,
-    query_dead_ends, query_result_entries_for_verification, record_dead_end, record_research_run,
-    record_verification_on_result_entry, save_goal_state, set_table_comment, update_candidate,
-    upsert_candidates,
+    ensure_topics_table, execute_surrealql, extract_record_id_string, format_surreal_ident,
+    get_research_topic, get_skill, get_table_schema_summary, list_candidates_for_goal,
+    list_research_topics, load_goal_state, normalize_and_validate_topic_name,
+    promote_verified_record, query_dead_ends, query_result_entries_for_verification,
+    record_dead_end, record_research_run, record_verification_on_result_entry, save_goal_state,
+    set_table_comment, update_candidate, update_research_topic_run_watermark, upsert_candidates,
+    upsert_research_topic,
 };
-use crate::grpc::intervals::{generate_interval_steps, parse_interval};
+use crate::grpc::intervals::{generate_interval_steps, parse_flexible_date, parse_interval};
 use crate::grpc::service::{sanitize_and_map_records, should_execute_ddl};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -391,6 +395,87 @@ impl AutonomousResearchEngine {
     ) -> Result<AutonomousGoalReport, AgentError> {
         let started_at = Instant::now();
 
+        let topics_table = non_empty_trimmed(goal_cfg.topics_table.as_deref())
+            .unwrap_or_else(|| DEFAULT_TOPICS_TABLE.to_string());
+        format_surreal_ident(&topics_table).map_err(AgentError::Config)?;
+
+        let normalized_topic_slug = match non_empty_trimmed(goal_cfg.topic.as_deref()) {
+            Some(raw_topic) => {
+                Some(normalize_and_validate_topic_name(&raw_topic).map_err(AgentError::Config)?)
+            }
+            None => None,
+        };
+
+        let stored_topic = match normalized_topic_slug.as_deref() {
+            Some(slug) => get_research_topic(&self.db, &topics_table, slug)
+                .await
+                .map_err(db_err_to_agent)?,
+            None => None,
+        };
+
+        let mut merged_cfg = goal_cfg.clone();
+        if let Some(ref slug) = normalized_topic_slug {
+            merged_cfg.topic = Some(slug.clone());
+        }
+        if let Some(ref stored) = stored_topic {
+            if merged_cfg.goal.trim().is_empty() {
+                merged_cfg.goal = stored.goal.clone();
+            }
+            if merged_cfg.result_table.trim().is_empty() {
+                merged_cfg.result_table = stored.result_table.clone();
+            }
+            if non_empty_trimmed(merged_cfg.candidates_table.as_deref()).is_none()
+                && !stored.candidates_table.trim().is_empty()
+            {
+                merged_cfg.candidates_table = Some(stored.candidates_table.clone());
+            }
+            if non_empty_trimmed(merged_cfg.state_table.as_deref()).is_none()
+                && !stored.state_table.trim().is_empty()
+            {
+                merged_cfg.state_table = Some(stored.state_table.clone());
+            }
+            if non_empty_trimmed(merged_cfg.result_table_ddl.as_deref()).is_none() {
+                merged_cfg.result_table_ddl = stored.result_table_ddl.clone();
+            }
+            if non_empty_trimmed(merged_cfg.candidates_table_ddl.as_deref()).is_none() {
+                merged_cfg.candidates_table_ddl = stored.candidates_table_ddl.clone();
+            }
+            if non_empty_trimmed(merged_cfg.state_table_ddl.as_deref()).is_none() {
+                merged_cfg.state_table_ddl = stored.state_table_ddl.clone();
+            }
+            if merged_cfg.omit_fields.is_empty() && !stored.omit_fields.is_empty() {
+                merged_cfg.omit_fields = stored.omit_fields.clone();
+            }
+            if non_empty_trimmed(merged_cfg.region.as_deref()).is_none() {
+                merged_cfg.region = stored.region.clone();
+            }
+            if non_empty_trimmed(merged_cfg.interval.as_deref()).is_none() {
+                merged_cfg.interval = stored.default_interval.clone();
+            }
+            if non_empty_trimmed(merged_cfg.description.as_deref()).is_none()
+                && !stored.description.trim().is_empty()
+            {
+                merged_cfg.description = Some(stored.description.clone());
+            }
+            if non_empty_trimmed(merged_cfg.discovery_guidance.as_deref()).is_none() {
+                merged_cfg.discovery_guidance = stored.discovery_guidance.clone();
+            }
+            if merged_cfg.evaluation_criteria.is_empty() && !stored.evaluation_criteria.is_empty() {
+                merged_cfg.evaluation_criteria = stored.evaluation_criteria.clone();
+            }
+            if merged_cfg.enrichment_objectives.is_empty()
+                && !stored.enrichment_objectives.is_empty()
+            {
+                merged_cfg.enrichment_objectives = stored.enrichment_objectives.clone();
+            }
+            if merged_cfg.recommended_result_fields.is_empty()
+                && !stored.recommended_result_fields.is_empty()
+            {
+                merged_cfg.recommended_result_fields = stored.recommended_result_fields.clone();
+            }
+        }
+        let goal_cfg = &merged_cfg;
+
         let goal = goal_cfg.goal.trim().to_string();
         if goal.is_empty() {
             return Err(AgentError::Config("goal must not be empty".into()));
@@ -408,7 +493,60 @@ impl AutonomousResearchEngine {
         format_surreal_ident(&candidates_table).map_err(AgentError::Config)?;
         format_surreal_ident(&state_table).map_err(AgentError::Config)?;
 
-        let topic = resolve_topic_profile(goal_cfg.topic.as_deref(), &goal);
+        let topic = resolve_topic_profile_from_inputs(
+            normalized_topic_slug.as_deref(),
+            stored_topic.as_ref(),
+            goal_cfg.description.as_deref(),
+            goal_cfg.discovery_guidance.as_deref(),
+            &goal_cfg.evaluation_criteria,
+            &goal_cfg.enrichment_objectives,
+            &goal_cfg.recommended_result_fields,
+        );
+
+        if goal_cfg.save_topic
+            && let Some(ref topic_slug) = normalized_topic_slug
+        {
+            ensure_topics_table(&self.db, &topics_table)
+                .await
+                .map_err(db_err_to_agent)?;
+            let now = now_rfc3339();
+            let topic_rec = ResearchTopicRecord {
+                topic: topic_slug.clone(),
+                goal: goal.clone(),
+                description: topic.description.clone(),
+                result_table: result_table.clone(),
+                candidates_table: candidates_table.clone(),
+                state_table: state_table.clone(),
+                result_table_ddl: non_empty_trimmed(goal_cfg.result_table_ddl.as_deref()),
+                candidates_table_ddl: non_empty_trimmed(goal_cfg.candidates_table_ddl.as_deref()),
+                state_table_ddl: non_empty_trimmed(goal_cfg.state_table_ddl.as_deref()),
+                omit_fields: goal_cfg.omit_fields.clone(),
+                discovery_guidance: Some(topic.discovery_guidance.clone()),
+                evaluation_criteria: topic.evaluation_criteria.clone(),
+                enrichment_objectives: topic.enrichment_objectives.clone(),
+                recommended_result_fields: topic.recommended_result_fields.clone(),
+                region: non_empty_trimmed(goal_cfg.region.as_deref()),
+                default_interval: non_empty_trimmed(goal_cfg.interval.as_deref()),
+                min_credibility_score: Some(goal_cfg.min_credibility_score),
+                require_verification: Some(goal_cfg.require_verification),
+                enable_enrichment: Some(goal_cfg.enable_enrichment),
+                auto_define_verification_fields: Some(goal_cfg.auto_define_verification_fields),
+                enabled: goal_cfg.topic_enabled,
+                initial_start_date: non_empty_trimmed(goal_cfg.start_date.as_deref()),
+                last_covered_date: None,
+                last_run_at: None,
+                last_goal_id: None,
+                last_run_status: None,
+                total_runs: 0,
+                total_promoted_records: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            upsert_research_topic(&self.db, &topics_table, &topic_rec)
+                .await
+                .map_err(db_err_to_agent)?;
+        }
+
         let registry = build_autonomous_role_registry(
             &goal_cfg.custom_roles,
             goal_cfg.audit_provider.as_deref(),
@@ -773,6 +911,39 @@ impl AutonomousResearchEngine {
             .map_err(db_err_to_agent)?;
         *active_state.lock().await = Some((state_table.clone(), state.clone()));
 
+        if (stored_topic.is_some() || goal_cfg.save_topic)
+            && let Some(ref topic_slug) = normalized_topic_slug
+        {
+            let covered_end_date = if state.status == GoalStatus::Converged {
+                match non_empty_trimmed(goal_cfg.end_date.as_deref()) {
+                    Some(raw_end) => parse_flexible_date(&raw_end, true)
+                        .ok()
+                        .map(|d| d.format("%Y-%m-%d").to_string()),
+                    None => Some(chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string()),
+                }
+            } else {
+                None
+            };
+            if let Err(err) = update_research_topic_run_watermark(
+                &self.db,
+                &topics_table,
+                topic_slug,
+                &state.goal_id,
+                state.status.as_str(),
+                covered_end_date.as_deref(),
+                state.promoted_count,
+            )
+            .await
+            {
+                tracing::warn!(
+                    topic = %topic_slug,
+                    goal_id = %state.goal_id,
+                    error = %err,
+                    "Failed to update research topic run watermark"
+                );
+            }
+        }
+
         if goal_cfg.cleanup_temp_tables && state.status == GoalStatus::Converged {
             cleanup_goal_temp_data(&self.db, &candidates_table, &state_table, &state.goal_id)
                 .await
@@ -926,10 +1097,27 @@ impl AutonomousResearchEngine {
             .ok_or_else(|| AgentError::RoleNotFound("record_verifier".into()))?;
 
         let shared_tracker = options.exhausted_models.clone().unwrap_or_default();
-        let topic = verify_cfg
-            .topic
-            .as_deref()
-            .map(|t| resolve_topic_profile(Some(t), ""));
+        let topic = match non_empty_trimmed(verify_cfg.topic.as_deref()) {
+            Some(raw_topic) => {
+                let stored = match normalize_and_validate_topic_name(&raw_topic) {
+                    Ok(slug) => get_research_topic(&self.db, DEFAULT_TOPICS_TABLE, &slug)
+                        .await
+                        .ok()
+                        .flatten(),
+                    Err(_) => None,
+                };
+                Some(resolve_topic_profile_from_inputs(
+                    Some(&raw_topic),
+                    stored.as_ref(),
+                    None,
+                    None,
+                    &verify_cfg.verification_criteria,
+                    &[],
+                    &[],
+                ))
+            }
+            None => None,
+        };
         let semaphore = Arc::new(Semaphore::new(verify_cfg.max_parallel.max(1) as usize));
         let total = records.len();
 
@@ -944,7 +1132,14 @@ impl AutonomousResearchEngine {
             let allow_enrichment = verify_cfg.allow_record_enrichment;
             let verify_citations = verify_cfg.verify_citations && options.verify_citations;
             let goal_context = verify_cfg.goal_context.clone();
-            let criteria = verify_cfg.verification_criteria.clone();
+            let criteria = if !verify_cfg.verification_criteria.is_empty() {
+                verify_cfg.verification_criteria.clone()
+            } else {
+                topic
+                    .as_ref()
+                    .map(|t| t.evaluation_criteria.clone())
+                    .unwrap_or_default()
+            };
             let topic_desc = topic
                 .as_ref()
                 .map(|t| t.canonical_name.clone())
@@ -1177,6 +1372,238 @@ impl AutonomousResearchEngine {
             unverifiable_count,
             failed_count,
             entries,
+            total_duration_ms: started_at.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Runs incremental updates for one or more DB-backed research topics in sequence.
+    pub async fn run_topic_update(
+        &self,
+        update_cfg: &TopicUpdateConfig,
+        options: &AgentRunOptions,
+    ) -> Result<TopicUpdateReport, AgentError> {
+        let started_at = Instant::now();
+        let topics_table = non_empty_trimmed(update_cfg.topics_table.as_deref())
+            .unwrap_or_else(|| DEFAULT_TOPICS_TABLE.to_string());
+        format_surreal_ident(&topics_table).map_err(AgentError::Config)?;
+
+        let target_end_date = match non_empty_trimmed(update_cfg.target_end_date.as_deref()) {
+            Some(raw_end) => parse_flexible_date(&raw_end, true)
+                .map_err(AgentError::Config)?
+                .format("%Y-%m-%d")
+                .to_string(),
+            None => chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string(),
+        };
+
+        let target_topics: Vec<ResearchTopicRecord> = if !update_cfg.topics.is_empty() {
+            let mut found = Vec::with_capacity(update_cfg.topics.len());
+            for raw_name in &update_cfg.topics {
+                let slug = normalize_and_validate_topic_name(raw_name).map_err(AgentError::Config)?;
+                let rec = get_research_topic(&self.db, &topics_table, &slug)
+                    .await
+                    .map_err(db_err_to_agent)?
+                    .ok_or_else(|| {
+                        AgentError::Config(format!(
+                            "Research topic '{slug}' not found in '{topics_table}'"
+                        ))
+                    })?;
+                found.push(rec);
+            }
+            found
+        } else if update_cfg.run_all_enabled {
+            list_research_topics(&self.db, &topics_table, true)
+                .await
+                .map_err(db_err_to_agent)?
+        } else {
+            return Err(AgentError::Config(
+                "Provide at least one topic or set run_all_enabled = true".into(),
+            ));
+        };
+
+        let defaults = AutonomousGoalConfig::default();
+        let mut results = Vec::with_capacity(target_topics.len());
+        let mut topics_updated = 0u32;
+        let mut topics_skipped = 0u32;
+        let mut topics_failed = 0u32;
+        let mut total_promoted = 0u64;
+
+        for rec in target_topics {
+            let entry_started = Instant::now();
+            let previous_covered_date = rec.last_covered_date.clone();
+
+            let window = match compute_incremental_update_window(
+                &rec,
+                &target_end_date,
+                update_cfg.fallback_start_date.as_deref(),
+                update_cfg.overlap_days,
+                update_cfg.force_rerun,
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    topics_failed += 1;
+                    results.push(TopicUpdateEntryReport {
+                        topic: rec.topic,
+                        result_table: rec.result_table,
+                        window_start_date: None,
+                        window_end_date: None,
+                        previous_covered_date: previous_covered_date.clone(),
+                        new_covered_date: previous_covered_date,
+                        skipped: false,
+                        success: false,
+                        goal_id: None,
+                        status: "failed".to_string(),
+                        records_promoted: 0,
+                        records_rejected: 0,
+                        duration_ms: entry_started.elapsed().as_millis() as u64,
+                        message: err,
+                    });
+                    continue;
+                }
+            };
+
+            let Some((win_start, win_end)) = window else {
+                topics_skipped += 1;
+                results.push(TopicUpdateEntryReport {
+                    topic: rec.topic,
+                    result_table: rec.result_table,
+                    window_start_date: None,
+                    window_end_date: None,
+                    previous_covered_date: previous_covered_date.clone(),
+                    new_covered_date: previous_covered_date,
+                    skipped: true,
+                    success: true,
+                    goal_id: None,
+                    status: "up_to_date".to_string(),
+                    records_promoted: 0,
+                    records_rejected: 0,
+                    duration_ms: entry_started.elapsed().as_millis() as u64,
+                    message: format!("Topic already covered through {target_end_date}"),
+                });
+                continue;
+            };
+
+            let incremental_goal = format!(
+                "{}\n\nINCREMENTAL UPDATE WINDOW: Cover occurrences and updates from {win_start} through {win_end} (inclusive). Avoid duplicating records already stored in '{}'.",
+                rec.goal.trim(),
+                rec.result_table,
+            );
+            let goal_cfg = AutonomousGoalConfig {
+                goal: incremental_goal,
+                result_table: rec.result_table.clone(),
+                candidates_table: Some(rec.candidates_table.clone()),
+                state_table: Some(rec.state_table.clone()),
+                topic: Some(rec.topic.clone()),
+                topics_table: Some(topics_table.clone()),
+                save_topic: false,
+                topic_enabled: rec.enabled,
+                description: non_empty_trimmed(Some(rec.description.as_str())),
+                discovery_guidance: rec.discovery_guidance.clone(),
+                recommended_result_fields: rec.recommended_result_fields.clone(),
+                result_table_ddl: rec.result_table_ddl.clone(),
+                candidates_table_ddl: rec.candidates_table_ddl.clone(),
+                state_table_ddl: rec.state_table_ddl.clone(),
+                omit_fields: rec.omit_fields.clone(),
+                auto_define_verification_fields: rec
+                    .auto_define_verification_fields
+                    .unwrap_or(defaults.auto_define_verification_fields),
+                cleanup_temp_tables: false,
+                resume_goal_id: None,
+                start_date: Some(win_start.clone()),
+                end_date: Some(win_end.clone()),
+                interval: non_empty_trimmed(update_cfg.interval_override.as_deref())
+                    .or_else(|| rec.default_interval.clone()),
+                region: rec.region.clone(),
+                evaluation_criteria: rec.evaluation_criteria.clone(),
+                enrichment_objectives: rec.enrichment_objectives.clone(),
+                max_rounds: update_cfg.max_rounds,
+                max_spawns_per_round: update_cfg.max_spawns_per_round,
+                max_total_spawns: update_cfg.max_total_spawns,
+                max_parallel: update_cfg.max_parallel,
+                slices_per_round: update_cfg.slices_per_round,
+                max_zero_yield_rounds: update_cfg.max_zero_yield_rounds,
+                min_records_target: None,
+                min_credibility_score: update_cfg
+                    .min_credibility_score
+                    .or(rec.min_credibility_score)
+                    .unwrap_or(defaults.min_credibility_score),
+                require_verification: update_cfg
+                    .require_verification
+                    .or(rec.require_verification)
+                    .unwrap_or(defaults.require_verification),
+                enable_enrichment: update_cfg
+                    .enable_enrichment
+                    .or(rec.enable_enrichment)
+                    .unwrap_or(defaults.enable_enrichment),
+                fresh_eyes_judge: update_cfg.fresh_eyes_judge,
+                audit_provider: update_cfg.audit_provider.clone(),
+                audit_model: update_cfg.audit_model.clone(),
+                ledger_enabled: update_cfg.ledger_enabled,
+                verify_citations: update_cfg.verify_citations,
+                timeout_secs: update_cfg.timeout_secs,
+                preload_skills: update_cfg.preload_skills.clone(),
+                custom_roles: update_cfg.custom_roles.clone(),
+            };
+
+            match self.run(&goal_cfg, options, None).await {
+                Ok(report) => {
+                    let refreshed = get_research_topic(&self.db, &topics_table, &rec.topic)
+                        .await
+                        .ok()
+                        .flatten();
+                    let new_covered_date = refreshed
+                        .and_then(|r| r.last_covered_date)
+                        .or_else(|| previous_covered_date.clone());
+                    topics_updated += 1;
+                    total_promoted = total_promoted.saturating_add(report.total_promoted);
+                    results.push(TopicUpdateEntryReport {
+                        topic: rec.topic,
+                        result_table: rec.result_table,
+                        window_start_date: Some(win_start),
+                        window_end_date: Some(win_end),
+                        previous_covered_date,
+                        new_covered_date,
+                        skipped: false,
+                        success: true,
+                        goal_id: Some(report.goal_id),
+                        status: report.status,
+                        records_promoted: report.total_promoted,
+                        records_rejected: report.total_rejected,
+                        duration_ms: entry_started.elapsed().as_millis() as u64,
+                        message: report.stop_reason,
+                    });
+                }
+                Err(err) => {
+                    topics_failed += 1;
+                    results.push(TopicUpdateEntryReport {
+                        topic: rec.topic,
+                        result_table: rec.result_table,
+                        window_start_date: Some(win_start),
+                        window_end_date: Some(win_end),
+                        previous_covered_date: previous_covered_date.clone(),
+                        new_covered_date: previous_covered_date,
+                        skipped: false,
+                        success: false,
+                        goal_id: None,
+                        status: "failed".to_string(),
+                        records_promoted: 0,
+                        records_rejected: 0,
+                        duration_ms: entry_started.elapsed().as_millis() as u64,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        let topics_processed = results.len() as u32;
+        Ok(TopicUpdateReport {
+            topics_table,
+            target_end_date,
+            topics_processed,
+            topics_updated,
+            topics_skipped,
+            topics_failed,
+            total_promoted,
+            results,
             total_duration_ms: started_at.elapsed().as_millis() as u64,
         })
     }
@@ -2731,8 +3158,10 @@ fn parse_work_slice_array(
                 .unwrap_or_else(|| format!("{} [{label}]", goal_cfg.goal.trim()));
         let slice_id = extract_first_string(obj, &["slice_id", "id"])
             .unwrap_or_else(|| format!("slice_{:03}", start_index + offset));
-        let start_date = extract_first_string(obj, &["start_date", "from"]);
-        let end_date = extract_first_string(obj, &["end_date", "to"]);
+        let start_date = extract_first_string(obj, &["start_date", "from"])
+            .or_else(|| non_empty_trimmed(goal_cfg.start_date.as_deref()));
+        let end_date = extract_first_string(obj, &["end_date", "to"])
+            .or_else(|| non_empty_trimmed(goal_cfg.end_date.as_deref()));
         let region_or_scope = extract_first_string(obj, &["region_or_scope", "region", "scope"])
             .or_else(|| default_region.clone());
 

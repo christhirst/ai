@@ -3,8 +3,9 @@ pub mod topics;
 pub mod types;
 
 pub use engine::AutonomousResearchEngine;
-pub use topics::{TopicKind, TopicProfile, build_autonomous_role_registry, resolve_topic_profile};
+pub use topics::{TopicProfile, build_autonomous_role_registry, resolve_topic_profile_from_inputs};
 pub use types::{
     AutonomousGoalConfig, AutonomousGoalReport, AutonomousProgressEvent, AutonomousRoundSummary,
-    VerifiedEntryReport, VerifyEntriesConfig, VerifyEntriesReport,
+    TopicUpdateConfig, TopicUpdateEntryReport, TopicUpdateReport, VerifiedEntryReport,
+    VerifyEntriesConfig, VerifyEntriesReport,
 };

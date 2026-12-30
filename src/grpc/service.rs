@@ -2716,6 +2716,7 @@ impl TablePopulatorServiceImpl {
                 .filter(|s| !s.is_empty())
                 .collect(),
             custom_roles,
+            ..defaults
         };
 
         tracing::info!(

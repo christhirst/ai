@@ -1,12 +1,14 @@
 use ai::agents::manager::{RoleExecutionOutput, RoleExecutor, RoleSpec, RoleTaskRequest};
 use ai::agents::{
     AgentError, AgentRunOptions, AutonomousGoalConfig, AutonomousProgressEvent,
-    AutonomousResearchEngine, VerifyEntriesConfig,
+    AutonomousResearchEngine, TopicUpdateConfig, VerifyEntriesConfig,
 };
 use ai::config::AppConfig;
 use ai::db::{
-    AppDb, CandidateStageStatus, GoalStatus, WorkSliceStatus, execute_surrealql, init_memory_db,
+    AppDb, CandidateStageStatus, DEFAULT_TOPICS_TABLE, GoalStatus, ResearchTopicRecord,
+    WorkSliceStatus, execute_surrealql, get_research_topic, init_memory_db,
     list_candidates_for_goal, load_goal_state, query_dead_ends, query_recent_runs,
+    upsert_research_topic,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -249,6 +251,8 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
         "Collect verified homicides in Germany from 2000 to 2026 with court convictions",
         "homicides_out",
     )
+    .with_topic("homicides")
+    .with_discovery_guidance("Search police press releases, prosecutor statements, and court verdicts.")
     .with_date_range("2000-01-01", "2026-12-31")
     .with_region("Germany")
     .with_max_rounds(3)
@@ -257,6 +261,9 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
     .with_slices_per_round(2)
     .with_min_credibility_score(0.6)
     .with_audit_routing(Some("qwen".into()), Some("qwen-max".into()));
+    cfg.evaluation_criteria = vec!["Confirm incident matches goal and cite authoritative source.".to_string()];
+    cfg.enrichment_objectives = vec!["Find court conviction charge and sentence.".to_string()];
+    cfg.save_topic = true;
     cfg.result_table_ddl = Some(result_ddl.to_string());
     cfg.interval = Some("yearly".to_string());
     cfg.ledger_enabled = true;
@@ -1323,4 +1330,344 @@ async fn test_timeout_checkpoints_stopped_timeout_state() {
     let states = select_all_rows(&db, "timeout_tbl_goal_state").await;
     assert_eq!(states.len(), 1);
     assert_eq!(states[0]["status"], "stopped_timeout");
+}
+
+#[tokio::test]
+async fn test_save_topic_watermark_and_incremental_run_topic_update() {
+    let db = setup_mem_db().await;
+    let config = Arc::new(AppConfig::default());
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_cl = Arc::clone(&call_count);
+    let seen_windows = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_windows_cl = Arc::clone(&seen_windows);
+
+    let executor = Arc::new(MockRoleExecutor::new(move |_spec, req, _opts| {
+        call_count_cl.fetch_add(1, Ordering::SeqCst);
+        match req.role.as_str() {
+            "goal_planner" => {
+                // Verify DB-stored discovery guidance reached the planner context.
+                mock_out(
+                    json!([{"slice_id": "s1", "label": "win", "query_focus": "search window"}]),
+                    "mock",
+                    "m1",
+                )
+            }
+            "occurrence_discoverer" => {
+                assert!(req.task.contains("Check official grid bulletins"));
+                if req.task.contains("2026-01-11") && req.task.contains("2026-01-20") {
+                    seen_windows_cl
+                        .lock()
+                        .unwrap()
+                        .push("2026-01-11..2026-01-20".to_string());
+                    mock_out(
+                        json!([
+                            {
+                                "title": "Outage Jan 5",
+                                "summary": "Duplicate from previous run",
+                                "occurrence_date": "2026-01-05",
+                                "location": "Hamburg",
+                                "source_urls": ["https://grid.example/outage-1"]
+                            },
+                            {
+                                "title": "Outage Jan 15",
+                                "summary": "New outage in incremental window",
+                                "occurrence_date": "2026-01-15",
+                                "location": "Munich",
+                                "source_urls": ["https://grid.example/outage-2"]
+                            }
+                        ]),
+                        "mock",
+                        "m1",
+                    )
+                } else {
+                    seen_windows_cl
+                        .lock()
+                        .unwrap()
+                        .push("initial".to_string());
+                    mock_out(
+                        json!([{
+                            "title": "Outage Jan 5",
+                            "summary": "Initial outage",
+                            "occurrence_date": "2026-01-05",
+                            "location": "Hamburg",
+                            "source_urls": ["https://grid.example/outage-1"]
+                        }]),
+                        "mock",
+                        "m1",
+                    )
+                }
+            }
+            "credibility_evaluator" => {
+                assert!(req.task.contains("Confirm MW loss reported"));
+                mock_out(
+                    json!({
+                        "is_relevant": true,
+                        "credibility_score": 0.9,
+                        "verdict": "verified",
+                        "notes": "Confirmed",
+                        "follow_up_needed": true
+                    }),
+                    "mock",
+                    "m1",
+                )
+            }
+            "case_enricher" => {
+                assert!(req.task.contains("Find restoration time"));
+                mock_out(
+                    json!({"restoration_hours": 4, "sources": ["https://grid.example/restored"]}),
+                    "mock",
+                    "m1",
+                )
+            }
+            "record_verifier" => mock_out(
+                json!({
+                    "verdict": "verified",
+                    "credibility_score": 0.95,
+                    "explanation": "Corroborated",
+                    "sources": []
+                }),
+                "mock",
+                "m1",
+            ),
+            "goal_judge" => mock_out(
+                json!({"verdict": "converged", "summary": "Done", "new_slices": []}),
+                "mock",
+                "m1",
+            ),
+            other => panic!("unexpected role: {other}"),
+        }
+    }));
+
+    let engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor);
+
+    // 1. Initial run saves topic definition and advances last_covered_date to 2026-01-10.
+    let mut cfg = AutonomousGoalConfig::new("Track regional grid outages", "grid_outages_tbl")
+        .with_topic("Grid / Outages")
+        .with_save_topic(true)
+        .with_description("Regional electrical grid outages")
+        .with_discovery_guidance("Check official grid bulletins")
+        .with_date_range("2026-01-01", "2026-01-10")
+        .with_max_rounds(2);
+    cfg.evaluation_criteria = vec!["Confirm MW loss reported".to_string()];
+    cfg.enrichment_objectives = vec!["Find restoration time".to_string()];
+
+    let r1 = engine
+        .run(&cfg, &AgentRunOptions::new(), None)
+        .await
+        .expect("initial topic run should succeed");
+    assert_eq!(r1.status, "converged");
+    assert_eq!(r1.topic, "grid_outages");
+    assert_eq!(r1.total_promoted, 1);
+
+    let stored = get_research_topic(&db, DEFAULT_TOPICS_TABLE, "grid_outages")
+        .await
+        .unwrap()
+        .expect("topic should be persisted in registry");
+    assert_eq!(stored.last_covered_date.as_deref(), Some("2026-01-10"));
+    assert_eq!(stored.total_runs, 1);
+    assert_eq!(stored.total_promoted_records, 1);
+
+    // 2. Subsequent run_topic_update runs ONLY [2026-01-11, 2026-01-20], avoids dupes, advances watermark.
+    let update_cfg = TopicUpdateConfig {
+        topics: vec!["grid_outages".to_string()],
+        target_end_date: Some("2026-01-20".to_string()),
+        max_rounds: 2,
+        ..Default::default()
+    };
+    let u1 = engine
+        .run_topic_update(&update_cfg, &AgentRunOptions::new())
+        .await
+        .expect("incremental update should succeed");
+    assert_eq!(u1.topics_processed, 1);
+    assert_eq!(u1.topics_updated, 1);
+    assert_eq!(u1.topics_skipped, 0);
+    assert_eq!(u1.topics_failed, 0);
+    assert_eq!(u1.results[0].window_start_date.as_deref(), Some("2026-01-11"));
+    assert_eq!(u1.results[0].window_end_date.as_deref(), Some("2026-01-20"));
+    assert_eq!(u1.results[0].previous_covered_date.as_deref(), Some("2026-01-10"));
+    assert_eq!(u1.results[0].new_covered_date.as_deref(), Some("2026-01-20"));
+    assert!(u1.results[0].success);
+    assert!(!u1.results[0].skipped);
+
+    let rows = select_all_rows(&db, "grid_outages_tbl").await;
+    assert_eq!(rows.len(), 2, "duplicate Outage Jan 5 must not create a 3rd row");
+
+    // 3. Re-running with the same target_end_date skips with 0 LLM calls.
+    let calls_before_skip = call_count.load(Ordering::SeqCst);
+    let u2 = engine
+        .run_topic_update(&update_cfg, &AgentRunOptions::new())
+        .await
+        .expect("up-to-date check should succeed");
+    assert_eq!(u2.topics_skipped, 1);
+    assert_eq!(u2.topics_updated, 0);
+    assert!(u2.results[0].skipped);
+    assert!(u2.results[0].success);
+    assert_eq!(u2.results[0].status, "up_to_date");
+    assert_eq!(call_count.load(Ordering::SeqCst), calls_before_skip);
+
+    let windows = seen_windows.lock().unwrap().clone();
+    assert_eq!(windows, vec!["initial", "2026-01-11..2026-01-20"]);
+}
+
+#[tokio::test]
+async fn test_run_inherits_metadata_from_db_and_batch_update_skips_disabled() {
+    let db = setup_mem_db().await;
+    let config = Arc::new(AppConfig::default());
+
+    let enabled_topic = ResearchTopicRecord {
+        topic: "port_disruptions".to_string(),
+        goal: "Catalog port logistics disruptions".to_string(),
+        description: "Maritime port delays".to_string(),
+        result_table: "ports_tbl".to_string(),
+        candidates_table: "ports_tbl_candidates".to_string(),
+        state_table: "ports_tbl_goal_state".to_string(),
+        result_table_ddl: None,
+        candidates_table_ddl: None,
+        state_table_ddl: None,
+        omit_fields: vec![],
+        discovery_guidance: Some("DB_PORT_GUIDANCE".to_string()),
+        evaluation_criteria: vec!["DB_PORT_CRITERION".to_string()],
+        enrichment_objectives: vec!["DB_PORT_ENRICHMENT".to_string()],
+        recommended_result_fields: vec!["title".to_string(), "port_name".to_string()],
+        region: Some("North Sea".to_string()),
+        default_interval: None,
+        min_credibility_score: Some(0.7),
+        require_verification: Some(true),
+        enable_enrichment: Some(true),
+        auto_define_verification_fields: Some(true),
+        enabled: true,
+        initial_start_date: Some("2026-03-01".to_string()),
+        last_covered_date: None,
+        last_run_at: None,
+        last_goal_id: None,
+        last_run_status: None,
+        total_runs: 0,
+        total_promoted_records: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let mut disabled_topic = enabled_topic.clone();
+    disabled_topic.topic = "disabled_topic".to_string();
+    disabled_topic.result_table = "disabled_tbl".to_string();
+    disabled_topic.candidates_table = "disabled_tbl_candidates".to_string();
+    disabled_topic.state_table = "disabled_tbl_goal_state".to_string();
+    disabled_topic.enabled = false;
+
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &enabled_topic)
+        .await
+        .unwrap();
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &disabled_topic)
+        .await
+        .unwrap();
+
+    let executor = Arc::new(MockRoleExecutor::new(move |_spec, req, _opts| {
+        match req.role.as_str() {
+            "goal_planner" => {
+                let ctx = req.context.as_deref().unwrap_or("");
+                assert!(ctx.contains("Catalog port logistics disruptions"));
+                assert!(ctx.contains("North Sea"));
+                mock_out(
+                    json!([{"slice_id": "s1", "label": "p1", "query_focus": "ports"}]),
+                    "mock",
+                    "m1",
+                )
+            }
+            "occurrence_discoverer" => {
+                assert!(req.task.contains("DB_PORT_GUIDANCE"));
+                mock_out(
+                    json!([{
+                        "title": "Rotterdam Berth Delay",
+                        "summary": "Storm delay at berth 4",
+                        "occurrence_date": "2026-03-05",
+                        "location": "Rotterdam",
+                        "source_urls": ["https://port.example/delay-1"]
+                    }]),
+                    "mock",
+                    "m1",
+                )
+            }
+            "credibility_evaluator" => {
+                assert!(req.task.contains("DB_PORT_CRITERION"));
+                mock_out(
+                    json!({
+                        "is_relevant": true,
+                        "credibility_score": 0.85,
+                        "verdict": "verified",
+                        "notes": "Verified",
+                        "follow_up_needed": true
+                    }),
+                    "mock",
+                    "m1",
+                )
+            }
+            "case_enricher" => {
+                assert!(req.task.contains("DB_PORT_ENRICHMENT"));
+                mock_out(
+                    json!({"delay_hours": 18, "sources": ["https://port.example/delay-1-final"]}),
+                    "mock",
+                    "m1",
+                )
+            }
+            "record_verifier" => mock_out(
+                json!({
+                    "verdict": "verified",
+                    "credibility_score": 0.9,
+                    "explanation": "Confirmed",
+                    "sources": []
+                }),
+                "mock",
+                "m1",
+            ),
+            "goal_judge" => mock_out(
+                json!({"verdict": "converged", "summary": "Done", "new_slices": []}),
+                "mock",
+                "m1",
+            ),
+            other => panic!("unexpected role: {other}"),
+        }
+    }));
+
+    let engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor);
+
+    // 1. Calling run() with ONLY topic + date range inherits goal, table, guidance, criteria, enrichment from DB!
+    let minimal_cfg = AutonomousGoalConfig {
+        topic: Some("port_disruptions".to_string()),
+        start_date: Some("2026-03-01".to_string()),
+        end_date: Some("2026-03-10".to_string()),
+        max_rounds: 2,
+        ..Default::default()
+    };
+    let r1 = engine
+        .run(&minimal_cfg, &AgentRunOptions::new(), None)
+        .await
+        .expect("minimal topic-only run should inherit DB definition");
+    assert_eq!(r1.status, "converged");
+    assert_eq!(r1.result_table, "ports_tbl");
+    assert_eq!(r1.total_promoted, 1);
+
+    // 2. Batch run_topic_update with run_all_enabled = true updates only enabled topics and skips disabled_topic.
+    let batch_cfg = TopicUpdateConfig {
+        run_all_enabled: true,
+        target_end_date: Some("2026-03-15".to_string()),
+        max_rounds: 2,
+        ..Default::default()
+    };
+    let batch_report = engine
+        .run_topic_update(&batch_cfg, &AgentRunOptions::new())
+        .await
+        .expect("batch update should succeed");
+    assert_eq!(batch_report.topics_processed, 1);
+    assert_eq!(batch_report.topics_updated, 1);
+    assert_eq!(batch_report.topics_skipped, 0);
+    assert_eq!(batch_report.topics_failed, 0);
+    assert_eq!(batch_report.results[0].topic, "port_disruptions");
+    assert_eq!(
+        batch_report.results[0].window_start_date.as_deref(),
+        Some("2026-03-11")
+    );
+    assert_eq!(
+        batch_report.results[0].new_covered_date.as_deref(),
+        Some("2026-03-15")
+    );
 }

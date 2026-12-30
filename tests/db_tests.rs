@@ -1337,3 +1337,199 @@ async fn test_autonomous_research_schemafull_verification_and_promotion() {
             .unwrap();
     assert_eq!(stale_after_dt.len(), 2); // Unverified Case + Datetime Case (2020)
 }
+
+#[tokio::test]
+async fn test_research_topics_registry_local_lifecycle_and_monotonic_watermark() {
+    use ai::db::{
+        DEFAULT_TOPICS_TABLE, ResearchTopicRecord, delete_research_topic, ensure_topics_table,
+        get_research_topic, list_research_topics, update_research_topic_run_watermark,
+        upsert_research_topic,
+    };
+
+    let local = init_memory_db("test_topics_ns", "test_topics_db")
+        .await
+        .expect("Failed to init memory db");
+    let db = AppDb::Local(local);
+
+    // Table does not exist yet: reads/deletes return empty/false cleanly without panicking.
+    assert!(
+        get_research_topic(&db, DEFAULT_TOPICS_TABLE, "energy_grid")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        list_research_topics(&db, DEFAULT_TOPICS_TABLE, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !delete_research_topic(&db, DEFAULT_TOPICS_TABLE, "energy_grid")
+            .await
+            .unwrap()
+    );
+
+    ensure_topics_table(&db, DEFAULT_TOPICS_TABLE)
+        .await
+        .unwrap();
+
+    let rec_a = ResearchTopicRecord {
+        topic: "Energy / Grid".to_string(),
+        goal: "Track major power grid outages".to_string(),
+        description: "Grid reliability events".to_string(),
+        result_table: "energy_grid".to_string(),
+        candidates_table: "energy_grid_candidates".to_string(),
+        state_table: "energy_grid_goal_state".to_string(),
+        result_table_ddl: None,
+        candidates_table_ddl: None,
+        state_table_ddl: None,
+        omit_fields: vec!["internal".to_string()],
+        discovery_guidance: Some("Search utility status feeds".to_string()),
+        evaluation_criteria: vec!["Confirmed outage > 1000 customers".to_string()],
+        enrichment_objectives: vec!["Find root cause and restoration duration".to_string()],
+        recommended_result_fields: vec!["title".to_string(), "affected_customers".to_string()],
+        region: Some("EU".to_string()),
+        default_interval: Some("weekly".to_string()),
+        min_credibility_score: Some(0.75),
+        require_verification: Some(true),
+        enable_enrichment: Some(true),
+        auto_define_verification_fields: Some(true),
+        enabled: true,
+        initial_start_date: Some("2026-01-01".to_string()),
+        last_covered_date: None,
+        last_run_at: None,
+        last_goal_id: None,
+        last_run_status: None,
+        total_runs: 0,
+        total_promoted_records: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    let saved_a = upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &rec_a)
+        .await
+        .unwrap();
+    assert_eq!(saved_a.topic, "energy_grid");
+    assert!(!saved_a.created_at.is_empty());
+
+    let mut rec_b = rec_a.clone();
+    rec_b.topic = "aviation_alerts".to_string();
+    rec_b.result_table = "aviation_alerts".to_string();
+    rec_b.candidates_table = "aviation_alerts_candidates".to_string();
+    rec_b.state_table = "aviation_alerts_goal_state".to_string();
+    rec_b.enabled = false;
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &rec_b)
+        .await
+        .unwrap();
+
+    // Sorted by topic ASC and respects enabled_only.
+    let all = list_research_topics(&db, DEFAULT_TOPICS_TABLE, false)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].topic, "aviation_alerts");
+    assert_eq!(all[1].topic, "energy_grid");
+
+    let enabled_only = list_research_topics(&db, DEFAULT_TOPICS_TABLE, true)
+        .await
+        .unwrap();
+    assert_eq!(enabled_only.len(), 1);
+    assert_eq!(enabled_only[0].topic, "energy_grid");
+
+    // Advance watermark forward.
+    let w1 = update_research_topic_run_watermark(
+        &db,
+        DEFAULT_TOPICS_TABLE,
+        "energy_grid",
+        "goal_1",
+        "converged",
+        Some("2026-01-15"),
+        5,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(w1.last_covered_date.as_deref(), Some("2026-01-15"));
+    assert_eq!(w1.total_runs, 1);
+    assert_eq!(w1.total_promoted_records, 5);
+    assert_eq!(w1.last_goal_id.as_deref(), Some("goal_1"));
+
+    // Older covered_end_date must NOT move watermark backwards, but counters still increment.
+    let w2 = update_research_topic_run_watermark(
+        &db,
+        DEFAULT_TOPICS_TABLE,
+        "energy_grid",
+        "goal_2",
+        "converged",
+        Some("2026-01-10"),
+        2,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(w2.last_covered_date.as_deref(), Some("2026-01-15"));
+    assert_eq!(w2.total_runs, 2);
+    assert_eq!(w2.total_promoted_records, 7);
+    assert_eq!(w2.last_goal_id.as_deref(), Some("goal_2"));
+
+    // Updating topic definition preserves created_at, counters, and newer watermark.
+    let mut updated_def = rec_a.clone();
+    updated_def.topic = "energy_grid".to_string();
+    updated_def.description = "Updated description".to_string();
+    updated_def.last_covered_date = Some("2026-01-05".to_string()); // older -> ignored
+    updated_def.created_at = "2099-01-01T00:00:00Z".to_string(); // ignored
+    let after_def_update = upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &updated_def)
+        .await
+        .unwrap();
+    assert_eq!(after_def_update.description, "Updated description");
+    assert_eq!(after_def_update.created_at, saved_a.created_at);
+    assert_eq!(
+        after_def_update.last_covered_date.as_deref(),
+        Some("2026-01-15")
+    );
+    assert_eq!(after_def_update.total_runs, 2);
+    assert_eq!(after_def_update.total_promoted_records, 7);
+
+    // Explicit newer watermark in upsert advances last_covered_date.
+    updated_def.last_covered_date = Some("2026-02-01".to_string());
+    let after_newer = upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &updated_def)
+        .await
+        .unwrap();
+    assert_eq!(after_newer.last_covered_date.as_deref(), Some("2026-02-01"));
+    assert_eq!(after_newer.total_runs, 2);
+
+    // Non-existent topic watermark update returns Ok(None).
+    assert!(
+        update_research_topic_run_watermark(
+            &db,
+            DEFAULT_TOPICS_TABLE,
+            "missing_topic",
+            "g",
+            "converged",
+            Some("2026-02-01"),
+            1,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Delete returns true then false.
+    assert!(
+        delete_research_topic(&db, DEFAULT_TOPICS_TABLE, "energy_grid")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !delete_research_topic(&db, DEFAULT_TOPICS_TABLE, "energy_grid")
+            .await
+            .unwrap()
+    );
+    assert!(
+        get_research_topic(&db, DEFAULT_TOPICS_TABLE, "energy_grid")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
