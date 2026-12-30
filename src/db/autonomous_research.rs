@@ -241,6 +241,15 @@ pub async fn upsert_research_topic(
         merged.total_runs = prev.total_runs;
         merged.total_promoted_records = prev.total_promoted_records;
 
+        if let Some(prev_init) = prev
+            .initial_start_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            merged.initial_start_date = Some(prev_init.to_string());
+        }
+
         let caller_covered = merged
             .last_covered_date
             .as_deref()
@@ -327,11 +336,7 @@ pub async fn list_research_topics(
 }
 
 /// Deletes a research topic by slug, returning `true` if a record existed and was deleted.
-pub async fn delete_research_topic(
-    db: &AppDb,
-    topics_table: &str,
-    topic: &str,
-) -> DbResult<bool> {
+pub async fn delete_research_topic(db: &AppDb, topics_table: &str, topic: &str) -> DbResult<bool> {
     let safe_table = format_surreal_ident(topics_table)?;
     let slug = normalize_and_validate_topic_name(topic)
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
@@ -439,13 +444,6 @@ pub fn compute_incremental_update_window(
             raw_covered,
             true,
         )?)
-    } else if let Some(raw_run_at) = topic
-        .last_run_at
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| s.len() >= 10)
-    {
-        NaiveDate::parse_from_str(&raw_run_at[..10], "%Y-%m-%d").ok()
     } else {
         None
     };
@@ -479,9 +477,7 @@ pub fn compute_incremental_update_window(
         .filter(|s| !s.is_empty())
     {
         crate::grpc::intervals::parse_flexible_date(raw_init, false)?
-    } else if let Some(raw_fallback) = fallback_start_date
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    } else if let Some(raw_fallback) = fallback_start_date.map(str::trim).filter(|s| !s.is_empty())
     {
         crate::grpc::intervals::parse_flexible_date(raw_fallback, false)?
     } else {
@@ -2068,12 +2064,38 @@ mod tests {
             Some(("2026-02-08".to_string(), "2026-02-15".to_string()))
         );
 
-        // Falls back to first 10 chars of last_run_at when last_covered_date is None.
-        let mut run_only = base;
-        run_only.last_run_at = Some("2026-02-12T15:30:00Z".to_string());
+        // Non-converged first run (last_run_at set, last_covered_date None) must NOT poison
+        // the watermark with last_run_at.
+        let mut non_converged = base;
+        non_converged.last_run_at = Some("2026-02-12T15:30:00Z".to_string());
+        non_converged.last_run_status = Some("stopped_budget".to_string());
         assert_eq!(
-            compute_incremental_update_window(&run_only, "2026-02-15", None, 0, false).unwrap(),
-            Some(("2026-02-13".to_string(), "2026-02-15".to_string()))
+            compute_incremental_update_window(&non_converged, "2026-02-15", None, 0, false)
+                .unwrap(),
+            Some(("2026-01-16".to_string(), "2026-02-15".to_string()))
+        );
+        assert_eq!(
+            compute_incremental_update_window(
+                &non_converged,
+                "2026-02-15",
+                Some("2026-01-20"),
+                0,
+                false
+            )
+            .unwrap(),
+            Some(("2026-01-20".to_string(), "2026-02-15".to_string()))
+        );
+        non_converged.initial_start_date = Some("2026-01-05".to_string());
+        assert_eq!(
+            compute_incremental_update_window(
+                &non_converged,
+                "2026-02-15",
+                Some("2026-01-20"),
+                0,
+                false
+            )
+            .unwrap(),
+            Some(("2026-01-05".to_string(), "2026-02-15".to_string()))
         );
     }
 
@@ -2203,14 +2225,23 @@ mod tests {
         assert!(deleted);
 
         let reqs = server.await.unwrap();
-        assert!(reqs[0].contains("DEFINE TABLE IF NOT EXISTS _autonomous_research_topics SCHEMALESS;"));
-        assert!(reqs[1].contains("SELECT * FROM _autonomous_research_topics WHERE topic = 'grid_outages' LIMIT 1;"));
-        assert!(reqs[2].contains("DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages';"));
+        assert!(
+            reqs[0].contains("DEFINE TABLE IF NOT EXISTS _autonomous_research_topics SCHEMALESS;")
+        );
+        assert!(reqs[1].contains(
+            "SELECT * FROM _autonomous_research_topics WHERE topic = 'grid_outages' LIMIT 1;"
+        ));
+        assert!(
+            reqs[2]
+                .contains("DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages';")
+        );
         assert!(reqs[2].contains("INSERT INTO _autonomous_research_topics"));
         assert!(reqs[3].contains("SELECT * FROM _autonomous_research_topics;"));
         assert!(reqs[5].contains("\"last_covered_date\":\"2026-02-20\""));
         assert!(reqs[5].contains("\"total_runs\":2"));
         assert!(reqs[5].contains("\"total_promoted_records\":7"));
-        assert!(reqs[6].contains("DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages' RETURN BEFORE;"));
+        assert!(reqs[6].contains(
+            "DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages' RETURN BEFORE;"
+        ));
     }
 }

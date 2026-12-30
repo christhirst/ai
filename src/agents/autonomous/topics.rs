@@ -334,8 +334,15 @@ mod tests {
         ] {
             let p = resolve_topic_profile_from_inputs(Some(raw), None, None, None, &[], &[], &[]);
             assert_eq!(p.canonical_name, raw);
-            let neutral =
-                resolve_topic_profile_from_inputs(Some("custom_x"), None, None, None, &[], &[], &[]);
+            let neutral = resolve_topic_profile_from_inputs(
+                Some("custom_x"),
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+            );
             assert_eq!(p.discovery_guidance, neutral.discovery_guidance);
             assert_eq!(p.evaluation_criteria, neutral.evaluation_criteria);
             assert_eq!(p.enrichment_objectives, neutral.enrichment_objectives);
@@ -407,8 +414,14 @@ mod tests {
 
         // case_enricher description & preamble are domain-neutral.
         let enricher = registry.get_by_name("case_enricher").unwrap();
-        let combined = format!("{} {}", enricher.description, enricher.system_preamble).to_lowercase();
-        for forbidden in ["conviction", "fire cause", "corruption sanction", "disbursed"] {
+        let combined =
+            format!("{} {}", enricher.description, enricher.system_preamble).to_lowercase();
+        for forbidden in [
+            "conviction",
+            "fire cause",
+            "corruption sanction",
+            "disbursed",
+        ] {
             assert!(
                 !combined.contains(forbidden),
                 "unexpected domain term '{forbidden}' in case_enricher"

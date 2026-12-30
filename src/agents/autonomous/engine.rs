@@ -919,7 +919,12 @@ impl AutonomousResearchEngine {
                     Some(raw_end) => parse_flexible_date(&raw_end, true)
                         .ok()
                         .map(|d| d.format("%Y-%m-%d").to_string()),
-                    None => Some(chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string()),
+                    None => Some(
+                        chrono::Utc::now()
+                            .date_naive()
+                            .format("%Y-%m-%d")
+                            .to_string(),
+                    ),
                 }
             } else {
                 None
@@ -1392,22 +1397,50 @@ impl AutonomousResearchEngine {
                 .map_err(AgentError::Config)?
                 .format("%Y-%m-%d")
                 .to_string(),
-            None => chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string(),
+            None => chrono::Utc::now()
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string(),
         };
+
+        let mut results = Vec::new();
+        let mut topics_updated = 0u32;
+        let mut topics_skipped = 0u32;
+        let mut topics_failed = 0u32;
+        let mut total_promoted = 0u64;
 
         let target_topics: Vec<ResearchTopicRecord> = if !update_cfg.topics.is_empty() {
             let mut found = Vec::with_capacity(update_cfg.topics.len());
             for raw_name in &update_cfg.topics {
-                let slug = normalize_and_validate_topic_name(raw_name).map_err(AgentError::Config)?;
-                let rec = get_research_topic(&self.db, &topics_table, &slug)
+                let slug =
+                    normalize_and_validate_topic_name(raw_name).map_err(AgentError::Config)?;
+                match get_research_topic(&self.db, &topics_table, &slug)
                     .await
                     .map_err(db_err_to_agent)?
-                    .ok_or_else(|| {
-                        AgentError::Config(format!(
-                            "Research topic '{slug}' not found in '{topics_table}'"
-                        ))
-                    })?;
-                found.push(rec);
+                {
+                    Some(rec) => found.push(rec),
+                    None => {
+                        topics_failed += 1;
+                        results.push(TopicUpdateEntryReport {
+                            topic: slug.clone(),
+                            result_table: String::new(),
+                            window_start_date: None,
+                            window_end_date: None,
+                            previous_covered_date: None,
+                            new_covered_date: None,
+                            skipped: false,
+                            success: false,
+                            goal_id: None,
+                            status: "not_found".to_string(),
+                            records_promoted: 0,
+                            records_rejected: 0,
+                            duration_ms: 0,
+                            message: format!(
+                                "Research topic '{slug}' not found in '{topics_table}'"
+                            ),
+                        });
+                    }
+                }
             }
             found
         } else if update_cfg.run_all_enabled {
@@ -1421,15 +1454,34 @@ impl AutonomousResearchEngine {
         };
 
         let defaults = AutonomousGoalConfig::default();
-        let mut results = Vec::with_capacity(target_topics.len());
-        let mut topics_updated = 0u32;
-        let mut topics_skipped = 0u32;
-        let mut topics_failed = 0u32;
-        let mut total_promoted = 0u64;
 
         for rec in target_topics {
             let entry_started = Instant::now();
             let previous_covered_date = rec.last_covered_date.clone();
+
+            if !rec.enabled && !update_cfg.force_rerun {
+                topics_skipped += 1;
+                results.push(TopicUpdateEntryReport {
+                    topic: rec.topic.clone(),
+                    result_table: rec.result_table,
+                    window_start_date: None,
+                    window_end_date: None,
+                    previous_covered_date: previous_covered_date.clone(),
+                    new_covered_date: previous_covered_date,
+                    skipped: true,
+                    success: true,
+                    goal_id: None,
+                    status: "disabled".to_string(),
+                    records_promoted: 0,
+                    records_rejected: 0,
+                    duration_ms: entry_started.elapsed().as_millis() as u64,
+                    message: format!(
+                        "Topic '{}' is disabled (set force_rerun = true to run anyway)",
+                        rec.topic
+                    ),
+                });
+                continue;
+            }
 
             let window = match compute_incremental_update_window(
                 &rec,
@@ -1553,7 +1605,12 @@ impl AutonomousResearchEngine {
                     let new_covered_date = refreshed
                         .and_then(|r| r.last_covered_date)
                         .or_else(|| previous_covered_date.clone());
-                    topics_updated += 1;
+                    let converged = report.status == "converged";
+                    if converged {
+                        topics_updated += 1;
+                    } else {
+                        topics_failed += 1;
+                    }
                     total_promoted = total_promoted.saturating_add(report.total_promoted);
                     results.push(TopicUpdateEntryReport {
                         topic: rec.topic,
@@ -1563,7 +1620,7 @@ impl AutonomousResearchEngine {
                         previous_covered_date,
                         new_covered_date,
                         skipped: false,
-                        success: true,
+                        success: converged,
                         goal_id: Some(report.goal_id),
                         status: report.status,
                         records_promoted: report.total_promoted,

@@ -252,7 +252,9 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
         "homicides_out",
     )
     .with_topic("homicides")
-    .with_discovery_guidance("Search police press releases, prosecutor statements, and court verdicts.")
+    .with_discovery_guidance(
+        "Search police press releases, prosecutor statements, and court verdicts.",
+    )
     .with_date_range("2000-01-01", "2026-12-31")
     .with_region("Germany")
     .with_max_rounds(3)
@@ -261,7 +263,8 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
     .with_slices_per_round(2)
     .with_min_credibility_score(0.6)
     .with_audit_routing(Some("qwen".into()), Some("qwen-max".into()));
-    cfg.evaluation_criteria = vec!["Confirm incident matches goal and cite authoritative source.".to_string()];
+    cfg.evaluation_criteria =
+        vec!["Confirm incident matches goal and cite authoritative source.".to_string()];
     cfg.enrichment_objectives = vec!["Find court conviction charge and sentence.".to_string()];
     cfg.save_topic = true;
     cfg.result_table_ddl = Some(result_ddl.to_string());
@@ -1381,10 +1384,7 @@ async fn test_save_topic_watermark_and_incremental_run_topic_update() {
                         "m1",
                     )
                 } else {
-                    seen_windows_cl
-                        .lock()
-                        .unwrap()
-                        .push("initial".to_string());
+                    seen_windows_cl.lock().unwrap().push("initial".to_string());
                     mock_out(
                         json!([{
                             "title": "Outage Jan 5",
@@ -1483,15 +1483,28 @@ async fn test_save_topic_watermark_and_incremental_run_topic_update() {
     assert_eq!(u1.topics_updated, 1);
     assert_eq!(u1.topics_skipped, 0);
     assert_eq!(u1.topics_failed, 0);
-    assert_eq!(u1.results[0].window_start_date.as_deref(), Some("2026-01-11"));
+    assert_eq!(
+        u1.results[0].window_start_date.as_deref(),
+        Some("2026-01-11")
+    );
     assert_eq!(u1.results[0].window_end_date.as_deref(), Some("2026-01-20"));
-    assert_eq!(u1.results[0].previous_covered_date.as_deref(), Some("2026-01-10"));
-    assert_eq!(u1.results[0].new_covered_date.as_deref(), Some("2026-01-20"));
+    assert_eq!(
+        u1.results[0].previous_covered_date.as_deref(),
+        Some("2026-01-10")
+    );
+    assert_eq!(
+        u1.results[0].new_covered_date.as_deref(),
+        Some("2026-01-20")
+    );
     assert!(u1.results[0].success);
     assert!(!u1.results[0].skipped);
 
     let rows = select_all_rows(&db, "grid_outages_tbl").await;
-    assert_eq!(rows.len(), 2, "duplicate Outage Jan 5 must not create a 3rd row");
+    assert_eq!(
+        rows.len(),
+        2,
+        "duplicate Outage Jan 5 must not create a 3rd row"
+    );
 
     // 3. Re-running with the same target_end_date skips with 0 LLM calls.
     let calls_before_skip = call_count.load(Ordering::SeqCst);
@@ -1669,5 +1682,186 @@ async fn test_run_inherits_metadata_from_db_and_batch_update_skips_disabled() {
     assert_eq!(
         batch_report.results[0].new_covered_date.as_deref(),
         Some("2026-03-15")
+    );
+}
+
+#[tokio::test]
+async fn test_topic_update_skips_explicit_disabled_isolates_missing_and_fails_non_converged() {
+    let db = setup_mem_db().await;
+    let config = Arc::new(AppConfig::default());
+
+    let enabled_topic = ResearchTopicRecord {
+        topic: "active_topic".to_string(),
+        goal: "Track active incidents".to_string(),
+        description: "Active topic".to_string(),
+        result_table: "active_tbl".to_string(),
+        candidates_table: "active_tbl_candidates".to_string(),
+        state_table: "active_tbl_goal_state".to_string(),
+        result_table_ddl: None,
+        candidates_table_ddl: None,
+        state_table_ddl: None,
+        omit_fields: vec![],
+        discovery_guidance: None,
+        evaluation_criteria: vec![],
+        enrichment_objectives: vec![],
+        recommended_result_fields: vec!["title".to_string()],
+        region: None,
+        default_interval: None,
+        min_credibility_score: Some(0.7),
+        require_verification: Some(false),
+        enable_enrichment: Some(false),
+        auto_define_verification_fields: Some(false),
+        enabled: true,
+        initial_start_date: Some("2026-01-01".to_string()),
+        last_covered_date: None,
+        last_run_at: None,
+        last_goal_id: None,
+        last_run_status: None,
+        total_runs: 0,
+        total_promoted_records: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let mut disabled_topic = enabled_topic.clone();
+    disabled_topic.topic = "disabled_explicit".to_string();
+    disabled_topic.result_table = "disabled_explicit_tbl".to_string();
+    disabled_topic.candidates_table = "disabled_explicit_candidates".to_string();
+    disabled_topic.state_table = "disabled_explicit_state".to_string();
+    disabled_topic.enabled = false;
+
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &enabled_topic)
+        .await
+        .unwrap();
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &disabled_topic)
+        .await
+        .unwrap();
+
+    let judge_converge = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let judge_converge_cl = Arc::clone(&judge_converge);
+
+    let executor = Arc::new(MockRoleExecutor::new(move |_spec, req, _opts| {
+        match req.role.as_str() {
+            "goal_planner" => mock_out(
+                json!([{"slice_id": "s1", "label": "w1", "query_focus": "incidents"}]),
+                "mock",
+                "m1",
+            ),
+            "occurrence_discoverer" => mock_out(
+                json!([{
+                    "title": "Incident A",
+                    "summary": "Details",
+                    "occurrence_date": "2026-01-05",
+                    "location": "Berlin",
+                    "source_urls": ["https://example.org/a"]
+                }]),
+                "mock",
+                "m1",
+            ),
+            "credibility_evaluator" => mock_out(
+                json!({
+                    "is_relevant": true,
+                    "credibility_score": 0.9,
+                    "verdict": "verified",
+                    "notes": "OK",
+                    "follow_up_needed": false
+                }),
+                "mock",
+                "m1",
+            ),
+            "goal_judge" => {
+                if judge_converge_cl.load(Ordering::SeqCst) {
+                    mock_out(
+                        json!({"verdict": "converged", "summary": "Done", "new_slices": []}),
+                        "mock",
+                        "m1",
+                    )
+                } else {
+                    mock_out(
+                        json!({"verdict": "continue", "summary": "Need more", "new_slices": []}),
+                        "mock",
+                        "m1",
+                    )
+                }
+            }
+            other => panic!("unexpected role: {other}"),
+        }
+    }));
+
+    let engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor);
+
+    // 1. Explicit batch with disabled + missing + non-converged active topic.
+    let cfg = TopicUpdateConfig {
+        topics: vec![
+            "disabled_explicit".to_string(),
+            "missing_topic".to_string(),
+            "active_topic".to_string(),
+        ],
+        target_end_date: Some("2026-01-31".to_string()),
+        max_rounds: 1,
+        ..Default::default()
+    };
+    let report = engine
+        .run_topic_update(&cfg, &AgentRunOptions::new())
+        .await
+        .expect("mixed explicit batch should isolate errors instead of aborting");
+
+    assert_eq!(report.topics_processed, 3);
+    assert_eq!(report.topics_updated, 0);
+    assert_eq!(report.topics_skipped, 1);
+    assert_eq!(report.topics_failed, 2);
+
+    let by_topic: std::collections::HashMap<_, _> = report
+        .results
+        .iter()
+        .map(|r| (r.topic.as_str(), r))
+        .collect();
+
+    let d = by_topic["disabled_explicit"];
+    assert!(d.skipped);
+    assert!(d.success);
+    assert_eq!(d.status, "disabled");
+
+    let m = by_topic["missing_topic"];
+    assert!(!m.skipped);
+    assert!(!m.success);
+    assert_eq!(m.status, "not_found");
+
+    let a = by_topic["active_topic"];
+    assert!(!a.skipped);
+    assert!(!a.success);
+    assert_eq!(a.status, "stopped_max_rounds");
+    assert_eq!(a.new_covered_date, None);
+
+    // Non-converged run recorded last_run_at but left last_covered_date = None.
+    let after_fail = get_research_topic(&db, DEFAULT_TOPICS_TABLE, "active_topic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_fail.last_run_at.is_some());
+    assert_eq!(after_fail.last_covered_date, None);
+
+    // 2. Subsequent converged run STILL starts from initial_start_date (2026-01-01), NOT last_run_at!
+    judge_converge.store(true, Ordering::SeqCst);
+    let retry_cfg = TopicUpdateConfig {
+        topics: vec!["active_topic".to_string()],
+        target_end_date: Some("2026-01-31".to_string()),
+        max_rounds: 2,
+        ..Default::default()
+    };
+    let r2 = engine
+        .run_topic_update(&retry_cfg, &AgentRunOptions::new())
+        .await
+        .expect("retry should succeed");
+    assert_eq!(r2.topics_updated, 1);
+    assert_eq!(r2.topics_failed, 0);
+    assert!(r2.results[0].success);
+    assert_eq!(
+        r2.results[0].window_start_date.as_deref(),
+        Some("2026-01-01")
+    );
+    assert_eq!(r2.results[0].window_end_date.as_deref(), Some("2026-01-31"));
+    assert_eq!(
+        r2.results[0].new_covered_date.as_deref(),
+        Some("2026-01-31")
     );
 }

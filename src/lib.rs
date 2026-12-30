@@ -13,9 +13,8 @@ pub use agents::{
     McpSelection, McpToolDef, McpToolError, ResolvedMcpTool, ResolvedMcpTools, RoleExecutionRecord,
     RoleExecutor, RoleRegistry, RoleSpec, RoleTaskRequest, SearchToolsSelection,
     TableExtractorAgent, TopicProfile, TopicUpdateConfig, TopicUpdateEntryReport,
-    TopicUpdateReport, VerifyEntriesConfig, VerifyEntriesReport,
-    build_autonomous_role_registry, build_mcp_tool_instructions, resolve_mcp_tools,
-    resolve_topic_profile_from_inputs,
+    TopicUpdateReport, VerifyEntriesConfig, VerifyEntriesReport, build_autonomous_role_registry,
+    build_mcp_tool_instructions, resolve_mcp_tools, resolve_topic_profile_from_inputs,
 };
 pub use config::{
     AppConfig, DatabaseConfig, ExecutionVariant, GrpcConfig, McpConfig, McpServerConfig,

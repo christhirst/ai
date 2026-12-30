@@ -5907,3 +5907,153 @@ async fn test_autonomous_save_topic_and_incremental_topic_update() {
     let _ = shutdown_tx.send(());
     let _ = llm_handle.await;
 }
+
+#[tokio::test]
+async fn test_rerun_by_topic_preserves_settings_and_appends_target_database() {
+    use ai::grpc::{
+        AutonomousResearchRequest, GetResearchTopicRequest, UpsertResearchTopicRequest,
+    };
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let seen_target_db = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_target_db_cl = std::sync::Arc::clone(&seen_target_db);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let llm_handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let req = read_full_http_request(&mut stream).await;
+            if req.contains("TARGET SURREALDB DATABASE: 'analytics_db'") {
+                seen_target_db_cl.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let content = if req.contains("Decompose this autonomous research goal") {
+                json!([{
+                    "slice_id": "s1",
+                    "label": "Feb 2025",
+                    "query_focus": "Incidents Feb 2025",
+                    "start_date": "2025-02-01",
+                    "end_date": "2025-02-28"
+                }])
+                .to_string()
+            } else if req.contains("Discover all distinct real-world occurrences") {
+                json!({"occurrences": [], "dead_ends": []}).to_string()
+            } else if req.contains("expand_slices") {
+                json!({
+                    "verdict": "converged",
+                    "summary": "Done",
+                    "coverage_notes": [],
+                    "new_slices": []
+                })
+                .to_string()
+            } else {
+                json!({"verdict": "verified", "credibility_score": 0.9, "explanation": "ok"})
+                    .to_string()
+            };
+            let body = mock_chat_completion_text("chatcmpl-keep", "mock-keep", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("topic_keep_ns", "topic_keep_db", llm_addr).await;
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    // Seed a disabled topic with non-default settings.
+    client
+        .upsert_research_topic(UpsertResearchTopicRequest {
+            topic: "custom_alerts".to_string(),
+            goal: "Track custom infrastructure alerts".to_string(),
+            result_table: "custom_alerts".to_string(),
+            min_credibility_score: Some(0.83),
+            require_verification: Some(false),
+            enable_enrichment: Some(false),
+            auto_define_verification_fields: Some(false),
+            enabled: Some(false),
+            initial_start_date: Some("2025-01-01".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("UpsertResearchTopic failed");
+
+    // Re-run with ONLY topic + new dates + target_database (goal, result_table, save_topic omitted).
+    let rerun = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            topic: Some("custom_alerts".to_string()),
+            start_date: Some("2025-02-01".to_string()),
+            end_date: Some("2025-02-28".to_string()),
+            target_database: Some("analytics_db".to_string()),
+            max_rounds: Some(1),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("Re-run by topic failed")
+        .into_inner();
+    assert!(rerun.success, "rerun failed: {}", rerun.message);
+    assert!(
+        seen_target_db.load(std::sync::atomic::Ordering::SeqCst),
+        "target_database instruction must be appended even when goal is empty and loaded from topic"
+    );
+
+    // Even explicit save_topic: Some(true) with only topic + new dates preserves all 6 settings.
+    let rerun_save = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            topic: Some("custom_alerts".to_string()),
+            save_topic: Some(true),
+            start_date: Some("2025-03-01".to_string()),
+            end_date: Some("2025-03-31".to_string()),
+            max_rounds: Some(1),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("Re-run with explicit save_topic failed")
+        .into_inner();
+    assert!(
+        rerun_save.success,
+        "rerun_save failed: {}",
+        rerun_save.message
+    );
+
+    let after = client
+        .get_research_topic(GetResearchTopicRequest {
+            topic: "custom_alerts".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("GetResearchTopic failed")
+        .into_inner()
+        .topic
+        .expect("expected topic");
+
+    assert!(!after.enabled, "stored.enabled must stay false");
+    assert_eq!(after.initial_start_date.as_deref(), Some("2025-01-01"));
+    assert_eq!(after.min_credibility_score, Some(0.83));
+    assert_eq!(after.require_verification, Some(false));
+    assert_eq!(after.enable_enrichment, Some(false));
+    assert_eq!(after.auto_define_verification_fields, Some(false));
+    assert_eq!(after.last_covered_date.as_deref(), Some("2025-03-31"));
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}

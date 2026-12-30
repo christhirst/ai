@@ -2930,8 +2930,20 @@ impl TablePopulatorServiceImpl {
             .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
             .await?;
 
+        let stored_topic = if let Some(ref topic_slug) = topic {
+            let normalized =
+                normalize_and_validate_topic_name(topic_slug).map_err(Status::invalid_argument)?;
+            get_research_topic(&db, &topics_table, &normalized)
+                .await
+                .map_err(|e| Status::internal(format!("Failed to load research topic: {e}")))?
+        } else {
+            None
+        };
+
         let base_goal = if !goal.is_empty() {
-            goal
+            goal.clone()
+        } else if let Some(ref st) = stored_topic {
+            st.goal.trim().to_string()
         } else if topic.is_some() {
             String::new()
         } else if let Some(ref rid) = resume_goal_id {
@@ -2970,8 +2982,13 @@ impl TablePopulatorServiceImpl {
         let enable_grounding = req.enable_grounding.unwrap_or(attachments.is_empty());
 
         let defaults = AutonomousGoalConfig::default();
-        let save_topic = req.save_topic.unwrap_or(topic.is_some());
-        let topic_enabled = req.topic_enabled.unwrap_or(true);
+        let save_topic = req
+            .save_topic
+            .unwrap_or(topic.is_some() && !goal.is_empty() && !result_table.is_empty());
+        let topic_enabled = req
+            .topic_enabled
+            .or_else(|| stored_topic.as_ref().map(|t| t.enabled))
+            .unwrap_or(true);
         let goal_cfg = AutonomousGoalConfig {
             goal: effective_goal,
             result_table: result_table.clone(),
@@ -2990,6 +3007,11 @@ impl TablePopulatorServiceImpl {
             omit_fields: req.omit_fields,
             auto_define_verification_fields: req
                 .auto_define_verification_fields
+                .or_else(|| {
+                    stored_topic
+                        .as_ref()
+                        .and_then(|t| t.auto_define_verification_fields)
+                })
                 .unwrap_or(defaults.auto_define_verification_fields),
             cleanup_temp_tables: req
                 .cleanup_temp_tables
@@ -3022,11 +3044,16 @@ impl TablePopulatorServiceImpl {
             min_records_target: req.min_records_target,
             min_credibility_score: req
                 .min_credibility_score
+                .or_else(|| stored_topic.as_ref().and_then(|t| t.min_credibility_score))
                 .unwrap_or(self.config.research.autonomous_min_credibility_score),
             require_verification: req
                 .require_verification
+                .or_else(|| stored_topic.as_ref().and_then(|t| t.require_verification))
                 .unwrap_or(defaults.require_verification),
-            enable_enrichment: req.enable_enrichment.unwrap_or(defaults.enable_enrichment),
+            enable_enrichment: req
+                .enable_enrichment
+                .or_else(|| stored_topic.as_ref().and_then(|t| t.enable_enrichment))
+                .unwrap_or(defaults.enable_enrichment),
             fresh_eyes_judge: req.fresh_eyes_judge.unwrap_or(defaults.fresh_eyes_judge),
             audit_provider,
             audit_model,

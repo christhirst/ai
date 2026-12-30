@@ -1473,10 +1473,11 @@ async fn test_research_topics_registry_local_lifecycle_and_monotonic_watermark()
     assert_eq!(w2.total_promoted_records, 7);
     assert_eq!(w2.last_goal_id.as_deref(), Some("goal_2"));
 
-    // Updating topic definition preserves created_at, counters, and newer watermark.
+    // Updating topic definition preserves created_at, initial_start_date, counters, and newer watermark.
     let mut updated_def = rec_a.clone();
     updated_def.topic = "energy_grid".to_string();
     updated_def.description = "Updated description".to_string();
+    updated_def.initial_start_date = Some("2026-02-15".to_string()); // later -> ignored
     updated_def.last_covered_date = Some("2026-01-05".to_string()); // older -> ignored
     updated_def.created_at = "2099-01-01T00:00:00Z".to_string(); // ignored
     let after_def_update = upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &updated_def)
@@ -1484,6 +1485,10 @@ async fn test_research_topics_registry_local_lifecycle_and_monotonic_watermark()
         .unwrap();
     assert_eq!(after_def_update.description, "Updated description");
     assert_eq!(after_def_update.created_at, saved_a.created_at);
+    assert_eq!(
+        after_def_update.initial_start_date.as_deref(),
+        Some("2026-01-01")
+    );
     assert_eq!(
         after_def_update.last_covered_date.as_deref(),
         Some("2026-01-15")
