@@ -699,10 +699,15 @@ Defined in [proto/table_populator.proto](proto/table_populator.proto):
 | `FactCheckEntries` | `FactCheckEntriesRequest` | `FactCheckEntriesResponse` | Audits existing database records against real-time web sources (native search or `tool_search`) and updates status. |
 | `FactCheckEntriesStream` | `FactCheckEntriesRequest` | `stream FactCheckResult` | Streams fact-checking results record-by-record as they are verified. |
 | `RunManagerAgent` | `RunManagerAgentRequest` | `RunManagerAgentResponse` | Runs the `ManagerAgent` orchestrator to delegate subtasks to built-in or custom role sub-agents (in parallel or sequentially) and optionally populate a SurrealDB table. |
-| `RunAutonomousResearch` | `AutonomousResearchRequest` | `AutonomousResearchResponse` | Runs the closed-loop autonomous goal-driven research loop (`plan -> discover -> deduplicate -> evaluate -> enrich -> verify -> promote -> judge`). |
+| `RunAutonomousResearch` | `AutonomousResearchRequest` | `AutonomousResearchResponse` | Runs the closed-loop autonomous goal-driven research loop (`plan -> discover -> deduplicate -> evaluate -> enrich -> verify -> promote -> judge`), loading/saving user-defined topics in `_autonomous_research_topics`. |
 | `RunAutonomousResearchStream` | `AutonomousResearchRequest` | `stream AutonomousProgressEvent` | Streaming variant emitting structured progress events (`goal_started`, `plan_created`, `round_started`, `record_verified`, `record_promoted`, `goal_completed`). |
 | `GetAutonomousResearchStatus` | `GetAutonomousResearchStatusRequest` | `GetAutonomousResearchStatusResponse` | Retrieves persisted checkpoint state, progress counters, and work slices for a goal ID from `state_table` (or `<result_table>_goal_state`). |
 | `VerifyResearchEntries` | `VerifyResearchEntriesRequest` | `VerifyResearchEntriesResponse` | Batch verifies or re-verifies existing records in a result table, appending new timestamps and audit entries to verification history. |
+| `UpsertResearchTopic` | `UpsertResearchTopicRequest` | `UpsertResearchTopicResponse` | Inserts or updates a persistent DB-backed research topic definition in `topics_table` (default `_autonomous_research_topics`), preserving run history and watermarks. |
+| `ListResearchTopics` | `ListResearchTopicsRequest` | `ListResearchTopicsResponse` | Lists DB-backed research topics from `topics_table`, optionally filtering to `enabled_only`. |
+| `GetResearchTopic` | `GetResearchTopicRequest` | `GetResearchTopicResponse` | Retrieves a single research topic definition and watermark metadata by slug. |
+| `DeleteResearchTopic` | `DeleteResearchTopicRequest` | `DeleteResearchTopicResponse` | Deletes a research topic definition by slug from `topics_table`. |
+| `RunResearchTopicUpdate` | `RunResearchTopicUpdateRequest` | `RunResearchTopicUpdateResponse` | Runs incremental autonomous updates across selected `topics` or all enabled topics (`run_all_enabled`), computing the next date window from `last_covered_date` and advancing watermarks. |
 | `UploadSkill` | `UploadSkillRequest` | `UploadSkillResponse` | Uploads (inserts or replaces) a markdown `SKILL.md` playbook into SurrealDB (`_agent_skills`), auto-parsing optional YAML frontmatter (`name:`, `description:`). |
 | `ListSkills` | `ListSkillsRequest` | `ListSkillsResponse` | Lists agent skills stored in SurrealDB (`_agent_skills`), optionally filtered by `enabled_only` or `tag`. |
 | `GetSkill` | `GetSkillRequest` | `GetSkillResponse` | Retrieves a single stored agent skill by name. |
@@ -826,16 +831,15 @@ For long-running, high-recall investigative datasets, the service provides a clo
 2. **`state_table`** (temp table #2; defaults to `<result_table>_goal_state`): Persists `GoalStateRecord` checkpoints, work slices (`pending` / `in_progress` / `completed` / `exhausted` / `failed`), spawn usage, coverage notes, and dead ends so interrupted runs can be inspected (`GetAutonomousResearchStatus`) or resumed (`resume_goal_id`).
 3. **`result_table`**: Holds only verified, schema-conforming records promoted from staging, with optional `cleanup_temp_tables = true` to prune staging rows once converged.
 
-#### Built-in Topic Profiles
+#### DB-Backed Research Topic Registry (`_autonomous_research_topics`)
 
-Specify `topic` (or let the engine infer from `goal`):
+Autonomous research topics are **request-driven and persisted in SurrealDB** — there are no hardcoded domain presets required inside the server. Supply a `topic` slug along with `description`, `discovery_guidance`, `evaluation_criteria`, `enrichment_objectives`, and `recommended_result_fields` in `RunAutonomousResearch` (with `save_topic: true`, the default when `topic` is set), or manage definitions directly with the registry RPCs:
 
-- `homicides`: Murder/manslaughter cases with police, prosecutor, court verdict, conviction charge, and sentence/punishment enrichment.
-- `fires`: Major fires, wildfires, and arson investigations with official cause, casualties, and damage estimates.
-- `party_corruption`: Political party corruption, illegal donations, bribery, kickbacks, and parliamentary/court outcomes.
-- `ngo_public_spending`: Federal/state grants, subsidies, and budget disbursements to NGOs (`Förderkatalog`, `Drucksachen`, `Bundeshaushalt`).
-- `foreign_public_spending`: Foreign aid, development funding, grants vs. loans (`BMZ`, `GIZ`, `KfW`, `OECD`).
-- Custom topic strings fall back cleanly to general investigative criteria while respecting custom `evaluation_criteria`, `enrichment_objectives`, and `result_table_ddl`.
+- `UpsertResearchTopic`: Creates or updates a topic definition in `topics_table` (default `_autonomous_research_topics`), preserving `total_runs`, `total_promoted_records`, and existing run watermarks.
+- `ListResearchTopics`: Lists stored topics (optionally filtered with `enabled_only`).
+- `GetResearchTopic` / `DeleteResearchTopic`: Fetches or deletes a topic definition by normalized slug.
+- **Re-running a saved topic**: Once persisted, `RunAutonomousResearch` allows omitting `result_table` and `goal` when `topic` is set — missing fields are loaded from `_autonomous_research_topics`.
+- **Incremental update jobs (`RunResearchTopicUpdate`)**: Runs sequential incremental updates for specific `topics` or all enabled topics (`run_all_enabled = true`). For each topic, the engine computes the next `[start_date, target_end_date]` window from `last_covered_date` (with optional `overlap_days`), skips topics already covering `target_end_date` unless `force_rerun = true`, and monotonically advances `last_covered_date` after each run.
 
 #### Verification History Fields
 
@@ -852,19 +856,48 @@ When `auto_define_verification_fields = true` (default), `SCHEMAFULL` result tab
 #### CLI Examples (`grpc_client`)
 
 ```bash
-# Run autonomous research with live streaming progress events
+# Run autonomous research with request-provided topic guidance (auto-saved to _autonomous_research_topics)
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --autonomous --stream \
-  --topic homicides \
+  --topic german_homicides \
+  --topics-table _autonomous_research_topics \
+  --save-topic \
   --table german_homicides \
   --candidates-table german_homicides_candidates \
   --state-table german_homicides_goal_state \
+  --discovery-guidance "Search official police press portals, Staatsanwaltschaft releases, and court announcements." \
+  --evaluation-criteria "Confirm incident is a documented homicide in Germany within the date window." \
+  --enrichment-objective "Trace arrest, court verdict, conviction charge, and sentence." \
   --start-date 2020-01-01 --end-date 2026-12-31 --interval yearly \
   --max-rounds 6 --max-spawns-per-round 12 --max-total-spawns 60 \
   --slices-per-round 4 --max-parallel 4 --min-credibility 0.7 \
   --tool-search both --provider qwen --model qwen-plus \
   --audit-provider gemini --audit-model gemini-3.7-flash \
   --prompt "Discover and verify homicides in Germany with court convictions and sentences"
+
+# Manage DB-backed research topics directly
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --upsert-topic --topic energy_grants --table energy_grants \
+  --discovery-guidance "Search official federal subsidy portals and Bundestag Drucksachen." \
+  --evaluation-criteria "Verify granting ministry, recipient, fiscal year, and EUR amount." \
+  --enrichment-objective "Capture approved vs. disbursed EUR amounts and grant identifier." \
+  --start-date 2025-01-01 --min-credibility 0.75 \
+  --prompt "Discover and verify public energy grants in Germany"
+
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --list-topics
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --get-topic energy_grants
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --delete-topic energy_grants
+
+# Run incremental updates for all enabled topics (or pass --topic <slug> for one topic)
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --run-topic-update --all-topics \
+  --target-end-date 2026-12-31 --overlap-days 7 \
+  --max-rounds 4 --tool-search both
+
+# Re-run a saved topic without repeating --table / --prompt
+cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
+  --autonomous --topic energy_grants --no-save-topic \
+  --start-date 2026-01-01 --end-date 2026-03-31
 
 # Check persisted checkpoint status & work slices
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
@@ -879,7 +912,7 @@ cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
 # Re-verify entries older than 30 days (appends new timestamps to verification_dates)
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --verify-entries --table german_homicides \
-  --topic homicides --reverify-older-than-days 30 \
+  --topic german_homicides --reverify-older-than-days 30 \
   --allow-record-enrichment --tool-search both
 ```
 
@@ -887,14 +920,28 @@ cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
 
 Ready-to-use JSON payloads are included under `proto/`:
 
-- [request_autonomous_homicides.json](proto/request_autonomous_homicides.json) — Germany 2000–2026 homicides with conviction/punishment enrichment.
-- [request_autonomous_ngo_spending.json](proto/request_autonomous_ngo_spending.json) — Public spending for NGOs in Germany.
+- [request_autonomous_homicides.json](proto/request_autonomous_homicides.json) — Germany 2000–2026 homicides with explicit domain guidance, criteria, and `save_topic: true`.
+- [request_autonomous_ngo_spending.json](proto/request_autonomous_ngo_spending.json) — Public spending for NGOs in Germany with explicit primary-source guidance and `save_topic: true`.
+- [request_topic_update.json](proto/request_topic_update.json) — Incremental update job running all enabled topics through `target_end_date` with `overlap_days`.
 
 ```bash
+# Run an initial autonomous research job (persists the topic in _autonomous_research_topics)
 grpcurl -plaintext \
   -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64 -w0)" \
   -d @proto/request_autonomous_homicides.json \
   127.0.0.1:50051 table_populator.TablePopulatorService/RunAutonomousResearch
+
+# Run an incremental update across all enabled topics
+grpcurl -plaintext \
+  -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64 -w0)" \
+  -d @proto/request_topic_update.json \
+  127.0.0.1:50051 table_populator.TablePopulatorService/RunResearchTopicUpdate
+
+# List registered topics
+grpcurl -plaintext \
+  -H "authorization: Basic $(printf 'admin:%s' "$ADMIN_PASSWORD" | base64 -w0)" \
+  -d '{"enabled_only": true}' \
+  127.0.0.1:50051 table_populator.TablePopulatorService/ListResearchTopics
 ```
 
 ### External Search & Key Request Fields

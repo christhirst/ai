@@ -76,6 +76,21 @@ service TablePopulatorService {
 
   // Batch verifies or re-verifies existing records in a result table, appending verification date history.
   rpc VerifyResearchEntries (VerifyResearchEntriesRequest) returns (VerifyResearchEntriesResponse);
+
+  // Inserts or updates a persistent DB-backed research topic definition in `topics_table` (default `_autonomous_research_topics`).
+  rpc UpsertResearchTopic (UpsertResearchTopicRequest) returns (UpsertResearchTopicResponse);
+
+  // Lists DB-backed research topics stored in `topics_table`.
+  rpc ListResearchTopics (ListResearchTopicsRequest) returns (ListResearchTopicsResponse);
+
+  // Retrieves a single DB-backed research topic definition by slug.
+  rpc GetResearchTopic (GetResearchTopicRequest) returns (GetResearchTopicResponse);
+
+  // Deletes a DB-backed research topic definition by slug.
+  rpc DeleteResearchTopic (DeleteResearchTopicRequest) returns (DeleteResearchTopicResponse);
+
+  // Runs incremental autonomous updates across selected or all enabled DB-backed research topics.
+  rpc RunResearchTopicUpdate (RunResearchTopicUpdateRequest) returns (RunResearchTopicUpdateResponse);
 }
 
 message PopulateTableRequest {
@@ -553,7 +568,7 @@ message AutonomousResearchRequest {
   optional string candidates_table = 3;
   // Temp table #2 for goal checkpoint state and work slices (defaults to "<result_table>_goal_state").
   optional string state_table = 4;
-  // Optional topic profile (e.g. "homicides", "fires", "party_corruption", "ngo_public_spending", "foreign_public_spending", or custom).
+  // Optional user-defined topic slug loaded from / persisted to `topics_table`.
   optional string topic = 5;
   optional string namespace = 6;
   optional string database = 7;
@@ -613,6 +628,18 @@ message AutonomousResearchRequest {
   optional uint64 timeout_secs = 61;
   repeated string skills = 62;
   repeated AgentRoleSpec custom_roles = 63;
+  // Optional SurrealDB registry table name for topic definitions (defaults to "_autonomous_research_topics").
+  optional string topics_table = 64;
+  // Whether to persist the resolved topic definition into `topics_table` (defaults to true when `topic` is set).
+  optional bool save_topic = 65;
+  // Optional human-readable description stored with the topic definition.
+  optional string description = 66;
+  // Optional domain discovery guidance injected into autonomous discovery prompts and saved with the topic.
+  optional string discovery_guidance = 67;
+  // Optional list of recommended result table field names stored with the topic definition.
+  repeated string recommended_result_fields = 68;
+  // Whether the persisted topic is enabled for incremental update runs (defaults to true).
+  optional bool topic_enabled = 69;
 }
 
 message AutonomousRoundSummaryMsg {
@@ -780,6 +807,188 @@ message VerifyResearchEntriesResponse {
   uint64 unverifiable_count = 7;
   uint64 failed_count = 8;
   repeated VerifiedEntryResult entries = 9;
+  uint64 total_duration_ms = 10;
+  string message = 11;
+}
+
+// Persistent DB-backed research topic definition and incremental update watermark.
+message ResearchTopicMessage {
+  string topic = 1;
+  string goal = 2;
+  string description = 3;
+  string result_table = 4;
+  string candidates_table = 5;
+  string state_table = 6;
+  optional string result_table_ddl = 7;
+  optional string candidates_table_ddl = 8;
+  optional string state_table_ddl = 9;
+  repeated string omit_fields = 10;
+  optional string discovery_guidance = 11;
+  repeated string evaluation_criteria = 12;
+  repeated string enrichment_objectives = 13;
+  repeated string recommended_result_fields = 14;
+  optional string region = 15;
+  optional string default_interval = 16;
+  optional double min_credibility_score = 17;
+  optional bool require_verification = 18;
+  optional bool enable_enrichment = 19;
+  optional bool auto_define_verification_fields = 20;
+  bool enabled = 21;
+  optional string initial_start_date = 22;
+  optional string last_covered_date = 23;
+  optional string last_run_at = 24;
+  optional string last_goal_id = 25;
+  optional string last_run_status = 26;
+  uint64 total_runs = 27;
+  uint64 total_promoted_records = 28;
+  string created_at = 29;
+  string updated_at = 30;
+}
+
+message UpsertResearchTopicRequest {
+  string topic = 1;
+  string goal = 2;
+  string result_table = 3;
+  optional string topics_table = 4;
+  optional string description = 5;
+  optional string candidates_table = 6;
+  optional string state_table = 7;
+  optional string result_table_ddl = 8;
+  optional string candidates_table_ddl = 9;
+  optional string state_table_ddl = 10;
+  repeated string omit_fields = 11;
+  optional string discovery_guidance = 12;
+  repeated string evaluation_criteria = 13;
+  repeated string enrichment_objectives = 14;
+  repeated string recommended_result_fields = 15;
+  optional string region = 16;
+  optional string default_interval = 17;
+  optional double min_credibility_score = 18;
+  optional bool require_verification = 19;
+  optional bool enable_enrichment = 20;
+  optional bool auto_define_verification_fields = 21;
+  optional bool enabled = 22;
+  optional string initial_start_date = 23;
+  optional string last_covered_date = 24;
+  optional string namespace = 25;
+  optional string database = 26;
+}
+
+message UpsertResearchTopicResponse {
+  bool success = 1;
+  ResearchTopicMessage topic = 2;
+  string message = 3;
+}
+
+message ListResearchTopicsRequest {
+  optional string topics_table = 1;
+  optional bool enabled_only = 2;
+  optional string namespace = 3;
+  optional string database = 4;
+}
+
+message ListResearchTopicsResponse {
+  string topics_table = 1;
+  repeated ResearchTopicMessage topics = 2;
+}
+
+message GetResearchTopicRequest {
+  string topic = 1;
+  optional string topics_table = 2;
+  optional string namespace = 3;
+  optional string database = 4;
+}
+
+message GetResearchTopicResponse {
+  bool found = 1;
+  optional ResearchTopicMessage topic = 2;
+}
+
+message DeleteResearchTopicRequest {
+  string topic = 1;
+  optional string topics_table = 2;
+  optional string namespace = 3;
+  optional string database = 4;
+}
+
+message DeleteResearchTopicResponse {
+  bool success = 1;
+  bool deleted = 2;
+  string message = 3;
+}
+
+message RunResearchTopicUpdateRequest {
+  repeated string topics = 1;
+  optional bool run_all_enabled = 2;
+  optional string topics_table = 3;
+  optional string namespace = 4;
+  optional string database = 5;
+  optional string target_end_date = 6;
+  optional string fallback_start_date = 7;
+  optional uint32 overlap_days = 8;
+  optional bool force_rerun = 9;
+  optional string interval = 10;
+  optional uint32 max_rounds = 11;
+  optional uint32 max_spawns_per_round = 12;
+  optional uint32 max_total_spawns = 13;
+  optional uint32 max_parallel = 14;
+  optional uint32 slices_per_round = 15;
+  optional uint32 max_zero_yield_rounds = 16;
+  optional double min_credibility_score = 17;
+  optional bool require_verification = 18;
+  optional bool enable_enrichment = 19;
+  optional bool fresh_eyes_judge = 20;
+  optional string provider = 21;
+  optional string model = 22;
+  optional double temperature = 23;
+  optional string preamble = 24;
+  optional bool enable_grounding = 25;
+  optional string thinking_level = 26;
+  optional string base_url = 27;
+  repeated string fallback_models = 28;
+  optional string audit_provider = 29;
+  optional string audit_model = 30;
+  optional string exa_api_key = 31;
+  optional bool enable_exa = 32;
+  optional string tool_search = 33;
+  optional string tool_search_api_key = 34;
+  optional string octen_api_key = 35;
+  optional bool enable_octen = 36;
+  optional bool enable_literature = 37;
+  optional bool enable_ledger = 38;
+  optional bool verify_citations = 39;
+  optional uint64 timeout_secs = 40;
+  repeated string skills = 41;
+  repeated AgentRoleSpec custom_roles = 42;
+}
+
+message TopicUpdateEntryMsg {
+  string topic = 1;
+  string result_table = 2;
+  optional string window_start_date = 3;
+  optional string window_end_date = 4;
+  optional string previous_covered_date = 5;
+  optional string new_covered_date = 6;
+  bool skipped = 7;
+  bool success = 8;
+  optional string goal_id = 9;
+  string status = 10;
+  uint64 records_promoted = 11;
+  uint64 records_rejected = 12;
+  uint64 duration_ms = 13;
+  string message = 14;
+}
+
+message RunResearchTopicUpdateResponse {
+  bool success = 1;
+  string topics_table = 2;
+  string target_end_date = 3;
+  uint32 topics_processed = 4;
+  uint32 topics_updated = 5;
+  uint32 topics_skipped = 6;
+  uint32 topics_failed = 7;
+  uint64 total_promoted = 8;
+  repeated TopicUpdateEntryMsg results = 9;
   uint64 total_duration_ms = 10;
   string message = 11;
 }

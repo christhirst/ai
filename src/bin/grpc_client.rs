@@ -2,12 +2,14 @@ use ai::agents::resolve_provider_and_model;
 use ai::config::AppConfig;
 use ai::grpc::{
     AgentGrpcClient, AutonomousProgressEvent, AutonomousResearchRequest,
-    AutonomousResearchResponse, ClientAuth, DeleteSkillRequest, ExecuteSurrealQlRequest,
-    GetAutonomousResearchStatusRequest, GetAutonomousResearchStatusResponse, GetSkillRequest,
-    GetTableInfoRequest, ListResearchRunsRequest, ListSkillsRequest, ListTablesRequest,
-    PopulateTableIntervalRequest, PopulateTableRequest, RunManagerAgentRequest,
-    RunManagerAgentResponse, UploadSkillRequest, VerifyResearchEntriesRequest,
-    VerifyResearchEntriesResponse, connect_client_with_auth,
+    AutonomousResearchResponse, ClientAuth, DeleteResearchTopicRequest, DeleteSkillRequest,
+    ExecuteSurrealQlRequest, GetAutonomousResearchStatusRequest,
+    GetAutonomousResearchStatusResponse, GetResearchTopicRequest, GetSkillRequest,
+    GetTableInfoRequest, ListResearchRunsRequest, ListResearchTopicsRequest, ListSkillsRequest,
+    ListTablesRequest, PopulateTableIntervalRequest, PopulateTableRequest, ResearchTopicMessage,
+    RunManagerAgentRequest, RunManagerAgentResponse, RunResearchTopicUpdateRequest,
+    RunResearchTopicUpdateResponse, UploadSkillRequest, UpsertResearchTopicRequest,
+    VerifyResearchEntriesRequest, VerifyResearchEntriesResponse, connect_client_with_auth,
 };
 use clap::Parser;
 
@@ -263,9 +265,69 @@ struct Cli {
     #[arg(long = "autonomous")]
     autonomous: bool,
 
-    /// Topic profile for autonomous research or entry verification (e.g. homicides, fires, party_corruption, ngo_public_spending, foreign_public_spending)
+    /// User-defined topic slug loaded from or persisted to --topics-table (default `_autonomous_research_topics`)
     #[arg(long = "topic")]
     topic: Option<String>,
+
+    /// SurrealDB registry table name for persistent research topic definitions (default `_autonomous_research_topics`)
+    #[arg(long = "topics-table")]
+    topics_table: Option<String>,
+
+    /// Domain discovery guidance injected into autonomous discovery prompts and saved with the topic
+    #[arg(long = "discovery-guidance")]
+    discovery_guidance: Option<String>,
+
+    /// Evaluation criterion for autonomous research or topic upsert (repeatable)
+    #[arg(long = "evaluation-criteria")]
+    evaluation_criteria: Vec<String>,
+
+    /// Enrichment objective for autonomous research or topic upsert (repeatable)
+    #[arg(long = "enrichment-objective")]
+    enrichment_objectives: Vec<String>,
+
+    /// Persist the resolved topic definition into --topics-table during --autonomous runs
+    #[arg(long = "save-topic", conflicts_with = "no_save_topic")]
+    save_topic: bool,
+
+    /// Do not persist the topic definition into --topics-table during --autonomous runs
+    #[arg(long = "no-save-topic", conflicts_with = "save_topic")]
+    no_save_topic: bool,
+
+    /// Insert or update a research topic definition in --topics-table (UpsertResearchTopic RPC)
+    #[arg(long = "upsert-topic")]
+    upsert_topic: bool,
+
+    /// List research topics stored in --topics-table (ListResearchTopics RPC)
+    #[arg(long = "list-topics")]
+    list_topics: bool,
+
+    /// Retrieve a single research topic definition by slug (GetResearchTopic RPC)
+    #[arg(long = "get-topic")]
+    get_topic: Option<String>,
+
+    /// Delete a research topic definition by slug (DeleteResearchTopic RPC)
+    #[arg(long = "delete-topic")]
+    delete_topic: Option<String>,
+
+    /// Run incremental autonomous updates for --topic or --all-topics (RunResearchTopicUpdate RPC)
+    #[arg(long = "run-topic-update")]
+    run_topic_update: bool,
+
+    /// Update all enabled topics in --topics-table when running --run-topic-update
+    #[arg(long = "all-topics")]
+    all_topics: bool,
+
+    /// Target inclusive end date (e.g. "2026-12-31") for --run-topic-update
+    #[arg(long = "target-end-date")]
+    target_end_date: Option<String>,
+
+    /// Number of overlap days before the previous watermark for --run-topic-update
+    #[arg(long = "overlap-days")]
+    overlap_days: Option<u32>,
+
+    /// Re-run incremental update even when the topic watermark already covers --target-end-date
+    #[arg(long = "force-rerun")]
+    force_rerun: bool,
 
     /// Staging candidates table name for autonomous research (defaults to <table_name>_candidates)
     #[arg(long = "candidates-table")]
@@ -597,19 +659,33 @@ fn build_manager_request(
     })
 }
 
+fn resolve_save_topic_flag(cli: &Cli) -> Option<bool> {
+    if cli.save_topic {
+        Some(true)
+    } else if cli.no_save_topic {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn build_autonomous_request(
     cli: &Cli,
     search_flags: &ResolvedSearchFlags,
     fallback_models: Vec<String>,
 ) -> Result<AutonomousResearchRequest, Box<dyn std::error::Error>> {
-    let result_table =
-        non_empty_trimmed(cli.table.as_deref()).ok_or("--table is required with --autonomous")?;
+    let topic = non_empty_trimmed(cli.topic.as_deref());
+    let result_table = non_empty_trimmed(cli.table.as_deref()).unwrap_or_default();
+    if result_table.is_empty() && topic.is_none() {
+        return Err("--table or --topic is required with --autonomous".into());
+    }
     let goal = non_empty_trimmed(cli.prompt.as_deref()).unwrap_or_default();
     let resume_goal_id = non_empty_trimmed(cli.resume_goal_id.as_deref());
     let has_files = !cli.files.is_empty();
-    if goal.is_empty() && resume_goal_id.is_none() && !has_files {
+    if goal.is_empty() && topic.is_none() && resume_goal_id.is_none() && !has_files {
         return Err(
-            "--prompt, --resume-goal-id, or --file is required when --autonomous is set".into(),
+            "--prompt, --topic, --resume-goal-id, or --file is required when --autonomous is set"
+                .into(),
         );
     }
 
@@ -618,7 +694,7 @@ fn build_autonomous_request(
         result_table,
         candidates_table: non_empty_trimmed(cli.candidates_table.as_deref()),
         state_table: non_empty_trimmed(cli.state_table.as_deref()),
-        topic: non_empty_trimmed(cli.topic.as_deref()),
+        topic,
         namespace: cli.namespace.clone(),
         database: cli.database.clone(),
         result_table_ddl: cli.ddl.clone(),
@@ -632,8 +708,18 @@ fn build_autonomous_request(
         end_date: non_empty_trimmed(cli.end_date.as_deref()),
         interval: non_empty_trimmed(cli.interval.as_deref()),
         region: None,
-        evaluation_criteria: Vec::new(),
-        enrichment_objectives: Vec::new(),
+        evaluation_criteria: cli
+            .evaluation_criteria
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        enrichment_objectives: cli
+            .enrichment_objectives
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
         max_rounds: cli.max_rounds,
         max_spawns_per_round: cli.max_spawns_per_round,
         max_total_spawns: cli.max_total_spawns,
@@ -673,6 +759,121 @@ fn build_autonomous_request(
         mcp_bearer_token: non_empty_trimmed(cli.mcp_bearer_token.as_deref()),
         mcp_allowed_tools: parse_role_list(&cli.mcp_allowed_tools),
         target_database: non_empty_trimmed(cli.target_database.as_deref()),
+        enable_ledger: cli.enable_ledger.then_some(true),
+        verify_citations: cli.no_verify_citations.then_some(false),
+        timeout_secs: cli.timeout_secs,
+        skills: parse_role_list(&cli.skills),
+        custom_roles: Vec::new(),
+        topics_table: non_empty_trimmed(cli.topics_table.as_deref()),
+        save_topic: resolve_save_topic_flag(cli),
+        description: None,
+        discovery_guidance: non_empty_trimmed(cli.discovery_guidance.as_deref()),
+        recommended_result_fields: Vec::new(),
+        topic_enabled: None,
+    })
+}
+
+fn build_upsert_topic_request(
+    cli: &Cli,
+) -> Result<UpsertResearchTopicRequest, Box<dyn std::error::Error>> {
+    let topic =
+        non_empty_trimmed(cli.topic.as_deref()).ok_or("--topic is required with --upsert-topic")?;
+    let goal = non_empty_trimmed(cli.prompt.as_deref())
+        .ok_or("--prompt is required with --upsert-topic")?;
+    let result_table =
+        non_empty_trimmed(cli.table.as_deref()).ok_or("--table is required with --upsert-topic")?;
+
+    Ok(UpsertResearchTopicRequest {
+        topic,
+        goal,
+        result_table,
+        topics_table: non_empty_trimmed(cli.topics_table.as_deref()),
+        description: None,
+        candidates_table: non_empty_trimmed(cli.candidates_table.as_deref()),
+        state_table: non_empty_trimmed(cli.state_table.as_deref()),
+        result_table_ddl: cli.ddl.clone(),
+        candidates_table_ddl: None,
+        state_table_ddl: None,
+        omit_fields: cli.omit_fields.clone(),
+        discovery_guidance: non_empty_trimmed(cli.discovery_guidance.as_deref()),
+        evaluation_criteria: cli
+            .evaluation_criteria
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        enrichment_objectives: cli
+            .enrichment_objectives
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        recommended_result_fields: Vec::new(),
+        region: None,
+        default_interval: non_empty_trimmed(cli.interval.as_deref()),
+        min_credibility_score: cli.min_credibility,
+        require_verification: None,
+        enable_enrichment: None,
+        auto_define_verification_fields: None,
+        enabled: Some(true),
+        initial_start_date: non_empty_trimmed(cli.start_date.as_deref()),
+        last_covered_date: non_empty_trimmed(cli.end_date.as_deref()),
+        namespace: cli.namespace.clone(),
+        database: cli.database.clone(),
+    })
+}
+
+fn build_topic_update_request(
+    cli: &Cli,
+    search_flags: &ResolvedSearchFlags,
+    fallback_models: Vec<String>,
+) -> Result<RunResearchTopicUpdateRequest, Box<dyn std::error::Error>> {
+    let topics: Vec<String> = non_empty_trimmed(cli.topic.as_deref())
+        .map(|t| vec![t])
+        .unwrap_or_default();
+    if topics.is_empty() && !cli.all_topics {
+        return Err("--topic or --all-topics is required with --run-topic-update".into());
+    }
+
+    Ok(RunResearchTopicUpdateRequest {
+        topics,
+        run_all_enabled: cli.all_topics.then_some(true),
+        topics_table: non_empty_trimmed(cli.topics_table.as_deref()),
+        namespace: cli.namespace.clone(),
+        database: cli.database.clone(),
+        target_end_date: non_empty_trimmed(cli.target_end_date.as_deref())
+            .or_else(|| non_empty_trimmed(cli.end_date.as_deref())),
+        fallback_start_date: non_empty_trimmed(cli.start_date.as_deref()),
+        overlap_days: cli.overlap_days,
+        force_rerun: cli.force_rerun.then_some(true),
+        interval: non_empty_trimmed(cli.interval.as_deref()),
+        max_rounds: cli.max_rounds,
+        max_spawns_per_round: cli.max_spawns_per_round,
+        max_total_spawns: cli.max_total_spawns,
+        max_parallel: cli.max_parallel,
+        slices_per_round: cli.slices_per_round,
+        max_zero_yield_rounds: None,
+        min_credibility_score: cli.min_credibility,
+        require_verification: None,
+        enable_enrichment: None,
+        fresh_eyes_judge: cli.fresh_eyes.then_some(true),
+        provider: cli.provider.clone(),
+        model: cli.model.clone(),
+        temperature: None,
+        preamble: None,
+        enable_grounding: Some(true),
+        thinking_level: cli.thinking_level.clone(),
+        base_url: cli.base_url.clone(),
+        fallback_models,
+        audit_provider: non_empty_trimmed(cli.audit_provider.as_deref()),
+        audit_model: non_empty_trimmed(cli.audit_model.as_deref()),
+        exa_api_key: cli.exa_api_key.clone(),
+        enable_exa: search_flags.enable_exa,
+        tool_search: cli.tool_search.clone(),
+        tool_search_api_key: cli.tool_search_api_key.clone(),
+        octen_api_key: cli.octen_api_key.clone(),
+        enable_octen: search_flags.enable_octen,
+        enable_literature: cli.literature.then_some(true),
         enable_ledger: cli.enable_ledger.then_some(true),
         verify_citations: cli.no_verify_citations.then_some(false),
         timeout_secs: cli.timeout_secs,
@@ -897,6 +1098,91 @@ fn print_autonomous_status(resp: &GetAutonomousResearchStatusResponse) {
         for de in &resp.dead_ends {
             println!("  - {de}");
         }
+    }
+}
+
+fn print_research_topic(t: &ResearchTopicMessage) {
+    println!(
+        "Topic: {} (enabled={}, total_runs={}, total_promoted={})",
+        t.topic, t.enabled, t.total_runs, t.total_promoted_records
+    );
+    println!("  Goal: {}", t.goal);
+    if !t.description.is_empty() {
+        println!("  Description: {}", t.description);
+    }
+    println!(
+        "  Tables: result='{}', candidates='{}', state='{}'",
+        t.result_table, t.candidates_table, t.state_table
+    );
+    if let Some(ref g) = t.discovery_guidance {
+        println!("  Discovery Guidance: {}", summarize_text(g, 200));
+    }
+    if !t.evaluation_criteria.is_empty() {
+        println!("  Evaluation Criteria ({}):", t.evaluation_criteria.len());
+        for c in &t.evaluation_criteria {
+            println!("    - {c}");
+        }
+    }
+    if !t.enrichment_objectives.is_empty() {
+        println!(
+            "  Enrichment Objectives ({}):",
+            t.enrichment_objectives.len()
+        );
+        for o in &t.enrichment_objectives {
+            println!("    - {o}");
+        }
+    }
+    if !t.recommended_result_fields.is_empty() {
+        println!("  Recommended Fields: {:?}", t.recommended_result_fields);
+    }
+    if t.initial_start_date.is_some() || t.last_covered_date.is_some() {
+        println!(
+            "  Dates: initial_start_date={:?}, last_covered_date={:?}",
+            t.initial_start_date, t.last_covered_date
+        );
+    }
+    if t.last_run_at.is_some() || t.last_run_status.is_some() {
+        println!(
+            "  Last Run: status={:?}, goal_id={:?}, at={:?}",
+            t.last_run_status, t.last_goal_id, t.last_run_at
+        );
+    }
+    println!("  Created: {} | Updated: {}", t.created_at, t.updated_at);
+}
+
+fn print_topic_update_response(resp: &RunResearchTopicUpdateResponse) {
+    println!("\n=== Research Topic Update Response ===");
+    println!(
+        "Success: {} | Table: {} | Target End Date: {}",
+        resp.success, resp.topics_table, resp.target_end_date
+    );
+    println!(
+        "Processed: {} | updated={}, skipped={}, failed={}, total_promoted={}",
+        resp.topics_processed,
+        resp.topics_updated,
+        resp.topics_skipped,
+        resp.topics_failed,
+        resp.total_promoted
+    );
+    println!("Total Duration: {} ms", resp.total_duration_ms);
+    println!("Message: {}", resp.message);
+    for r in &resp.results {
+        println!(
+            "  - {} -> '{}' | status={} skipped={} success={} window={:?}..{:?} covered={:?}->{:?} promoted={} rejected={} ({} ms) | {}",
+            r.topic,
+            r.result_table,
+            r.status,
+            r.skipped,
+            r.success,
+            r.window_start_date,
+            r.window_end_date,
+            r.previous_covered_date,
+            r.new_covered_date,
+            r.records_promoted,
+            r.records_rejected,
+            r.duration_ms,
+            r.message
+        );
     }
 }
 
@@ -1165,6 +1451,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if cli.upsert_topic {
+        let req = build_upsert_topic_request(&cli)?;
+        println!("=== Upserting Research Topic '{}' ===", req.topic);
+        let resp = client.upsert_research_topic(req).await?.into_inner();
+        println!("Success: {}", resp.success);
+        println!("Message: {}", resp.message);
+        if let Some(ref topic) = resp.topic {
+            print_research_topic(topic);
+        }
+        return Ok(());
+    }
+
+    if cli.list_topics {
+        println!("=== Listing Research Topics ===");
+        let resp = client
+            .list_research_topics(ListResearchTopicsRequest {
+                topics_table: non_empty_trimmed(cli.topics_table.as_deref()),
+                enabled_only: Some(false),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        println!(
+            "Topics Table: {} ({} topics)",
+            resp.topics_table,
+            resp.topics.len()
+        );
+        for t in &resp.topics {
+            println!(
+                "  - {} (enabled={}, result_table='{}', last_covered={:?}, runs={}, promoted={}): {}",
+                t.topic,
+                t.enabled,
+                t.result_table,
+                t.last_covered_date,
+                t.total_runs,
+                t.total_promoted_records,
+                summarize_text(&t.goal, 100)
+            );
+        }
+        return Ok(());
+    }
+
+    if let Some(name) = &cli.get_topic {
+        println!("=== Getting Research Topic '{name}' ===");
+        let resp = client
+            .get_research_topic(GetResearchTopicRequest {
+                topic: name.clone(),
+                topics_table: non_empty_trimmed(cli.topics_table.as_deref()),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        if let Some(ref t) = resp.topic {
+            print_research_topic(t);
+        } else {
+            println!("Research topic '{name}' not found.");
+        }
+        return Ok(());
+    }
+
+    if let Some(name) = &cli.delete_topic {
+        println!("=== Deleting Research Topic '{name}' ===");
+        let resp = client
+            .delete_research_topic(DeleteResearchTopicRequest {
+                topic: name.clone(),
+                topics_table: non_empty_trimmed(cli.topics_table.as_deref()),
+                namespace: cli.namespace.clone(),
+                database: cli.database.clone(),
+            })
+            .await?
+            .into_inner();
+        println!("Success: {} | Deleted: {}", resp.success, resp.deleted);
+        println!("Message: {}", resp.message);
+        return Ok(());
+    }
+
     if let Some(goal_id) = &cli.autonomous_status {
         let req = build_autonomous_status_request(&cli, goal_id)?;
         let resp = client
@@ -1221,6 +1585,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if cli.run_topic_update {
+        let req = build_topic_update_request(&cli, &search_flags, fallback_models.clone())?;
+        let label = if req.topics.is_empty() {
+            "all enabled topics".to_string()
+        } else {
+            req.topics.join(", ")
+        };
+        banner_ctx.print_banner("Running Research Topic Update via gRPC", None);
+        println!("Targets: {label}");
+        if let Some(ref tt) = req.topics_table {
+            println!("Topics Table: {tt}");
+        }
+        if let Some(ref end) = req.target_end_date {
+            println!("Target End Date: {end}");
+        }
+        if let Some(od) = req.overlap_days {
+            println!("Overlap Days: {od}");
+        }
+        if req.force_rerun == Some(true) {
+            println!("Force Rerun: true");
+        }
+        let resp = client.run_research_topic_update(req).await?.into_inner();
+        print_topic_update_response(&resp);
+        return Ok(());
+    }
+
     if cli.autonomous {
         let req = build_autonomous_request(&cli, &search_flags, fallback_models.clone())?;
         banner_ctx.print_banner(
@@ -1229,7 +1619,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 "Running Autonomous Research via gRPC"
             },
-            Some(&req.result_table),
+            (!req.result_table.is_empty()).then_some(req.result_table.as_str()),
         );
         if let Some(ref topic) = req.topic {
             println!("Topic: {topic}");
@@ -1821,6 +2211,167 @@ mod tests {
         let bad_verify = Cli::try_parse_from(["grpc_client", "--verify-entries"]).unwrap();
         assert!(
             build_verify_entries_request(&bad_verify, &resolve_search_flags(&bad_verify), vec![])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_cli_parses_topic_registry_and_update_flags() {
+        // Autonomous run with only --topic (reuses saved DB topic) + --no-save-topic
+        let rerun_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--autonomous",
+            "--topic",
+            "energy_grants",
+            "--topics-table",
+            "custom_topics",
+            "--no-save-topic",
+            "--discovery-guidance",
+            "Search official subsidy portals",
+            "--evaluation-criteria",
+            "Must cite primary grant document",
+            "--evaluation-criteria",
+            "Must specify EUR amount",
+            "--enrichment-objective",
+            "Capture recipient legal entity",
+        ])
+        .expect("Failed to parse topic-only --autonomous flags");
+        let rerun_req =
+            build_autonomous_request(&rerun_cli, &resolve_search_flags(&rerun_cli), vec![])
+                .expect("topic-only autonomous request should build");
+        assert_eq!(rerun_req.topic.as_deref(), Some("energy_grants"));
+        assert_eq!(rerun_req.topics_table.as_deref(), Some("custom_topics"));
+        assert_eq!(rerun_req.save_topic, Some(false));
+        assert_eq!(
+            rerun_req.discovery_guidance.as_deref(),
+            Some("Search official subsidy portals")
+        );
+        assert_eq!(
+            rerun_req.evaluation_criteria,
+            vec![
+                "Must cite primary grant document",
+                "Must specify EUR amount"
+            ]
+        );
+        assert_eq!(
+            rerun_req.enrichment_objectives,
+            vec!["Capture recipient legal entity"]
+        );
+        assert!(rerun_req.result_table.is_empty());
+        assert!(rerun_req.goal.is_empty());
+
+        // --save-topic sets Some(true) and conflicts with --no-save-topic
+        let save_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--autonomous",
+            "--topic",
+            "energy_grants",
+            "--save-topic",
+        ])
+        .expect("Failed to parse --save-topic");
+        assert_eq!(resolve_save_topic_flag(&save_cli), Some(true));
+        assert!(
+            Cli::try_parse_from([
+                "grpc_client",
+                "--autonomous",
+                "--topic",
+                "x",
+                "--save-topic",
+                "--no-save-topic",
+            ])
+            .is_err()
+        );
+
+        // --upsert-topic
+        let upsert_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--upsert-topic",
+            "--topic",
+            "grid_outages",
+            "--topics-table",
+            "my_topics",
+            "--table",
+            "grid_outages_tbl",
+            "--prompt",
+            "Track grid outages",
+            "--discovery-guidance",
+            "Query regulator bulletins",
+            "--evaluation-criteria",
+            "Confirmed MW loss",
+            "--enrichment-objective",
+            "Find restoration time",
+            "--start-date",
+            "2025-01-01",
+            "--end-date",
+            "2025-01-31",
+            "--min-credibility",
+            "0.8",
+        ])
+        .expect("Failed to parse --upsert-topic");
+        let upsert_req = build_upsert_topic_request(&upsert_cli).expect("upsert req should build");
+        assert_eq!(upsert_req.topic, "grid_outages");
+        assert_eq!(upsert_req.topics_table.as_deref(), Some("my_topics"));
+        assert_eq!(upsert_req.result_table, "grid_outages_tbl");
+        assert_eq!(upsert_req.goal, "Track grid outages");
+        assert_eq!(
+            upsert_req.discovery_guidance.as_deref(),
+            Some("Query regulator bulletins")
+        );
+        assert_eq!(upsert_req.evaluation_criteria, vec!["Confirmed MW loss"]);
+        assert_eq!(
+            upsert_req.enrichment_objectives,
+            vec!["Find restoration time"]
+        );
+        assert_eq!(upsert_req.initial_start_date.as_deref(), Some("2025-01-01"));
+        assert_eq!(upsert_req.last_covered_date.as_deref(), Some("2025-01-31"));
+        assert_eq!(upsert_req.min_credibility_score, Some(0.8));
+
+        // --list-topics / --get-topic / --delete-topic
+        let mgmt_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--list-topics",
+            "--get-topic",
+            "grid_outages",
+            "--delete-topic",
+            "grid_outages",
+        ])
+        .expect("Failed to parse topic registry flags");
+        assert!(mgmt_cli.list_topics);
+        assert_eq!(mgmt_cli.get_topic.as_deref(), Some("grid_outages"));
+        assert_eq!(mgmt_cli.delete_topic.as_deref(), Some("grid_outages"));
+
+        // --run-topic-update
+        let update_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--run-topic-update",
+            "--all-topics",
+            "--topics-table",
+            "my_topics",
+            "--target-end-date",
+            "2025-02-28",
+            "--overlap-days",
+            "5",
+            "--force-rerun",
+            "--max-rounds",
+            "3",
+            "--tool-search",
+            "both",
+        ])
+        .expect("Failed to parse --run-topic-update");
+        let update_req =
+            build_topic_update_request(&update_cli, &resolve_search_flags(&update_cli), vec![])
+                .expect("update req should build");
+        assert_eq!(update_req.run_all_enabled, Some(true));
+        assert_eq!(update_req.topics_table.as_deref(), Some("my_topics"));
+        assert_eq!(update_req.target_end_date.as_deref(), Some("2025-02-28"));
+        assert_eq!(update_req.overlap_days, Some(5));
+        assert_eq!(update_req.force_rerun, Some(true));
+        assert_eq!(update_req.max_rounds, Some(3));
+
+        // Validation: --run-topic-update without --topic or --all-topics
+        let bad_update = Cli::try_parse_from(["grpc_client", "--run-topic-update"]).unwrap();
+        assert!(
+            build_topic_update_request(&bad_update, &resolve_search_flags(&bad_update), vec![])
                 .is_err()
         );
     }
