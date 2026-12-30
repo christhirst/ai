@@ -1,10 +1,13 @@
 use ai::agents::resolve_provider_and_model;
 use ai::config::AppConfig;
 use ai::grpc::{
-    AgentGrpcClient, ClientAuth, DeleteSkillRequest, ExecuteSurrealQlRequest, GetSkillRequest,
+    AgentGrpcClient, AutonomousProgressEvent, AutonomousResearchRequest,
+    AutonomousResearchResponse, ClientAuth, DeleteSkillRequest, ExecuteSurrealQlRequest,
+    GetAutonomousResearchStatusRequest, GetAutonomousResearchStatusResponse, GetSkillRequest,
     GetTableInfoRequest, ListResearchRunsRequest, ListSkillsRequest, ListTablesRequest,
     PopulateTableIntervalRequest, PopulateTableRequest, RunManagerAgentRequest,
-    RunManagerAgentResponse, UploadSkillRequest, connect_client_with_auth,
+    RunManagerAgentResponse, UploadSkillRequest, VerifyResearchEntriesRequest,
+    VerifyResearchEntriesResponse, connect_client_with_auth,
 };
 use clap::Parser;
 
@@ -255,6 +258,74 @@ struct Cli {
     /// List recent research runs and dead ends from the SurrealDB research ledger
     #[arg(long = "list-research-runs")]
     list_research_runs: bool,
+
+    /// Run autonomous goal-driven multi-round research (RunAutonomousResearch / Stream)
+    #[arg(long = "autonomous")]
+    autonomous: bool,
+
+    /// Topic profile for autonomous research or entry verification (e.g. homicides, fires, party_corruption, ngo_public_spending, foreign_public_spending)
+    #[arg(long = "topic")]
+    topic: Option<String>,
+
+    /// Staging candidates table name for autonomous research (defaults to <table_name>_candidates)
+    #[arg(long = "candidates-table")]
+    candidates_table: Option<String>,
+
+    /// Goal state checkpoint table name for autonomous research (defaults to <table_name>_goal_state)
+    #[arg(long = "state-table")]
+    state_table: Option<String>,
+
+    /// Maximum number of autonomous research rounds
+    #[arg(long = "max-rounds")]
+    max_rounds: Option<u32>,
+
+    /// Maximum sub-agent spawns per autonomous research round
+    #[arg(long = "max-spawns-per-round")]
+    max_spawns_per_round: Option<u32>,
+
+    /// Maximum total sub-agent spawns across an autonomous research run
+    #[arg(long = "max-total-spawns")]
+    max_total_spawns: Option<u32>,
+
+    /// Target number of work slices processed per autonomous research round
+    #[arg(long = "slices-per-round")]
+    slices_per_round: Option<u32>,
+
+    /// Minimum credibility score (0.0 to 1.0) required for autonomous promotion
+    #[arg(long = "min-credibility")]
+    min_credibility: Option<f64>,
+
+    /// Resume a previously checkpointed autonomous research goal by ID
+    #[arg(long = "resume-goal-id")]
+    resume_goal_id: Option<String>,
+
+    /// Clean up staging rows for the goal after convergence
+    #[arg(long = "cleanup-temp-tables")]
+    cleanup_temp_tables: bool,
+
+    /// Fetch persisted checkpoint status and work slices for an autonomous goal ID
+    #[arg(long = "autonomous-status")]
+    autonomous_status: Option<String>,
+
+    /// Batch verify or re-verify existing entries in --table (VerifyResearchEntries RPC)
+    #[arg(long = "verify-entries")]
+    verify_entries: bool,
+
+    /// Verify only entries that have not been verified yet (--verify-entries)
+    #[arg(long = "unverified-only")]
+    unverified_only: bool,
+
+    /// Re-verify entries whose last_verified_at is older than N days (--verify-entries)
+    #[arg(long = "reverify-older-than-days")]
+    reverify_older_than_days: Option<u32>,
+
+    /// Allow the verifier to fill missing/updated fields on existing records (--verify-entries)
+    #[arg(long = "allow-record-enrichment")]
+    allow_record_enrichment: bool,
+
+    /// Stream progress events live (used with --autonomous)
+    #[arg(long = "stream")]
+    stream: bool,
 
     /// Execute arbitrary SurrealQL query
     #[arg(short = 'q', long)]
@@ -526,6 +597,346 @@ fn build_manager_request(
     })
 }
 
+fn build_autonomous_request(
+    cli: &Cli,
+    search_flags: &ResolvedSearchFlags,
+    fallback_models: Vec<String>,
+) -> Result<AutonomousResearchRequest, Box<dyn std::error::Error>> {
+    let result_table =
+        non_empty_trimmed(cli.table.as_deref()).ok_or("--table is required with --autonomous")?;
+    let goal = non_empty_trimmed(cli.prompt.as_deref()).unwrap_or_default();
+    let resume_goal_id = non_empty_trimmed(cli.resume_goal_id.as_deref());
+    let has_files = !cli.files.is_empty();
+    if goal.is_empty() && resume_goal_id.is_none() && !has_files {
+        return Err(
+            "--prompt, --resume-goal-id, or --file is required when --autonomous is set".into(),
+        );
+    }
+
+    Ok(AutonomousResearchRequest {
+        goal,
+        result_table,
+        candidates_table: non_empty_trimmed(cli.candidates_table.as_deref()),
+        state_table: non_empty_trimmed(cli.state_table.as_deref()),
+        topic: non_empty_trimmed(cli.topic.as_deref()),
+        namespace: cli.namespace.clone(),
+        database: cli.database.clone(),
+        result_table_ddl: cli.ddl.clone(),
+        candidates_table_ddl: None,
+        state_table_ddl: None,
+        omit_fields: cli.omit_fields.clone(),
+        auto_define_verification_fields: None,
+        cleanup_temp_tables: cli.cleanup_temp_tables.then_some(true),
+        resume_goal_id,
+        start_date: non_empty_trimmed(cli.start_date.as_deref()),
+        end_date: non_empty_trimmed(cli.end_date.as_deref()),
+        interval: non_empty_trimmed(cli.interval.as_deref()),
+        region: None,
+        evaluation_criteria: Vec::new(),
+        enrichment_objectives: Vec::new(),
+        max_rounds: cli.max_rounds,
+        max_spawns_per_round: cli.max_spawns_per_round,
+        max_total_spawns: cli.max_total_spawns,
+        max_parallel: cli.max_parallel,
+        slices_per_round: cli.slices_per_round,
+        max_zero_yield_rounds: None,
+        min_records_target: None,
+        min_credibility_score: cli.min_credibility,
+        require_verification: None,
+        enable_enrichment: None,
+        fresh_eyes_judge: cli.fresh_eyes.then_some(true),
+        provider: cli.provider.clone(),
+        model: cli.model.clone(),
+        temperature: None,
+        preamble: None,
+        enable_grounding: if has_files { None } else { Some(true) },
+        thinking_level: cli.thinking_level.clone(),
+        base_url: cli.base_url.clone(),
+        fallback_models,
+        audit_provider: non_empty_trimmed(cli.audit_provider.as_deref()),
+        audit_model: non_empty_trimmed(cli.audit_model.as_deref()),
+        s3_connection: cli.s3_connection.clone(),
+        file_names: cli.files.clone(),
+        s3_bucket: cli.s3_bucket.clone(),
+        exa_api_key: cli.exa_api_key.clone(),
+        enable_exa: search_flags.enable_exa,
+        tool_search: cli.tool_search.clone(),
+        tool_search_api_key: cli.tool_search_api_key.clone(),
+        octen_api_key: cli.octen_api_key.clone(),
+        enable_octen: search_flags.enable_octen,
+        enable_literature: cli.literature.then_some(true),
+        enable_mcp: (cli.enable_mcp || non_empty_trimmed(cli.mcp_url.as_deref()).is_some())
+            .then_some(true),
+        mcp_server_url: non_empty_trimmed(cli.mcp_url.as_deref()),
+        mcp_auth_username: non_empty_trimmed(cli.mcp_user.as_deref()),
+        mcp_auth_password: non_empty_trimmed(cli.mcp_password.as_deref()),
+        mcp_bearer_token: non_empty_trimmed(cli.mcp_bearer_token.as_deref()),
+        mcp_allowed_tools: parse_role_list(&cli.mcp_allowed_tools),
+        target_database: non_empty_trimmed(cli.target_database.as_deref()),
+        enable_ledger: cli.enable_ledger.then_some(true),
+        verify_citations: cli.no_verify_citations.then_some(false),
+        timeout_secs: cli.timeout_secs,
+        skills: parse_role_list(&cli.skills),
+        custom_roles: Vec::new(),
+    })
+}
+
+fn build_autonomous_status_request(
+    cli: &Cli,
+    goal_id: &str,
+) -> Result<GetAutonomousResearchStatusRequest, Box<dyn std::error::Error>> {
+    let state_table = non_empty_trimmed(cli.state_table.as_deref()).unwrap_or_default();
+    let result_table = non_empty_trimmed(cli.table.as_deref());
+    if state_table.is_empty() && result_table.is_none() {
+        return Err("--state-table or --table is required with --autonomous-status".into());
+    }
+    Ok(GetAutonomousResearchStatusRequest {
+        goal_id: goal_id.trim().to_string(),
+        state_table,
+        result_table,
+        namespace: cli.namespace.clone(),
+        database: cli.database.clone(),
+    })
+}
+
+fn build_verify_entries_request(
+    cli: &Cli,
+    search_flags: &ResolvedSearchFlags,
+    fallback_models: Vec<String>,
+) -> Result<VerifyResearchEntriesRequest, Box<dyn std::error::Error>> {
+    let result_table =
+        non_empty_trimmed(cli.table.as_deref()).ok_or("--table is required with --verify-entries")?;
+    Ok(VerifyResearchEntriesRequest {
+        result_table,
+        namespace: cli.namespace.clone(),
+        database: cli.database.clone(),
+        record_ids: Vec::new(),
+        unverified_only: cli.unverified_only.then_some(true),
+        reverify_older_than_days: cli.reverify_older_than_days,
+        status_filter: None,
+        limit: None,
+        max_parallel: cli.max_parallel,
+        auto_define_verification_fields: None,
+        allow_record_enrichment: cli.allow_record_enrichment.then_some(true),
+        goal_context: non_empty_trimmed(cli.prompt.as_deref()),
+        topic: non_empty_trimmed(cli.topic.as_deref()),
+        verification_criteria: Vec::new(),
+        provider: cli.provider.clone(),
+        model: cli.model.clone(),
+        temperature: None,
+        preamble: None,
+        enable_grounding: Some(true),
+        thinking_level: cli.thinking_level.clone(),
+        base_url: cli.base_url.clone(),
+        fallback_models,
+        audit_provider: non_empty_trimmed(cli.audit_provider.as_deref()),
+        audit_model: non_empty_trimmed(cli.audit_model.as_deref()),
+        exa_api_key: cli.exa_api_key.clone(),
+        enable_exa: search_flags.enable_exa,
+        tool_search: cli.tool_search.clone(),
+        tool_search_api_key: cli.tool_search_api_key.clone(),
+        octen_api_key: cli.octen_api_key.clone(),
+        enable_octen: search_flags.enable_octen,
+        enable_literature: cli.literature.then_some(true),
+        verify_citations: cli.no_verify_citations.then_some(false),
+    })
+}
+
+fn print_autonomous_response(resp: &AutonomousResearchResponse) {
+    println!("\n=== Autonomous Research Response ===");
+    println!("Success: {} | Status: {}", resp.success, resp.status);
+    println!("Goal ID: {}", resp.goal_id);
+    println!("Topic: {}", resp.topic);
+    println!(
+        "Tables: result='{}', candidates='{}', state='{}'",
+        resp.result_table, resp.candidates_table, resp.state_table
+    );
+    println!(
+        "Rounds Completed: {} | Spawns Used: {} | Duration: {} ms",
+        resp.rounds_completed, resp.total_spawns_used, resp.total_duration_ms
+    );
+    println!(
+        "Totals: discovered={}, evaluated={}, enriched={}, verified={}, promoted={}, rejected={}",
+        resp.total_discovered,
+        resp.total_evaluated,
+        resp.total_enriched,
+        resp.total_verified,
+        resp.total_promoted,
+        resp.total_rejected
+    );
+    println!("Stop Reason: {}", resp.stop_reason);
+    println!("Message: {}", resp.message);
+    if let Some(ref lid) = resp.ledger_run_id {
+        println!("Ledger Run ID: {lid}");
+    }
+    if !resp.rounds.is_empty() {
+        println!("\nRounds ({}):", resp.rounds.len());
+        for r in &resp.rounds {
+            println!(
+                "  - Round {}: slices={}, disc={}, dup={}, eval={}, enr={}, ver={}, prom={}, rej={}, spawns={}, judge={} ({} ms) | {}",
+                r.round,
+                r.slices_processed,
+                r.candidates_discovered,
+                r.duplicates_merged,
+                r.candidates_evaluated,
+                r.candidates_enriched,
+                r.records_verified,
+                r.records_promoted,
+                r.records_rejected,
+                r.spawns_used,
+                r.judge_verdict,
+                r.duration_ms,
+                summarize_text(&r.judge_summary, 140)
+            );
+        }
+    }
+    if !resp.verified_sources.is_empty() {
+        println!("\nVerified Sources ({}):", resp.verified_sources.len());
+        for s in &resp.verified_sources {
+            println!("  - {s}");
+        }
+    }
+    if !resp.unverified_sources.is_empty() {
+        println!(
+            "\nDropped Unverified Sources ({}):",
+            resp.unverified_sources.len()
+        );
+        for s in &resp.unverified_sources {
+            println!("  - {s}");
+        }
+    }
+    if !resp.result_data_json.is_empty() && resp.result_data_json != "[]" {
+        println!("\nResult Records Preview:\n{}", resp.result_data_json);
+    }
+}
+
+fn print_autonomous_event(evt: &AutonomousProgressEvent) {
+    let mut extras = Vec::new();
+    if let Some(ref sid) = evt.slice_id {
+        extras.push(format!("slice={sid}"));
+    }
+    if let Some(ref cid) = evt.candidate_id {
+        extras.push(format!("candidate={cid}"));
+    }
+    if let Some(ref rid) = evt.result_record_id {
+        extras.push(format!("record={rid}"));
+    }
+    let extra_str = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", extras.join(", "))
+    };
+    println!(
+        "[{} | round={} | {} | promoted={} spawns={}{}]: {}",
+        evt.timestamp,
+        evt.round,
+        evt.event_type,
+        evt.promoted_so_far,
+        evt.spawns_used,
+        extra_str,
+        evt.message
+    );
+}
+
+fn print_autonomous_status(resp: &GetAutonomousResearchStatusResponse) {
+    println!("\n=== Autonomous Research Goal Status ===");
+    if !resp.found {
+        println!("Found: false | Goal ID: {}", resp.goal_id);
+        println!("State Table: {}", resp.state_table);
+        println!("Message: {}", resp.message);
+        return;
+    }
+    println!("Found: true | Status: {}", resp.status);
+    println!("Goal ID: {}", resp.goal_id);
+    println!("Goal: {}", resp.goal);
+    println!("Topic: {}", resp.topic);
+    println!(
+        "Tables: result='{}', candidates='{}', state='{}'",
+        resp.result_table, resp.candidates_table, resp.state_table
+    );
+    println!(
+        "Round: {}/{} | Spawns Used: {}",
+        resp.current_round, resp.max_rounds, resp.total_spawns_used
+    );
+    println!(
+        "Counts: discovered={}, evaluated={}, enriched={}, verified={}, promoted={}, rejected={}",
+        resp.discovered_count,
+        resp.evaluated_count,
+        resp.enriched_count,
+        resp.verified_count,
+        resp.promoted_count,
+        resp.rejected_count
+    );
+    if !resp.stop_reason.is_empty() {
+        println!("Stop Reason: {}", resp.stop_reason);
+    }
+    println!("Created: {} | Updated: {}", resp.created_at, resp.updated_at);
+    if !resp.slices.is_empty() {
+        println!("\nWork Slices ({}):", resp.slices.len());
+        for s in &resp.slices {
+            println!(
+                "  - [{}] {} status={} attempts={} found={} focus={}",
+                s.slice_id, s.label, s.status, s.attempts, s.candidates_found, s.query_focus
+            );
+            if let Some(ref err) = s.last_error {
+                println!("      error: {err}");
+            }
+        }
+    }
+    if !resp.coverage_notes.is_empty() {
+        println!("\nCoverage Notes:");
+        for note in &resp.coverage_notes {
+            println!("  - {note}");
+        }
+    }
+    if !resp.dead_ends.is_empty() {
+        println!("\nDead Ends:");
+        for de in &resp.dead_ends {
+            println!("  - {de}");
+        }
+    }
+}
+
+fn print_verify_entries_response(resp: &VerifyResearchEntriesResponse) {
+    println!("\n=== Verify Research Entries Response ===");
+    println!("Success: {} | Table: {}", resp.success, resp.result_table);
+    println!(
+        "Processed: {} | verified={}, partially_verified={}, disputed={}, unverifiable={}, failed={}",
+        resp.total_processed,
+        resp.verified_count,
+        resp.partially_verified_count,
+        resp.disputed_count,
+        resp.unverifiable_count,
+        resp.failed_count
+    );
+    println!("Total Duration: {} ms", resp.total_duration_ms);
+    println!("Message: {}", resp.message);
+    for e in &resp.entries {
+        println!(
+            "  - {} | verdict={} score={:.2} count={} db_updated={} success={} verified_at={}",
+            e.record_id,
+            e.verdict,
+            e.credibility_score,
+            e.verification_count,
+            e.db_updated,
+            e.success,
+            e.verified_at
+        );
+        if !e.verification_dates.is_empty() {
+            println!("      dates: {:?}", e.verification_dates);
+        }
+        if !e.explanation.is_empty() {
+            println!("      explanation: {}", summarize_text(&e.explanation, 160));
+        }
+        if !e.sources.is_empty() {
+            println!("      sources: {:?}", e.sources);
+        }
+        if let Some(ref err) = e.error {
+            println!("      error: {err}");
+        }
+    }
+}
+
 async fn dispatch_populate_table(
     client: &mut AgentGrpcClient,
     req: PopulateTableRequest,
@@ -751,6 +1162,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if let Some(goal_id) = &cli.autonomous_status {
+        let req = build_autonomous_status_request(&cli, goal_id)?;
+        let resp = client
+            .get_autonomous_research_status(req)
+            .await?
+            .into_inner();
+        print_autonomous_status(&resp);
+        return Ok(());
+    }
+
     if let Some(sql) = &cli.query {
         println!("=== Executing SurrealQL Query ===");
         println!("SQL: {sql}");
@@ -785,6 +1206,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         search_flags: &search_flags,
         fallback_models: &fallback_models,
     };
+
+    if cli.verify_entries {
+        let req = build_verify_entries_request(&cli, &search_flags, fallback_models.clone())?;
+        banner_ctx.print_banner("Verifying Research Entries via gRPC", Some(&req.result_table));
+        let resp = client.verify_research_entries(req).await?.into_inner();
+        print_verify_entries_response(&resp);
+        return Ok(());
+    }
+
+    if cli.autonomous {
+        let req = build_autonomous_request(&cli, &search_flags, fallback_models.clone())?;
+        banner_ctx.print_banner(
+            if cli.stream {
+                "Running Autonomous Research (Streaming) via gRPC"
+            } else {
+                "Running Autonomous Research via gRPC"
+            },
+            Some(&req.result_table),
+        );
+        if let Some(ref topic) = req.topic {
+            println!("Topic: {topic}");
+        }
+        if let Some(ref ct) = req.candidates_table {
+            println!("Candidates Table: {ct}");
+        }
+        if let Some(ref st) = req.state_table {
+            println!("State Table: {st}");
+        }
+        if let Some(mr) = req.max_rounds {
+            println!("Max Rounds: {mr}");
+        }
+        if cli.stream {
+            let mut stream = client
+                .run_autonomous_research_stream(req)
+                .await?
+                .into_inner();
+            while let Some(evt) = stream.message().await? {
+                print_autonomous_event(&evt);
+            }
+        } else {
+            let resp = client.run_autonomous_research(req).await?.into_inner();
+            print_autonomous_response(&resp);
+        }
+        return Ok(());
+    }
 
     if cli.manager {
         let req = build_manager_request(&cli, &search_flags, fallback_models.clone())?;
@@ -1233,5 +1699,115 @@ mod tests {
         assert_eq!(skill_cli.get_skill.as_deref(), Some("orx-lit-review"));
         assert_eq!(skill_cli.delete_skill.as_deref(), Some("orx-lit-review"));
         assert!(skill_cli.list_research_runs);
+    }
+
+    #[test]
+    fn test_cli_parses_autonomous_and_verify_flags() {
+        let cli = Cli::try_parse_from([
+            "grpc_client",
+            "--autonomous",
+            "--stream",
+            "--topic",
+            "homicides",
+            "--table",
+            "german_homicides",
+            "--candidates-table",
+            "homicides_cand",
+            "--state-table",
+            "homicides_state",
+            "--prompt",
+            "Find homicides in Germany 2000-2026",
+            "--max-rounds",
+            "6",
+            "--max-spawns-per-round",
+            "10",
+            "--max-total-spawns",
+            "50",
+            "--slices-per-round",
+            "3",
+            "--max-parallel",
+            "2",
+            "--min-credibility",
+            "0.75",
+            "--resume-goal-id",
+            "goal_123",
+            "--cleanup-temp-tables",
+            "--audit-provider",
+            "gemini",
+            "--audit-model",
+            "gemini-3.7-flash",
+            "--tool-search",
+            "both",
+        ])
+        .expect("Failed to parse autonomous flags");
+
+        assert!(cli.autonomous);
+        assert!(cli.stream);
+        assert!(cli.cleanup_temp_tables);
+        let req = build_autonomous_request(&cli, &resolve_search_flags(&cli), vec!["qwen-turbo".into()])
+            .expect("build_autonomous_request should succeed");
+        assert_eq!(req.topic.as_deref(), Some("homicides"));
+        assert_eq!(req.result_table, "german_homicides");
+        assert_eq!(req.candidates_table.as_deref(), Some("homicides_cand"));
+        assert_eq!(req.state_table.as_deref(), Some("homicides_state"));
+        assert_eq!(req.max_rounds, Some(6));
+        assert_eq!(req.max_spawns_per_round, Some(10));
+        assert_eq!(req.max_total_spawns, Some(50));
+        assert_eq!(req.slices_per_round, Some(3));
+        assert_eq!(req.max_parallel, Some(2));
+        assert_eq!(req.min_credibility_score, Some(0.75));
+        assert_eq!(req.resume_goal_id.as_deref(), Some("goal_123"));
+        assert_eq!(req.cleanup_temp_tables, Some(true));
+        assert_eq!(req.audit_provider.as_deref(), Some("gemini"));
+        assert_eq!(req.audit_model.as_deref(), Some("gemini-3.7-flash"));
+        assert_eq!(req.fallback_models, vec!["qwen-turbo"]);
+
+        let status_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--autonomous-status",
+            "goal_abc",
+            "--table",
+            "german_homicides",
+        ])
+        .expect("Failed to parse --autonomous-status");
+        assert_eq!(status_cli.autonomous_status.as_deref(), Some("goal_abc"));
+        let status_req = build_autonomous_status_request(&status_cli, "goal_abc")
+            .expect("status request should build");
+        assert_eq!(status_req.goal_id, "goal_abc");
+        assert_eq!(status_req.result_table.as_deref(), Some("german_homicides"));
+
+        let verify_cli = Cli::try_parse_from([
+            "grpc_client",
+            "--verify-entries",
+            "--table",
+            "german_homicides",
+            "--topic",
+            "homicides",
+            "--unverified-only",
+            "--reverify-older-than-days",
+            "30",
+            "--allow-record-enrichment",
+            "--max-parallel",
+            "4",
+        ])
+        .expect("Failed to parse --verify-entries flags");
+        assert!(verify_cli.verify_entries);
+        let verify_req =
+            build_verify_entries_request(&verify_cli, &resolve_search_flags(&verify_cli), vec![])
+                .expect("verify request should build");
+        assert_eq!(verify_req.result_table, "german_homicides");
+        assert_eq!(verify_req.topic.as_deref(), Some("homicides"));
+        assert_eq!(verify_req.unverified_only, Some(true));
+        assert_eq!(verify_req.reverify_older_than_days, Some(30));
+        assert_eq!(verify_req.allow_record_enrichment, Some(true));
+        assert_eq!(verify_req.max_parallel, Some(4));
+
+        // Validation: missing table/prompt errors cleanly
+        let bad_auton = Cli::try_parse_from(["grpc_client", "--autonomous", "--table", "t"]).unwrap();
+        assert!(build_autonomous_request(&bad_auton, &resolve_search_flags(&bad_auton), vec![]).is_err());
+        let bad_status = Cli::try_parse_from(["grpc_client", "--autonomous-status", "g1"]).unwrap();
+        assert!(build_autonomous_status_request(&bad_status, "g1").is_err());
+        let bad_verify = Cli::try_parse_from(["grpc_client", "--verify-entries"]).unwrap();
+        assert!(build_verify_entries_request(&bad_verify, &resolve_search_flags(&bad_verify), vec![]).is_err());
     }
 }

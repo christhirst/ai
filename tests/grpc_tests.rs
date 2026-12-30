@@ -4896,3 +4896,507 @@ fn test_resolve_search_tools_with_literature_and_backwards_compat() {
         .unwrap();
     assert!(!use_lit3);
 }
+
+async fn spawn_mock_autonomous_llm_server(
+    result_sources: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let req = read_full_http_request(&mut stream).await;
+            let content = if req.contains("Decompose this autonomous research goal") {
+                json!([{
+                    "slice_id": "s1",
+                    "label": "Berlin 2024",
+                    "query_focus": "Berlin homicide verdict 2024",
+                    "start_date": "2024-01-01",
+                    "end_date": "2024-12-31",
+                    "region_or_scope": "Berlin"
+                }])
+                .to_string()
+            } else if req.contains("Discover all distinct real-world occurrences") {
+                json!({
+                    "occurrences": [{
+                        "title": "Berlin Tiergarten Homicide Case 2024",
+                        "summary": "Confirmed homicide investigated by Berlin police and prosecuted at Landgericht Berlin.",
+                        "occurrence_date": "2024-03-14",
+                        "location": "Berlin",
+                        "entities": ["Landgericht Berlin"],
+                        "source_urls": result_sources
+                    }],
+                    "dead_ends": []
+                })
+                .to_string()
+            } else if req.contains("Evaluate the relevance and credibility") {
+                json!({
+                    "relevance": "high",
+                    "is_relevant": true,
+                    "credibility_score": 0.92,
+                    "verdict": "verified",
+                    "notes": "Matches official scope and date range.",
+                    "follow_up_needed": true,
+                    "follow_up_questions": ["What was the court conviction and sentence?"],
+                    "sources": result_sources
+                })
+                .to_string()
+            } else if req.contains("Research authoritative follow-up details to enrich") {
+                json!({
+                    "conviction_charge": "Mord",
+                    "sentence_punishment": "Lebenslange Freiheitsstrafe",
+                    "sources": result_sources
+                })
+                .to_string()
+            } else if req.contains("Independently verify this record from table") {
+                json!({
+                    "verdict": "verified",
+                    "credibility_score": 0.95,
+                    "explanation": "Confirmed by court and prosecutor press release.",
+                    "sources": result_sources
+                })
+                .to_string()
+            } else if req.contains("expand_slices") {
+                json!({
+                    "verdict": "converged",
+                    "summary": "All slices covered and verified.",
+                    "coverage_notes": ["Berlin 2024 completed"],
+                    "new_slices": []
+                })
+                .to_string()
+            } else {
+                json!({
+                    "verdict": "verified",
+                    "credibility_score": 0.9,
+                    "explanation": "Fallback mock verification.",
+                    "sources": result_sources
+                })
+                .to_string()
+            };
+
+            let body = mock_chat_completion_text("chatcmpl-auton", "mock-auton", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    (addr, shutdown_tx, handle)
+}
+
+async fn spawn_grpc_test_server(
+    ns: &str,
+    db_name: &str,
+    llm_addr: std::net::SocketAddr,
+) -> (
+    std::net::SocketAddr,
+    Arc<AppDb>,
+    tokio::task::JoinHandle<()>,
+) {
+    use ai::config::LocalLlmConfig;
+
+    let db = init_memory_db(ns, db_name).await.unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("mock-auton".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: ns.to_string(),
+            database: db_name.to_string(),
+            username: None,
+            password: None,
+        },
+        grpc: GrpcConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, Arc::clone(&app_db));
+    let server = TablePopulatorServiceServer::new(service);
+    let server_handle = tokio::spawn(async move {
+        let _ = Server::builder().add_service(server).serve(addr).await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(40)).await;
+    (addr, app_db, server_handle)
+}
+
+#[tokio::test]
+async fn test_autonomous_research_validation_errors() {
+    use ai::grpc::AutonomousResearchRequest;
+
+    let (llm_addr, shutdown_tx, llm_handle) = spawn_mock_autonomous_llm_server(vec![]).await;
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("auton_val_ns", "auton_val_db", llm_addr).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    // 1. Empty result_table
+    let err = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            goal: "Find homicides".to_string(),
+            result_table: "   ".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 2. Empty goal without resume_goal_id or file_names
+    let err = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            goal: "  ".to_string(),
+            result_table: "homicides".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 3. Invalid min_credibility_score
+    let err = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            goal: "Find homicides".to_string(),
+            result_table: "homicides".to_string(),
+            min_credibility_score: Some(1.5),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 4. max_rounds == 0
+    let err = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            goal: "Find homicides".to_string(),
+            result_table: "homicides".to_string(),
+            max_rounds: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_autonomous_research_full_roundtrip_and_status() {
+    use ai::grpc::{AutonomousResearchRequest, GetAutonomousResearchStatusRequest};
+
+    let (llm_addr, shutdown_tx, llm_handle) =
+        spawn_mock_autonomous_llm_server(vec!["https://berlin.de/gericht/2024".to_string()]).await;
+    let (grpc_addr, app_db, server_handle) =
+        spawn_grpc_test_server("auton_rt_ns", "auton_rt_db", llm_addr).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let ddl = "DEFINE TABLE IF NOT EXISTS german_homicides SCHEMAFULL; \
+               DEFINE FIELD IF NOT EXISTS title ON TABLE german_homicides TYPE string; \
+               DEFINE FIELD IF NOT EXISTS summary ON TABLE german_homicides TYPE option<string>; \
+               DEFINE FIELD IF NOT EXISTS conviction_charge ON TABLE german_homicides TYPE option<string>; \
+               DEFINE FIELD IF NOT EXISTS sentence_punishment ON TABLE german_homicides TYPE option<string>;";
+
+    let resp = client
+        .run_autonomous_research(AutonomousResearchRequest {
+            goal: "Find verified homicide cases in Berlin 2024 with convictions".to_string(),
+            result_table: "german_homicides".to_string(),
+            candidates_table: Some("gh_candidates".to_string()),
+            state_table: Some("gh_state".to_string()),
+            topic: Some("homicides".to_string()),
+            result_table_ddl: Some(ddl.to_string()),
+            auto_define_verification_fields: Some(true),
+            max_rounds: Some(2),
+            max_spawns_per_round: Some(10),
+            max_total_spawns: Some(20),
+            max_parallel: Some(2),
+            slices_per_round: Some(2),
+            min_credibility_score: Some(0.6),
+            require_verification: Some(true),
+            enable_enrichment: Some(true),
+            fresh_eyes_judge: Some(true),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("RunAutonomousResearch RPC failed")
+        .into_inner();
+
+    assert!(resp.success, "expected converged run, got: {}", resp.message);
+    assert_eq!(resp.status, "converged");
+    assert_eq!(resp.result_table, "german_homicides");
+    assert_eq!(resp.candidates_table, "gh_candidates");
+    assert_eq!(resp.state_table, "gh_state");
+    assert_eq!(resp.topic, "homicides");
+    assert!(resp.total_promoted >= 1);
+    assert!(!resp.goal_id.is_empty());
+
+    // Confirm promoted record carries verification metadata & history
+    let rows = execute_surrealql(&*app_db, "SELECT * FROM german_homicides;")
+        .await
+        .unwrap();
+    let arr = rows.as_array().expect("Expected array of result rows");
+    assert_eq!(arr.len(), 1);
+    let rec = &arr[0];
+    assert_eq!(rec["title"], "Berlin Tiergarten Homicide Case 2024");
+    assert_eq!(rec["conviction_charge"], "Mord");
+    assert_eq!(rec["sentence_punishment"], "Lebenslange Freiheitsstrafe");
+    assert_eq!(rec["verification_status"], "verified");
+    assert_eq!(rec["verification_count"], 1);
+    assert!(rec["last_verified_at"].is_string());
+    assert!(rec["credibility_score"].as_f64().unwrap() >= 0.9);
+    assert_eq!(rec["verification_dates"].as_array().unwrap().len(), 1);
+    assert_eq!(rec["verifications"].as_array().unwrap().len(), 1);
+
+    // GetAutonomousResearchStatus with explicit state_table
+    let status_resp = client
+        .get_autonomous_research_status(GetAutonomousResearchStatusRequest {
+            goal_id: resp.goal_id.clone(),
+            state_table: "gh_state".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("GetAutonomousResearchStatus RPC failed")
+        .into_inner();
+    assert!(status_resp.found);
+    assert_eq!(status_resp.goal_id, resp.goal_id);
+    assert_eq!(status_resp.status, "converged");
+    assert_eq!(status_resp.promoted_count, 1);
+    assert!(!status_resp.slices.is_empty());
+
+    // GetAutonomousResearchStatus not found
+    let missing_resp = client
+        .get_autonomous_research_status(GetAutonomousResearchStatusRequest {
+            goal_id: "goal_does_not_exist".to_string(),
+            state_table: "gh_state".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("Missing status should succeed with found=false")
+        .into_inner();
+    assert!(!missing_resp.found);
+
+    // GetAutonomousResearchStatus default state_table via result_table
+    let default_state_resp = client
+        .get_autonomous_research_status(GetAutonomousResearchStatusRequest {
+            goal_id: "goal_does_not_exist".to_string(),
+            state_table: String::new(),
+            result_table: Some("german_homicides".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("Default state_table lookup should succeed")
+        .into_inner();
+    assert!(!default_state_resp.found);
+    assert_eq!(default_state_resp.state_table, "german_homicides_goal_state");
+
+    // Both state_table and result_table empty -> INVALID_ARGUMENT
+    let invalid_status = client
+        .get_autonomous_research_status(GetAutonomousResearchStatusRequest {
+            goal_id: "g1".to_string(),
+            state_table: String::new(),
+            result_table: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_status.code(), tonic::Code::InvalidArgument);
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_autonomous_research_stream_events() {
+    use ai::grpc::AutonomousResearchRequest;
+
+    let (llm_addr, shutdown_tx, llm_handle) =
+        spawn_mock_autonomous_llm_server(vec!["https://berlin.de/gericht/stream".to_string()])
+            .await;
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("auton_st_ns", "auton_st_db", llm_addr).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let mut stream = client
+        .run_autonomous_research_stream(AutonomousResearchRequest {
+            goal: "Stream Berlin homicides 2024".to_string(),
+            result_table: "stream_homicides".to_string(),
+            topic: Some("homicides".to_string()),
+            max_rounds: Some(2),
+            max_spawns_per_round: Some(10),
+            max_total_spawns: Some(20),
+            max_parallel: Some(2),
+            require_verification: Some(true),
+            enable_enrichment: Some(false),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("RunAutonomousResearchStream RPC failed")
+        .into_inner();
+
+    let mut event_types = Vec::new();
+    while let Some(evt) = stream.message().await.expect("Stream message error") {
+        assert!(!evt.goal_id.is_empty());
+        assert!(!evt.timestamp.is_empty());
+        event_types.push(evt.event_type);
+    }
+
+    assert_eq!(
+        event_types.first().map(String::as_str),
+        Some("goal_started"),
+        "expected goal_started first, got: {event_types:?}"
+    );
+    assert_eq!(
+        event_types.last().map(String::as_str),
+        Some("goal_completed"),
+        "expected goal_completed last, got: {event_types:?}"
+    );
+    assert!(
+        event_types.iter().any(|t| t == "record_promoted"),
+        "expected record_promoted event, got: {event_types:?}"
+    );
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_verify_research_entries_repeated_reverification_appends_dates() {
+    use ai::grpc::VerifyResearchEntriesRequest;
+
+    let (llm_addr, shutdown_tx, llm_handle) =
+        spawn_mock_autonomous_llm_server(vec!["https://example.org/court-report".to_string()])
+            .await;
+    let (grpc_addr, app_db, server_handle) =
+        spawn_grpc_test_server("verify_ns", "verify_db", llm_addr).await;
+
+    execute_surrealql(
+        &*app_db,
+        "DEFINE TABLE verified_cases SCHEMAFULL; \
+         DEFINE FIELD title ON TABLE verified_cases TYPE string; \
+         CREATE verified_cases:case1 SET title = 'Munich Case 2023';",
+    )
+    .await
+    .unwrap();
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let req = VerifyResearchEntriesRequest {
+        result_table: "verified_cases".to_string(),
+        record_ids: vec!["verified_cases:case1".to_string()],
+        auto_define_verification_fields: Some(true),
+        topic: Some("homicides".to_string()),
+        verify_citations: Some(false),
+        provider: Some("local1".to_string()),
+        ..Default::default()
+    };
+
+    // First verification pass
+    let first = client
+        .verify_research_entries(req.clone())
+        .await
+        .expect("First VerifyResearchEntries RPC failed")
+        .into_inner();
+    assert!(first.success);
+    assert_eq!(first.total_processed, 1);
+    assert_eq!(first.verified_count, 1);
+    assert_eq!(first.entries[0].verification_count, 1);
+    assert_eq!(first.entries[0].verification_dates.len(), 1);
+    assert!(first.entries[0].db_updated);
+
+    // Second verification pass — must append a second timestamp
+    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+    let second = client
+        .verify_research_entries(req)
+        .await
+        .expect("Second VerifyResearchEntries RPC failed")
+        .into_inner();
+    assert!(second.success);
+    assert_eq!(second.total_processed, 1);
+    assert_eq!(second.verified_count, 1);
+    assert_eq!(second.entries[0].verification_count, 2);
+    assert_eq!(second.entries[0].verification_dates.len(), 2);
+    assert!(second.entries[0].db_updated);
+
+    // Check DB row directly
+    let rows = execute_surrealql(&*app_db, "SELECT * FROM verified_cases:case1;")
+        .await
+        .unwrap();
+    let row = &rows.as_array().unwrap()[0];
+    assert_eq!(row["verification_count"], 2);
+    assert_eq!(row["verification_dates"].as_array().unwrap().len(), 2);
+    assert_eq!(row["verifications"].as_array().unwrap().len(), 2);
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[test]
+fn test_file_descriptor_set_contains_autonomous_symbols() {
+    let fds = ai::grpc::FILE_DESCRIPTOR_SET;
+    let contains = |needle: &str| fds.windows(needle.len()).any(|w| w == needle.as_bytes());
+    for symbol in [
+        "RunAutonomousResearch",
+        "RunAutonomousResearchStream",
+        "GetAutonomousResearchStatus",
+        "VerifyResearchEntries",
+        "AutonomousResearchRequest",
+        "AutonomousProgressEvent",
+        "VerifyResearchEntriesResponse",
+    ] {
+        assert!(
+            contains(symbol),
+            "FILE_DESCRIPTOR_SET missing symbol '{symbol}'"
+        );
+    }
+}
