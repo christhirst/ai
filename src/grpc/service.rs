@@ -21,17 +21,17 @@ use crate::grpc::intervals::{
 use crate::grpc::pb::table_populator_service_server::TablePopulatorService;
 use crate::grpc::pb::{
     AgentRoleSpec, AgentSkillMessage, AutonomousProgressEvent, AutonomousResearchRequest,
-    AutonomousResearchResponse, AutonomousRoundSummaryMsg, DeleteSkillRequest,
-    DeleteSkillResponse, ExecuteSurrealQlRequest, ExecuteSurrealQlResponse,
-    FactCheckEntriesRequest, FactCheckEntriesResponse, FactCheckResult,
-    GetAutonomousResearchStatusRequest, GetAutonomousResearchStatusResponse, GetSkillRequest,
-    GetSkillResponse, GetTableInfoRequest, GetTableInfoResponse, IntervalIterationResult,
-    ListResearchRunsRequest, ListResearchRunsResponse, ListSkillsRequest, ListSkillsResponse,
-    ListTablesRequest, ListTablesResponse, PopulateTableIntervalRequest,
-    PopulateTableIntervalResponse, PopulateTableRequest, PopulateTableResponse,
-    ResearchDeadEndMessage, ResearchRunMessage, RunManagerAgentRequest, RunManagerAgentResponse,
-    SpawnedRoleRun, UploadSkillRequest, UploadSkillResponse, VerifiedEntryResult,
-    VerifyResearchEntriesRequest, VerifyResearchEntriesResponse, WorkSliceStatusMsg,
+    AutonomousResearchResponse, AutonomousRoundSummaryMsg, DeleteSkillRequest, DeleteSkillResponse,
+    ExecuteSurrealQlRequest, ExecuteSurrealQlResponse, FactCheckEntriesRequest,
+    FactCheckEntriesResponse, FactCheckResult, GetAutonomousResearchStatusRequest,
+    GetAutonomousResearchStatusResponse, GetSkillRequest, GetSkillResponse, GetTableInfoRequest,
+    GetTableInfoResponse, IntervalIterationResult, ListResearchRunsRequest,
+    ListResearchRunsResponse, ListSkillsRequest, ListSkillsResponse, ListTablesRequest,
+    ListTablesResponse, PopulateTableIntervalRequest, PopulateTableIntervalResponse,
+    PopulateTableRequest, PopulateTableResponse, ResearchDeadEndMessage, ResearchRunMessage,
+    RunManagerAgentRequest, RunManagerAgentResponse, SpawnedRoleRun, UploadSkillRequest,
+    UploadSkillResponse, VerifiedEntryResult, VerifyResearchEntriesRequest,
+    VerifyResearchEntriesResponse, WorkSliceStatusMsg,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -2159,9 +2159,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         });
 
         let result = handle.await.map_err(|e| {
-            Status::internal(format!(
-                "RunAutonomousResearch background task failed: {e}"
-            ))
+            Status::internal(format!("RunAutonomousResearch background task failed: {e}"))
         })?;
         disconnect_guard.mark_completed();
         result
@@ -2180,8 +2178,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let (out_tx, out_rx) =
             tokio::sync::mpsc::channel::<Result<AutonomousProgressEvent, Status>>(64);
-        let (evt_tx, mut evt_rx) =
-            tokio::sync::mpsc::channel::<RustAutonomousProgressEvent>(64);
+        let (evt_tx, mut evt_rx) = tokio::sync::mpsc::channel::<RustAutonomousProgressEvent>(64);
 
         let fwd_tx = out_tx.clone();
         let forwarder = tokio::spawn(async move {
@@ -2393,9 +2390,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         });
 
         let result = handle.await.map_err(|e| {
-            Status::internal(format!(
-                "VerifyResearchEntries background task failed: {e}"
-            ))
+            Status::internal(format!("VerifyResearchEntries background task failed: {e}"))
         })?;
         disconnect_guard.mark_completed();
         result

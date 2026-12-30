@@ -280,14 +280,9 @@ pub fn compute_candidate_dedup_key(
     location: Option<&str>,
 ) -> String {
     let mut segments = Vec::new();
-    for raw in [
-        Some(topic),
-        Some(title),
-        occurrence_date,
-        location,
-    ]
-    .into_iter()
-    .flatten()
+    for raw in [Some(topic), Some(title), occurrence_date, location]
+        .into_iter()
+        .flatten()
     {
         let norm = normalize_key_segment(raw);
         if !norm.is_empty() {
@@ -373,7 +368,8 @@ fn format_surreal_record_id(expected_table: &str, raw_id: &str) -> DbResult<Stri
         )
         .into());
     }
-    let safe_table = format_surreal_ident(tb_raw).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    let safe_table = format_surreal_ident(tb_raw)
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
     let unquoted_id = id_raw
         .strip_prefix('`')
@@ -568,11 +564,17 @@ pub async fn save_goal_state(
 
     match db {
         AppDb::Local(local) => {
-            let _ = local
+            match local
                 .query(format!("DELETE FROM {safe_table} WHERE goal_id = $goal_id"))
                 .bind(("goal_id", goal_id.to_string()))
-                .await;
-            let _: Vec<serde_json::Value> = local.insert(state_table).content(vec![cleaned]).await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("does not exist") => {}
+                Err(e) => return Err(Box::new(e)),
+            }
+            let _: Vec<serde_json::Value> =
+                local.insert(state_table).content(vec![cleaned]).await?;
             Ok(())
         }
         AppDb::Remote(remote) => {
@@ -662,12 +664,13 @@ async fn insert_single_json(
             let sql = format!("INSERT INTO {safe_table} {body};");
             let res = remote.query_raw(&sql).await.map_err(to_send_err)?;
             match res {
-                serde_json::Value::Array(arr) => arr
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| format!("Remote insert into '{table}' returned empty array").into()),
+                serde_json::Value::Array(arr) => arr.into_iter().next().ok_or_else(|| {
+                    format!("Remote insert into '{table}' returned empty array").into()
+                }),
                 serde_json::Value::Object(_) => Ok(res),
-                other => Err(format!("Unexpected remote insert response for '{table}': {other}").into()),
+                other => {
+                    Err(format!("Unexpected remote insert response for '{table}': {other}").into())
+                }
             }
         }
     }
@@ -709,12 +712,14 @@ async fn update_record_by_id(
             let sql = format!("UPDATE {safe_rid} {op} {body} RETURN AFTER;");
             let res = remote.query_raw(&sql).await.map_err(to_send_err)?;
             match res {
-                serde_json::Value::Array(arr) => arr
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| format!("Remote update of '{safe_rid}' returned empty array").into()),
+                serde_json::Value::Array(arr) => arr.into_iter().next().ok_or_else(|| {
+                    format!("Remote update of '{safe_rid}' returned empty array").into()
+                }),
                 serde_json::Value::Object(_) => Ok(res),
-                other => Err(format!("Unexpected remote update response for '{safe_rid}': {other}").into()),
+                other => Err(format!(
+                    "Unexpected remote update response for '{safe_rid}': {other}"
+                )
+                .into()),
             }
         }
     }
@@ -793,16 +798,15 @@ pub async fn upsert_candidates(
 
             if let Some(rid) = existing_rid {
                 let payload = serde_json::to_value(&existing)?;
-                let _ = update_record_by_id(db, candidates_table, &rid, payload, false, false)
-                    .await?;
+                let _ =
+                    update_record_by_id(db, candidates_table, &rid, payload, false, false).await?;
             } else {
                 update_candidate(db, candidates_table, &existing).await?;
             }
             merged += 1;
         } else {
             let payload = serde_json::to_value(candidate)?;
-            let _ =
-                insert_single_json(db, candidates_table, &safe_table, payload, false).await?;
+            let _ = insert_single_json(db, candidates_table, &safe_table, payload, false).await?;
             inserted += 1;
         }
     }
@@ -871,15 +875,22 @@ pub async fn update_candidate(
 
     match db {
         AppDb::Local(local) => {
-            let _ = local
+            match local
                 .query(format!(
                     "DELETE FROM {safe_table} WHERE candidate_id = $candidate_id AND goal_id = $goal_id"
                 ))
                 .bind(("candidate_id", candidate.candidate_id.clone()))
                 .bind(("goal_id", candidate.goal_id.clone()))
-                .await;
-            let _: Vec<serde_json::Value> =
-                local.insert(candidates_table).content(vec![cleaned]).await?;
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("does not exist") => {}
+                Err(e) => return Err(Box::new(e)),
+            }
+            let _: Vec<serde_json::Value> = local
+                .insert(candidates_table)
+                .content(vec![cleaned])
+                .await?;
             Ok(())
         }
         AppDb::Remote(remote) => {
@@ -940,7 +951,9 @@ fn filter_payload_fields(
     out
 }
 
-fn extract_existing_verification_dates(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<serde_json::Value> {
+fn extract_existing_verification_dates(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
     match obj.get("verification_dates") {
         Some(serde_json::Value::Array(arr)) => arr.clone(),
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
@@ -1027,10 +1040,7 @@ pub async fn promote_verified_record(
     allowed_fields: &[String],
 ) -> DbResult<(String, serde_json::Value)> {
     let safe_table = format_surreal_ident(result_table)?;
-    let incoming_map = record_payload
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let incoming_map = record_payload.as_object().cloned().unwrap_or_default();
     let filtered_incoming = filter_payload_fields(&incoming_map, allowed_fields, false);
 
     let existing_row = if !dedup_key.trim().is_empty() {
@@ -1163,9 +1173,9 @@ fn parse_verification_timestamp(val: &serde_json::Value) -> Option<chrono::DateT
         return Some(dt.with_timezone(&chrono::Utc));
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-        return date
-            .and_hms_opt(0, 0, 0)
-            .map(|naive| chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc));
+        return date.and_hms_opt(0, 0, 0).map(|naive| {
+            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc)
+        });
     }
     None
 }

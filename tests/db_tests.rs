@@ -895,7 +895,12 @@ async fn test_autonomous_research_staging_state_and_candidates_lifecycle() {
     let state_table = default_state_table("cases");
 
     // Reading before tables exist returns empty / None.
-    assert!(load_goal_state(&db, &state_table, "g1").await.unwrap().is_none());
+    assert!(
+        load_goal_state(&db, &state_table, "g1")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         list_candidates_for_goal(&db, &candidates_table, "g1", None)
             .await
@@ -964,7 +969,12 @@ async fn test_autonomous_research_staging_state_and_candidates_lifecycle() {
     assert_eq!(loaded, state);
 
     // Upsert candidates with duplicates (both within batch and across calls).
-    let dedup = compute_candidate_dedup_key("incidents", "Case Alpha", Some("2025-02-10"), Some("Berlin"));
+    let dedup = compute_candidate_dedup_key(
+        "incidents",
+        "Case Alpha",
+        Some("2025-02-10"),
+        Some("Berlin"),
+    );
     let c1 = CandidateOccurrence {
         candidate_id: "c1".to_string(),
         goal_id: "g1".to_string(),
@@ -1025,7 +1035,10 @@ async fn test_autonomous_research_staging_state_and_candidates_lifecycle() {
     );
     assert_eq!(
         g1_cands[0].unverified_source_urls,
-        vec!["https://unverified.example/1", "https://unverified.example/2"]
+        vec![
+            "https://unverified.example/1",
+            "https://unverified.example/2"
+        ]
     );
     assert_eq!(g1_cands[0].entities, vec!["Entity A", "Entity B"]);
     assert_eq!(
@@ -1070,7 +1083,12 @@ async fn test_autonomous_research_staging_state_and_candidates_lifecycle() {
     cleanup_goal_temp_data(&db, &candidates_table, &state_table, "g1")
         .await
         .unwrap();
-    assert!(load_goal_state(&db, &state_table, "g1").await.unwrap().is_none());
+    assert!(
+        load_goal_state(&db, &state_table, "g1")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         list_candidates_for_goal(&db, &candidates_table, "g1", None)
             .await
@@ -1230,16 +1248,10 @@ async fn test_autonomous_research_schemafull_verification_and_promotion() {
     updates.insert("outcome".to_string(), serde_json::json!("Appealed"));
     updates.insert("disallowed".to_string(), serde_json::json!("ignored"));
 
-    let reverified = record_verification_on_result_entry(
-        &db,
-        "cases",
-        &rid1,
-        &v3,
-        Some(&updates),
-        &allowed,
-    )
-    .await
-    .unwrap();
+    let reverified =
+        record_verification_on_result_entry(&db, "cases", &rid1, &v3, Some(&updates), &allowed)
+            .await
+            .unwrap();
     assert_eq!(reverified["verification_count"], 3);
     assert_eq!(reverified["verification_status"], "disputed");
     assert_eq!(reverified["outcome"], "Appealed");
@@ -1259,9 +1271,10 @@ async fn test_autonomous_research_schemafull_verification_and_promotion() {
     .unwrap();
 
     // Query tests
-    let unverified = query_result_entries_for_verification(&db, "cases", &[], true, None, None, None)
-        .await
-        .unwrap();
+    let unverified =
+        query_result_entries_for_verification(&db, "cases", &[], true, None, None, None)
+            .await
+            .unwrap();
     assert_eq!(unverified.len(), 1);
     assert_eq!(unverified[0]["title"], "Unverified Case");
 
@@ -1279,9 +1292,10 @@ async fn test_autonomous_research_schemafull_verification_and_promotion() {
     assert_eq!(disputed.len(), 1);
     assert_eq!(disputed[0]["title"], "Case One");
 
-    let stale = query_result_entries_for_verification(&db, "cases", &[], false, Some(7), None, None)
-        .await
-        .unwrap();
+    let stale =
+        query_result_entries_for_verification(&db, "cases", &[], false, Some(7), None, None)
+            .await
+            .unwrap();
     // Case One was just re-verified (`now_ts`), so only Unverified Case (no last_verified_at) matches.
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0]["title"], "Unverified Case");

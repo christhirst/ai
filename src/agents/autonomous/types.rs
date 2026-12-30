@@ -221,11 +221,7 @@ impl AutonomousGoalConfig {
         self
     }
 
-    pub fn with_audit_routing(
-        mut self,
-        provider: Option<String>,
-        model: Option<String>,
-    ) -> Self {
+    pub fn with_audit_routing(mut self, provider: Option<String>, model: Option<String>) -> Self {
         self.audit_provider = provider;
         self.audit_model = model;
         self

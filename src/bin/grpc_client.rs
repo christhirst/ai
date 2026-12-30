@@ -704,8 +704,8 @@ fn build_verify_entries_request(
     search_flags: &ResolvedSearchFlags,
     fallback_models: Vec<String>,
 ) -> Result<VerifyResearchEntriesRequest, Box<dyn std::error::Error>> {
-    let result_table =
-        non_empty_trimmed(cli.table.as_deref()).ok_or("--table is required with --verify-entries")?;
+    let result_table = non_empty_trimmed(cli.table.as_deref())
+        .ok_or("--table is required with --verify-entries")?;
     Ok(VerifyResearchEntriesRequest {
         result_table,
         namespace: cli.namespace.clone(),
@@ -870,7 +870,10 @@ fn print_autonomous_status(resp: &GetAutonomousResearchStatusResponse) {
     if !resp.stop_reason.is_empty() {
         println!("Stop Reason: {}", resp.stop_reason);
     }
-    println!("Created: {} | Updated: {}", resp.created_at, resp.updated_at);
+    println!(
+        "Created: {} | Updated: {}",
+        resp.created_at, resp.updated_at
+    );
     if !resp.slices.is_empty() {
         println!("\nWork Slices ({}):", resp.slices.len());
         for s in &resp.slices {
@@ -1209,7 +1212,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if cli.verify_entries {
         let req = build_verify_entries_request(&cli, &search_flags, fallback_models.clone())?;
-        banner_ctx.print_banner("Verifying Research Entries via gRPC", Some(&req.result_table));
+        banner_ctx.print_banner(
+            "Verifying Research Entries via gRPC",
+            Some(&req.result_table),
+        );
         let resp = client.verify_research_entries(req).await?.into_inner();
         print_verify_entries_response(&resp);
         return Ok(());
@@ -1744,8 +1750,9 @@ mod tests {
         assert!(cli.autonomous);
         assert!(cli.stream);
         assert!(cli.cleanup_temp_tables);
-        let req = build_autonomous_request(&cli, &resolve_search_flags(&cli), vec!["qwen-turbo".into()])
-            .expect("build_autonomous_request should succeed");
+        let req =
+            build_autonomous_request(&cli, &resolve_search_flags(&cli), vec!["qwen-turbo".into()])
+                .expect("build_autonomous_request should succeed");
         assert_eq!(req.topic.as_deref(), Some("homicides"));
         assert_eq!(req.result_table, "german_homicides");
         assert_eq!(req.candidates_table.as_deref(), Some("homicides_cand"));
@@ -1803,11 +1810,18 @@ mod tests {
         assert_eq!(verify_req.max_parallel, Some(4));
 
         // Validation: missing table/prompt errors cleanly
-        let bad_auton = Cli::try_parse_from(["grpc_client", "--autonomous", "--table", "t"]).unwrap();
-        assert!(build_autonomous_request(&bad_auton, &resolve_search_flags(&bad_auton), vec![]).is_err());
+        let bad_auton =
+            Cli::try_parse_from(["grpc_client", "--autonomous", "--table", "t"]).unwrap();
+        assert!(
+            build_autonomous_request(&bad_auton, &resolve_search_flags(&bad_auton), vec![])
+                .is_err()
+        );
         let bad_status = Cli::try_parse_from(["grpc_client", "--autonomous-status", "g1"]).unwrap();
         assert!(build_autonomous_status_request(&bad_status, "g1").is_err());
         let bad_verify = Cli::try_parse_from(["grpc_client", "--verify-entries"]).unwrap();
-        assert!(build_verify_entries_request(&bad_verify, &resolve_search_flags(&bad_verify), vec![]).is_err());
+        assert!(
+            build_verify_entries_request(&bad_verify, &resolve_search_flags(&bad_verify), vec![])
+                .is_err()
+        );
     }
 }

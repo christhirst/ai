@@ -7,16 +7,19 @@ use crate::agents::autonomous::types::{
 };
 use crate::agents::error::AgentError;
 use crate::agents::evidence::EvidenceLedger;
+use crate::agents::fact_checker::{
+    clamp_credibility_score, normalize_verification_verdict, parse_credibility_score,
+};
 use crate::agents::manager::{LlmRoleExecutor, RoleExecutor, RoleRegistry, RoleTaskRequest};
-use crate::agents::runtime::{AgentRunOptions, ExhaustedModelTracker, parse_json_response};
+use crate::agents::runtime::{AgentRunOptions, parse_json_response};
 use crate::config::AppConfig;
 use crate::db::{
-    AppDb, CandidateOccurrence, CandidateStageStatus, GoalStateRecord, GoalStatus,
-    ResearchDeadEnd, ResearchRunEntry, VERIFICATION_FIELD_NAMES, VerificationEntry, WorkSlice,
-    WorkSliceStatus, cleanup_goal_temp_data, compute_candidate_dedup_key, default_candidates_table,
+    AppDb, CandidateOccurrence, CandidateStageStatus, GoalStateRecord, GoalStatus, ResearchDeadEnd,
+    ResearchRunEntry, VERIFICATION_FIELD_NAMES, VerificationEntry, WorkSlice, WorkSliceStatus,
+    cleanup_goal_temp_data, compute_candidate_dedup_key, default_candidates_table,
     default_state_table, ensure_result_verification_fields, ensure_staging_tables,
     execute_surrealql, extract_record_id_string, format_surreal_ident, get_skill,
-    get_table_schema_summary, load_goal_state, list_candidates_for_goal, promote_verified_record,
+    get_table_schema_summary, list_candidates_for_goal, load_goal_state, promote_verified_record,
     query_dead_ends, query_result_entries_for_verification, record_dead_end, record_research_run,
     record_verification_on_result_entry, save_goal_state, set_table_comment, update_candidate,
     upsert_candidates,
@@ -54,28 +57,6 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
     opt.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-}
-
-fn clamp_score(val: Option<&Value>, default_val: f64) -> f64 {
-    let raw = match val {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    };
-    match raw {
-        Some(score) if score.is_finite() => score.clamp(0.0, 1.0),
-        _ => default_val.clamp(0.0, 1.0),
-    }
-}
-
-fn normalize_verdict(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "verified" | "confirmed" => "verified".to_string(),
-        "partially_verified" | "partial" => "partially_verified".to_string(),
-        "disputed" | "refuted" | "false" => "disputed".to_string(),
-        "unverifiable" | "unknown" => "unverifiable".to_string(),
-        _ => "unverifiable".to_string(),
-    }
 }
 
 fn is_empty_object(val: &Value) -> bool {
@@ -435,14 +416,8 @@ impl AutonomousResearchEngine {
         );
 
         // Share ONE ExhaustedModelTracker and ONE EvidenceLedger across the entire run.
-        let exhausted_tracker = options
-            .exhausted_models
-            .clone()
-            .unwrap_or_else(ExhaustedModelTracker::new);
-        let evidence_ledger = options
-            .evidence_ledger
-            .clone()
-            .unwrap_or_else(EvidenceLedger::new);
+        let exhausted_tracker = options.exhausted_models.clone().unwrap_or_default();
+        let evidence_ledger = options.evidence_ledger.clone().unwrap_or_default();
         let mut base_options = options.clone();
         base_options.exhausted_models = Some(exhausted_tracker);
         base_options.evidence_ledger = Some(evidence_ledger.clone());
@@ -483,7 +458,8 @@ impl AutonomousResearchEngine {
         };
 
         let skills_context = self.load_preloaded_skills(&goal_cfg.preload_skills).await?;
-        let shared_context = build_shared_context(&topic, goal_cfg, &dead_ends_context, &skills_context);
+        let shared_context =
+            build_shared_context(&topic, goal_cfg, &dead_ends_context, &skills_context);
 
         save_goal_state(&self.db, &state_table, &state)
             .await
@@ -498,7 +474,10 @@ impl AutonomousResearchEngine {
             .emit(
                 "goal_started",
                 state.current_round,
-                format!("Started autonomous research goal '{}' (topic: {})", state.goal_id, topic.canonical_name),
+                format!(
+                    "Started autonomous research goal '{}' (topic: {})",
+                    state.goal_id, topic.canonical_name
+                ),
                 None,
                 None,
                 None,
@@ -517,7 +496,14 @@ impl AutonomousResearchEngine {
         // Planning phase if no slices exist yet.
         if state.slices.is_empty() {
             let slices = self
-                .build_initial_plan(goal_cfg, &topic, &registry, &base_options, &shared_context, &mut state)
+                .build_initial_plan(
+                    goal_cfg,
+                    &topic,
+                    &registry,
+                    &base_options,
+                    &shared_context,
+                    &mut state,
+                )
                 .await?;
             state.slices = slices;
             state.updated_at = now_rfc3339();
@@ -738,9 +724,8 @@ impl AutonomousResearchEngine {
             }
             if pending_after_judge == 0 && round_promoted == 0 && new_slices_added == 0 {
                 state.status = GoalStatus::Converged;
-                state.stop_reason = format!(
-                    "All slices processed with no new promotions after round {round}"
-                );
+                state.stop_reason =
+                    format!("All slices processed with no new promotions after round {round}");
                 break;
             }
             if consecutive_zero_yield_rounds >= goal_cfg.max_zero_yield_rounds.max(1)
@@ -940,11 +925,11 @@ impl AutonomousResearchEngine {
             .cloned()
             .ok_or_else(|| AgentError::RoleNotFound("record_verifier".into()))?;
 
-        let shared_tracker = options
-            .exhausted_models
-            .clone()
-            .unwrap_or_else(ExhaustedModelTracker::new);
-        let topic = verify_cfg.topic.as_deref().map(|t| resolve_topic_profile(Some(t), ""));
+        let shared_tracker = options.exhausted_models.clone().unwrap_or_default();
+        let topic = verify_cfg
+            .topic
+            .as_deref()
+            .map(|t| resolve_topic_profile(Some(t), ""));
         let semaphore = Arc::new(Semaphore::new(verify_cfg.max_parallel.max(1) as usize));
         let total = records.len();
 
@@ -1158,8 +1143,8 @@ impl AutonomousResearchEngine {
 
         let mut ordered: Vec<Option<VerifiedEntryReport>> = vec![None; total];
         while let Some(joined) = join_set.join_next().await {
-            let (idx, report) = joined
-                .map_err(|e| AgentError::Execution(format!("Verifier task failed: {e}")))?;
+            let (idx, report) =
+                joined.map_err(|e| AgentError::Execution(format!("Verifier task failed: {e}")))?;
             ordered[idx] = Some(report);
         }
 
@@ -1314,11 +1299,7 @@ impl AutonomousResearchEngine {
         })
     }
 
-    async fn load_past_dead_ends(
-        &self,
-        topic_name: &str,
-        state: &mut GoalStateRecord,
-    ) -> String {
+    async fn load_past_dead_ends(&self, topic_name: &str, state: &mut GoalStateRecord) -> String {
         let entries = query_dead_ends(&self.db, Some(topic_name), 30)
             .await
             .map_err(|e| e.to_string())
@@ -1432,7 +1413,9 @@ impl AutonomousResearchEngine {
                     if !parsed.is_empty() {
                         return Ok(parsed);
                     }
-                    tracing::warn!("goal_planner returned empty/malformed slices; using default single slice");
+                    tracing::warn!(
+                        "goal_planner returned empty/malformed slices; using default single slice"
+                    );
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "goal_planner failed; falling back to default single slice");
@@ -1620,8 +1603,9 @@ impl AutonomousResearchEngine {
                                 source: format!("slice:{}", task_res.slice_id),
                                 created_at: now_rfc3339(),
                             };
-                            if let Err(err) =
-                                record_dead_end(&self.db, &de).await.map_err(|e| e.to_string())
+                            if let Err(err) = record_dead_end(&self.db, &de)
+                                .await
+                                .map_err(|e| e.to_string())
                             {
                                 tracing::warn!(error = %err, "Failed to record dead end");
                             }
@@ -1798,8 +1782,11 @@ impl AutonomousResearchEngine {
             match task_res.outcome {
                 Ok(parsed) => {
                     evaluated_count += 1;
-                    let (verified_urls, dropped_urls) =
-                        check_urls(evidence_ledger, parsed.sources, base_options.verify_citations);
+                    let (verified_urls, dropped_urls) = check_urls(
+                        evidence_ledger,
+                        parsed.sources,
+                        base_options.verify_citations,
+                    );
                     merge_unique_strings(&mut cand.source_urls, &verified_urls);
                     merge_unique_strings(&mut cand.unverified_source_urls, &dropped_urls);
 
@@ -2063,8 +2050,7 @@ impl AutonomousResearchEngine {
         let ready: Vec<CandidateOccurrence> = candidates
             .into_iter()
             .filter(|c| {
-                let score_ok =
-                    c.credibility_score.unwrap_or(0.0) >= goal_cfg.min_credibility_score;
+                let score_ok = c.credibility_score.unwrap_or(0.0) >= goal_cfg.min_credibility_score;
                 let stage_ready = c.stage_status == CandidateStageStatus::Enriched
                     || !goal_cfg.enable_enrichment
                     || !candidate_needs_enrichment(c, topic_has_enrichment);
@@ -2079,6 +2065,14 @@ impl AutonomousResearchEngine {
         let verifier_spec = registry.get_by_name("record_verifier").cloned();
         let extractor_spec = registry.get_by_name("extractor").cloned();
         let verification_set: HashSet<&str> = VERIFICATION_FIELD_NAMES.iter().copied().collect();
+        let omit_fields: HashSet<String> = goal_cfg
+            .omit_fields
+            .iter()
+            .map(|f| f.trim().to_ascii_lowercase())
+            .filter(|f| !f.is_empty())
+            .collect();
+        let require_verification = goal_cfg.require_verification;
+        let min_credibility_score = goal_cfg.min_credibility_score;
 
         // Reserve verifier spawns upfront so concurrency cannot overshoot budget.
         let mut scheduled: Vec<(CandidateOccurrence, bool)> = Vec::new();
@@ -2118,6 +2112,7 @@ impl AutonomousResearchEngine {
             let shared_context = shared_context.to_string();
             let verify_citations = base_options.verify_citations;
             let ver_set: HashSet<String> = verification_set.iter().map(|s| s.to_string()).collect();
+            let omit_set = omit_fields.clone();
 
             join_set.spawn(async move {
                 let Ok(_permit) = semaphore.acquire_owned().await else {
@@ -2259,7 +2254,9 @@ impl AutonomousResearchEngine {
                             .credibility_verdict
                             .clone()
                             .unwrap_or_else(|| "verified".to_string()),
-                        credibility_score: cand.credibility_score.unwrap_or(0.0).clamp(0.0, 1.0),
+                        credibility_score: clamp_credibility_score(
+                            cand.credibility_score.unwrap_or(0.0),
+                        ),
                         verifier_role: "credibility_evaluator".to_string(),
                         verifier_model: String::new(),
                         verifier_provider: String::new(),
@@ -2271,13 +2268,30 @@ impl AutonomousResearchEngine {
                 };
 
                 let verdict = verification_entry.verdict.clone();
-                if verdict == "disputed" {
+                let reject_by_gate = verdict == "disputed"
+                    || (require_verification
+                        && (verdict == "unverifiable"
+                            || verification_entry.credibility_score < min_credibility_score));
+                if reject_by_gate {
                     let mut updated_cand = cand;
                     updated_cand.stage_status = CandidateStageStatus::Rejected;
-                    updated_cand.credibility_verdict = Some("disputed".to_string());
+                    updated_cand.credibility_verdict = Some(verdict.clone());
                     updated_cand.credibility_score = Some(verification_entry.credibility_score);
                     updated_cand.updated_at = now_rfc3339();
-                    let _ = update_candidate(&db, &candidates_table, &updated_cand).await;
+                    let update_err = match update_candidate(&db, &candidates_table, &updated_cand)
+                        .await
+                    {
+                        Ok(()) => None,
+                        Err(err) => {
+                            tracing::error!(
+                                candidate_id = %updated_cand.candidate_id,
+                                table = %candidates_table,
+                                error = %err,
+                                "Failed to persist rejected candidate state"
+                            );
+                            Some(format!("Failed to persist rejected candidate state: {err}"))
+                        }
+                    };
                     return PromoteTaskResult {
                         candidate: updated_cand,
                         record_id: None,
@@ -2286,11 +2300,17 @@ impl AutonomousResearchEngine {
                         verification_entry: Some(verification_entry),
                         promoted: false,
                         rejected: true,
-                        error: None,
+                        error: update_err,
                     };
                 }
 
                 let sanitized = if target_fields.is_empty() {
+                    if !omit_set.is_empty() {
+                        payload_map.retain(|k, _| {
+                            ver_set.contains(k.as_str())
+                                || !omit_set.contains(&k.to_ascii_lowercase())
+                        });
+                    }
                     Value::Object(payload_map)
                 } else {
                     sanitize_and_map_records(vec![Value::Object(payload_map)], &target_fields)
@@ -2326,7 +2346,22 @@ impl AutonomousResearchEngine {
                             &verification_entry.unverified_sources,
                         );
                         updated_cand.updated_at = now_rfc3339();
-                        let _ = update_candidate(&db, &candidates_table, &updated_cand).await;
+                        let update_err =
+                            match update_candidate(&db, &candidates_table, &updated_cand).await {
+                                Ok(()) => None,
+                                Err(err) => {
+                                    tracing::error!(
+                                        candidate_id = %updated_cand.candidate_id,
+                                        record_id = %record_id,
+                                        table = %candidates_table,
+                                        error = %err,
+                                        "Failed to persist promoted candidate state"
+                                    );
+                                    Some(format!(
+                                        "Failed to persist promoted candidate state for {record_id}: {err}"
+                                    ))
+                                }
+                            };
 
                         PromoteTaskResult {
                             candidate: updated_cand,
@@ -2336,7 +2371,7 @@ impl AutonomousResearchEngine {
                             verification_entry: Some(verification_entry),
                             promoted: true,
                             rejected: false,
-                            error: None,
+                            error: update_err,
                         }
                     }
                     Err(err) => PromoteTaskResult {
@@ -2356,6 +2391,7 @@ impl AutonomousResearchEngine {
         let mut verified_count = 0u64;
         let mut promoted_count = 0u64;
         let mut rejected_count = 0u64;
+        let mut persistence_err: Option<String> = None;
 
         while let Some(joined) = join_set.join_next().await {
             let res = joined
@@ -2367,6 +2403,9 @@ impl AutonomousResearchEngine {
                     error = %err,
                     "Candidate verification/promotion failed"
                 );
+                if err.starts_with("Failed to persist ") && persistence_err.is_none() {
+                    persistence_err = Some(err.clone());
+                }
             }
 
             if res.verified {
@@ -2429,6 +2468,10 @@ impl AutonomousResearchEngine {
         budget.round_used = final_budget.round_used;
         budget.total_used = final_budget.total_used;
 
+        if let Some(err) = persistence_err {
+            return Err(AgentError::Execution(err));
+        }
+
         Ok((verified_count, promoted_count, rejected_count))
     }
 
@@ -2454,11 +2497,19 @@ impl AutonomousResearchEngine {
         }
 
         let Some(judge_spec) = registry.get_by_name("goal_judge") else {
-            return ("continue".to_string(), "goal_judge role unavailable".to_string(), 0);
+            return (
+                "continue".to_string(),
+                "goal_judge role unavailable".to_string(),
+                0,
+            );
         };
 
         if !budget.try_consume() {
-            return ("continue".to_string(), "Spawn budget exhausted before judge".to_string(), 0);
+            return (
+                "continue".to_string(),
+                "Spawn budget exhausted before judge".to_string(),
+                0,
+            );
         }
 
         let pending_slices: Vec<&WorkSlice> = state
@@ -2514,7 +2565,11 @@ impl AutonomousResearchEngine {
             provider_override: None,
         };
 
-        let out = match self.executor.execute_role(judge_spec, &req, base_options).await {
+        let out = match self
+            .executor
+            .execute_role(judge_spec, &req, base_options)
+            .await
+        {
             Ok(o) => o,
             Err(err) => {
                 tracing::warn!(round, error = %err, "goal_judge failed; defaulting to continue");
@@ -2558,7 +2613,8 @@ impl AutonomousResearchEngine {
             if c.stage_status != CandidateStageStatus::Discovered {
                 evaluated += 1;
             }
-            if c.stage_status == CandidateStageStatus::Enriched || !is_empty_object(&c.enrichment_data)
+            if c.stage_status == CandidateStageStatus::Enriched
+                || !is_empty_object(&c.enrichment_data)
             {
                 enriched += 1;
             }
@@ -2636,7 +2692,11 @@ fn build_shared_context(
     out
 }
 
-fn parse_work_slices(raw: &str, goal_cfg: &AutonomousGoalConfig, start_index: usize) -> Vec<WorkSlice> {
+fn parse_work_slices(
+    raw: &str,
+    goal_cfg: &AutonomousGoalConfig,
+    start_index: usize,
+) -> Vec<WorkSlice> {
     let Ok(val) = parse_json_value_flexible(raw) else {
         return Vec::new();
     };
@@ -2666,8 +2726,9 @@ fn parse_work_slice_array(
         };
         let label = extract_first_string(obj, &["label", "name", "timeframe", "slice_id"])
             .unwrap_or_else(|| format!("slice_{:03}", start_index + offset));
-        let query_focus = extract_first_string(obj, &["query_focus", "focus", "query", "description"])
-            .unwrap_or_else(|| format!("{} [{label}]", goal_cfg.goal.trim()));
+        let query_focus =
+            extract_first_string(obj, &["query_focus", "focus", "query", "description"])
+                .unwrap_or_else(|| format!("{} [{label}]", goal_cfg.goal.trim()));
         let slice_id = extract_first_string(obj, &["slice_id", "id"])
             .unwrap_or_else(|| format!("slice_{:03}", start_index + offset));
         let start_date = extract_first_string(obj, &["start_date", "from"]);
@@ -2696,14 +2757,22 @@ fn parse_work_slice_array(
 fn slice_already_exists(existing: &[WorkSlice], candidate: &WorkSlice) -> bool {
     let cand_label = candidate.label.trim().to_ascii_lowercase();
     let cand_tuple = (
-        candidate.start_date.as_deref().map(|s| s.trim().to_ascii_lowercase()),
-        candidate.end_date.as_deref().map(|s| s.trim().to_ascii_lowercase()),
+        candidate
+            .start_date
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase()),
+        candidate
+            .end_date
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase()),
         candidate.query_focus.trim().to_ascii_lowercase(),
     );
     existing.iter().any(|s| {
         s.label.trim().to_ascii_lowercase() == cand_label
             || (
-                s.start_date.as_deref().map(|v| v.trim().to_ascii_lowercase()),
+                s.start_date
+                    .as_deref()
+                    .map(|v| v.trim().to_ascii_lowercase()),
                 s.end_date.as_deref().map(|v| v.trim().to_ascii_lowercase()),
                 s.query_focus.trim().to_ascii_lowercase(),
             ) == cand_tuple
@@ -2734,7 +2803,9 @@ fn parse_discovery_output(raw: &str) -> Result<ParsedDiscoveryOutput, AgentError
                             }
                         }
                         Value::Object(obj) => {
-                            if let Some(q) = extract_first_string(obj, &["query", "description", "term"]) {
+                            if let Some(q) =
+                                extract_first_string(obj, &["query", "description", "term"])
+                            {
                                 let r = extract_first_string(obj, &["reason", "note"])
                                     .unwrap_or_else(|| "no relevant results".to_string());
                                 dead_ends.push((q, r));
@@ -2786,8 +2857,10 @@ fn build_candidate_from_json(
         .unwrap_or_else(|| "Untitled occurrence".to_string());
     let summary = extract_first_string(map, &["summary", "description", "raw_text", "details"])
         .unwrap_or_else(|| title.clone());
-    let occurrence_date =
-        extract_first_string(map, &["occurrence_date", "incident_date", "event_date", "date"]);
+    let occurrence_date = extract_first_string(
+        map,
+        &["occurrence_date", "incident_date", "event_date", "date"],
+    );
     let location = extract_first_string(map, &["location", "region", "city", "country"]);
     let entities = extract_string_array(map, &["entities", "parties", "involved", "actors"]);
     let raw_sources = extract_string_array(map, &["source_urls", "sources", "url", "source_url"]);
@@ -2836,11 +2909,11 @@ fn parse_eval_output(raw: &str) -> Result<ParsedEvalOutput, AgentError> {
     let val = parse_json_value_flexible(raw)?;
     let obj = match val {
         Value::Object(m) => m,
-        Value::Array(mut a) if !a.is_empty() => a
-            .remove(0)
-            .as_object()
-            .cloned()
-            .ok_or_else(|| AgentError::JsonParse("Evaluation output must be a JSON object".into()))?,
+        Value::Array(mut a) if !a.is_empty() => {
+            a.remove(0).as_object().cloned().ok_or_else(|| {
+                AgentError::JsonParse("Evaluation output must be a JSON object".into())
+            })?
+        }
         _ => {
             return Err(AgentError::JsonParse(
                 "Evaluation output must be a JSON object".into(),
@@ -2851,9 +2924,10 @@ fn parse_eval_output(raw: &str) -> Result<ParsedEvalOutput, AgentError> {
     let verdict = obj
         .get("verdict")
         .and_then(|v| v.as_str())
-        .map(normalize_verdict)
-        .unwrap_or_else(|| "unverifiable".to_string());
-    let credibility_score = clamp_score(obj.get("credibility_score"), 0.0);
+        .map(normalize_verification_verdict)
+        .unwrap_or("unverifiable")
+        .to_string();
+    let credibility_score = parse_credibility_score(obj.get("credibility_score"), 0.0);
     let is_relevant = obj
         .get("is_relevant")
         .and_then(|v| v.as_bool())
@@ -2863,7 +2937,10 @@ fn parse_eval_output(raw: &str) -> Result<ParsedEvalOutput, AgentError> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("relevant")
                 .to_ascii_lowercase();
-            !matches!(rel.as_str(), "irrelevant" | "low" | "false" | "none" | "unrelated")
+            !matches!(
+                rel.as_str(),
+                "irrelevant" | "low" | "false" | "none" | "unrelated"
+            )
         });
     let notes = extract_first_string(&obj, &["notes", "explanation", "reason"]).unwrap_or_default();
     let follow_up_needed = obj
@@ -2888,11 +2965,11 @@ fn parse_enrichment_output(raw: &str) -> Result<(Map<String, Value>, Vec<String>
     let val = parse_json_value_flexible(raw)?;
     let obj = match val {
         Value::Object(m) => m,
-        Value::Array(mut a) if !a.is_empty() => a
-            .remove(0)
-            .as_object()
-            .cloned()
-            .ok_or_else(|| AgentError::JsonParse("Enrichment output must be a JSON object".into()))?,
+        Value::Array(mut a) if !a.is_empty() => {
+            a.remove(0).as_object().cloned().ok_or_else(|| {
+                AgentError::JsonParse("Enrichment output must be a JSON object".into())
+            })?
+        }
         _ => {
             return Err(AgentError::JsonParse(
                 "Enrichment output must be a JSON object".into(),
@@ -2950,7 +3027,8 @@ fn parse_judge_output(
         "expand_slices" | "expand" => "expand_slices".to_string(),
         _ => "continue".to_string(),
     };
-    let summary = extract_first_string(obj, &["summary", "rationale", "reason"]).unwrap_or_default();
+    let summary =
+        extract_first_string(obj, &["summary", "rationale", "reason"]).unwrap_or_default();
     let coverage_notes = extract_string_array(obj, &["coverage_notes", "notes"]);
     let new_slices = obj
         .get("new_slices")
@@ -2991,13 +3069,22 @@ fn build_merged_candidate_payload(cand: &CandidateOccurrence) -> Map<String, Val
             .or_insert_with(|| Value::String(loc.clone()));
     }
     map.insert("topic".to_string(), Value::String(cand.topic.clone()));
-    map.insert("dedup_key".to_string(), Value::String(cand.dedup_key.clone()));
+    map.insert(
+        "dedup_key".to_string(),
+        Value::String(cand.dedup_key.clone()),
+    );
     if !cand.entities.is_empty() {
         map.entry("entities".to_string()).or_insert_with(|| {
             Value::Array(cand.entities.iter().cloned().map(Value::String).collect())
         });
     }
-    let sources_val = Value::Array(cand.source_urls.iter().cloned().map(Value::String).collect());
+    let sources_val = Value::Array(
+        cand.source_urls
+            .iter()
+            .cloned()
+            .map(Value::String)
+            .collect(),
+    );
     map.insert("source_urls".to_string(), sources_val.clone());
     map.insert("sources".to_string(), sources_val);
     if let Some(score) = cand.credibility_score {
@@ -3068,11 +3155,11 @@ fn parse_verifier_output(
     let val = parse_json_value_flexible(raw)?;
     let obj = match val {
         Value::Object(m) => m,
-        Value::Array(mut a) if !a.is_empty() => a
-            .remove(0)
-            .as_object()
-            .cloned()
-            .ok_or_else(|| AgentError::JsonParse("Verifier output must be a JSON object".into()))?,
+        Value::Array(mut a) if !a.is_empty() => {
+            a.remove(0).as_object().cloned().ok_or_else(|| {
+                AgentError::JsonParse("Verifier output must be a JSON object".into())
+            })?
+        }
         _ => {
             return Err(AgentError::JsonParse(
                 "Verifier output must be a JSON object".into(),
@@ -3083,10 +3170,12 @@ fn parse_verifier_output(
     let verdict = obj
         .get("verdict")
         .and_then(|v| v.as_str())
-        .map(normalize_verdict)
-        .unwrap_or_else(|| "unverifiable".to_string());
-    let credibility_score = clamp_score(obj.get("credibility_score"), 0.0);
-    let notes = extract_first_string(&obj, &["explanation", "notes", "summary"]).unwrap_or_default();
+        .map(normalize_verification_verdict)
+        .unwrap_or("unverifiable")
+        .to_string();
+    let credibility_score = parse_credibility_score(obj.get("credibility_score"), 0.0);
+    let notes =
+        extract_first_string(&obj, &["explanation", "notes", "summary"]).unwrap_or_default();
     let raw_sources = extract_string_array(&obj, &["sources", "source_urls"]);
     let (sources, unverified_sources) = check_urls(evidence_ledger, raw_sources, verify_citations);
 

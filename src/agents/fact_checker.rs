@@ -34,25 +34,36 @@ pub struct RecordVerificationOutcome {
     pub verifier_provider: String,
 }
 
-fn normalize_verification_verdict(raw: &str) -> String {
+/// Normalizes a raw verification verdict string into one of:
+/// `"verified"`, `"partially_verified"`, `"disputed"`, or `"unverifiable"`.
+pub fn normalize_verification_verdict(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "verified" | "confirmed" => "verified".to_string(),
-        "partially_verified" | "partial" => "partially_verified".to_string(),
-        "disputed" => "disputed".to_string(),
-        "unverifiable" => "unverifiable".to_string(),
-        _ => "unverifiable".to_string(),
+        "verified" | "confirmed" | "corroborated" | "true" => "verified",
+        "partially_verified" | "partial" | "mostly_verified" | "mixed" => "partially_verified",
+        "disputed" | "refuted" | "false" | "contradicted" | "debunked" => "disputed",
+        _ => "unverifiable",
     }
 }
 
-fn clamp_credibility_score(value: Option<&serde_json::Value>) -> f64 {
+/// Clamps a credibility score to `[0.0, 1.0]`, returning `0.0` for non-finite values.
+pub fn clamp_credibility_score(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Parses an optional JSON credibility score (number or numeric string) and clamps it to `[0.0, 1.0]`.
+pub fn parse_credibility_score(value: Option<&serde_json::Value>, default_val: f64) -> f64 {
     let raw = match value {
         Some(serde_json::Value::Number(n)) => n.as_f64(),
         Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     };
     match raw {
-        Some(score) if score.is_finite() => score.clamp(0.0, 1.0),
-        _ => 0.0,
+        Some(score) if score.is_finite() => clamp_credibility_score(score),
+        _ => clamp_credibility_score(default_val),
     }
 }
 
@@ -248,10 +259,7 @@ impl<'a> FactCheckerAgent<'a> {
         let criteria_section = if criteria_items.is_empty() {
             String::new()
         } else {
-            format!(
-                "\n\nVERIFICATION CRITERIA:\n{}",
-                criteria_items.join("\n")
-            )
+            format!("\n\nVERIFICATION CRITERIA:\n{}", criteria_items.join("\n"))
         };
 
         let enrichment_rules = if allow_enrichment_updates {
@@ -344,9 +352,10 @@ impl<'a> FactCheckerAgent<'a> {
             .get("verdict")
             .and_then(|v| v.as_str())
             .map(normalize_verification_verdict)
-            .unwrap_or_else(|| "unverifiable".to_string());
+            .unwrap_or("unverifiable")
+            .to_string();
 
-        let credibility_score = clamp_credibility_score(first.get("credibility_score"));
+        let credibility_score = parse_credibility_score(first.get("credibility_score"), 0.0);
 
         let explanation = first
             .get("explanation")
@@ -715,12 +724,17 @@ mod tests {
         assert_eq!(verified.verdict, "verified");
         assert_eq!(verified.credibility_score, 1.0);
         assert_eq!(verified.explanation, "Confirmed by court press release.");
-        assert_eq!(verified.sources, vec!["https://court.example.org/verdict-123"]);
+        assert_eq!(
+            verified.sources,
+            vec!["https://court.example.org/verdict-123"]
+        );
         assert!(verified.unverified_sources.is_empty());
         assert_eq!(verified.verifier_model, "qwen-plus");
         assert_eq!(verified.verifier_provider, "qwen");
         assert!(!verified.verified_at.is_empty());
-        let updates = verified.field_updates.expect("field_updates should be present");
+        let updates = verified
+            .field_updates
+            .expect("field_updates should be present");
         assert_eq!(
             updates.get("sentence_summary").and_then(|v| v.as_str()),
             Some("8 years imprisonment")
@@ -749,19 +763,59 @@ mod tests {
     fn test_verify_record_helpers() {
         assert_eq!(normalize_verification_verdict("confirmed"), "verified");
         assert_eq!(normalize_verification_verdict("VERIFIED"), "verified");
-        assert_eq!(normalize_verification_verdict("partial"), "partially_verified");
+        assert_eq!(normalize_verification_verdict("corroborated"), "verified");
+        assert_eq!(normalize_verification_verdict("true"), "verified");
+        assert_eq!(
+            normalize_verification_verdict("partial"),
+            "partially_verified"
+        );
         assert_eq!(
             normalize_verification_verdict("partially_verified"),
             "partially_verified"
         );
+        assert_eq!(
+            normalize_verification_verdict("mostly_verified"),
+            "partially_verified"
+        );
+        assert_eq!(
+            normalize_verification_verdict("mixed"),
+            "partially_verified"
+        );
         assert_eq!(normalize_verification_verdict("disputed"), "disputed");
+        assert_eq!(normalize_verification_verdict("refuted"), "disputed");
+        assert_eq!(normalize_verification_verdict("false"), "disputed");
+        assert_eq!(normalize_verification_verdict("contradicted"), "disputed");
+        assert_eq!(normalize_verification_verdict("debunked"), "disputed");
+        assert_eq!(normalize_verification_verdict("unknown"), "unverifiable");
         assert_eq!(normalize_verification_verdict("unknown_x"), "unverifiable");
 
-        assert_eq!(clamp_credibility_score(Some(&serde_json::json!(1.5))), 1.0);
-        assert_eq!(clamp_credibility_score(Some(&serde_json::json!(-0.2))), 0.0);
-        assert_eq!(clamp_credibility_score(Some(&serde_json::json!(0.73))), 0.73);
-        assert_eq!(clamp_credibility_score(Some(&serde_json::json!("NaN"))), 0.0);
-        assert_eq!(clamp_credibility_score(Some(&serde_json::json!("inf"))), 0.0);
-        assert_eq!(clamp_credibility_score(None), 0.0);
+        assert_eq!(clamp_credibility_score(1.5), 1.0);
+        assert_eq!(clamp_credibility_score(-0.2), 0.0);
+        assert_eq!(clamp_credibility_score(0.73), 0.73);
+        assert_eq!(clamp_credibility_score(f64::NAN), 0.0);
+        assert_eq!(clamp_credibility_score(f64::INFINITY), 0.0);
+
+        assert_eq!(
+            parse_credibility_score(Some(&serde_json::json!(1.5)), 0.0),
+            1.0
+        );
+        assert_eq!(
+            parse_credibility_score(Some(&serde_json::json!(-0.2)), 0.0),
+            0.0
+        );
+        assert_eq!(
+            parse_credibility_score(Some(&serde_json::json!(0.73)), 0.0),
+            0.73
+        );
+        assert_eq!(
+            parse_credibility_score(Some(&serde_json::json!("NaN")), 0.0),
+            0.0
+        );
+        assert_eq!(
+            parse_credibility_score(Some(&serde_json::json!("inf")), 0.0),
+            0.0
+        );
+        assert_eq!(parse_credibility_score(None, 0.0), 0.0);
+        assert_eq!(parse_credibility_score(None, 1.5), 1.0);
     }
 }

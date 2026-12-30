@@ -476,9 +476,7 @@ pub fn build_autonomous_role_registry(
         registry.register(role.clone());
     }
 
-    let provider = audit_provider
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let provider = audit_provider.map(str::trim).filter(|s| !s.is_empty());
     let model = audit_model.map(str::trim).filter(|s| !s.is_empty());
 
     if provider.is_some() || model.is_some() {
@@ -640,7 +638,8 @@ mod tests {
             TopicKind::ForeignPublicSpending
         );
 
-        let fallback = resolve_topic_profile(None, "Catalog historic lighthouses on the Baltic Sea");
+        let fallback =
+            resolve_topic_profile(None, "Catalog historic lighthouses on the Baltic Sea");
         assert_eq!(fallback.kind, TopicKind::Custom("general".into()));
         assert!(!fallback.evaluation_criteria.is_empty());
         assert!(!fallback.enrichment_objectives.is_empty());
@@ -658,11 +657,8 @@ mod tests {
         .with_provider("local1")
         .with_allow_search_tools(true);
 
-        let registry = build_autonomous_role_registry(
-            &[custom_override],
-            Some("qwen"),
-            Some("qwen-max"),
-        );
+        let registry =
+            build_autonomous_role_registry(&[custom_override], Some("qwen"), Some("qwen-max"));
 
         // Default registry must remain unchanged.
         assert_eq!(RoleRegistry::with_defaults().list().len(), 7);
@@ -685,14 +681,44 @@ mod tests {
         }
 
         // Roles without search tools.
-        assert!(!registry.get_by_name("goal_planner").unwrap().allow_search_tools);
-        assert!(!registry.get_by_name("goal_judge").unwrap().allow_search_tools);
+        assert!(
+            !registry
+                .get_by_name("goal_planner")
+                .unwrap()
+                .allow_search_tools
+        );
+        assert!(
+            !registry
+                .get_by_name("goal_judge")
+                .unwrap()
+                .allow_search_tools
+        );
 
         // Search-enabled roles.
-        assert!(registry.get_by_name("occurrence_discoverer").unwrap().allow_search_tools);
-        assert!(registry.get_by_name("credibility_evaluator").unwrap().allow_search_tools);
-        assert!(registry.get_by_name("case_enricher").unwrap().allow_search_tools);
-        assert!(registry.get_by_name("record_verifier").unwrap().allow_search_tools);
+        assert!(
+            registry
+                .get_by_name("occurrence_discoverer")
+                .unwrap()
+                .allow_search_tools
+        );
+        assert!(
+            registry
+                .get_by_name("credibility_evaluator")
+                .unwrap()
+                .allow_search_tools
+        );
+        assert!(
+            registry
+                .get_by_name("case_enricher")
+                .unwrap()
+                .allow_search_tools
+        );
+        assert!(
+            registry
+                .get_by_name("record_verifier")
+                .unwrap()
+                .allow_search_tools
+        );
 
         // Audit routing applied when role has no explicit override.
         let eval = registry.get_by_name("credibility_evaluator").unwrap();

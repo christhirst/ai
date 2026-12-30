@@ -5162,7 +5162,11 @@ async fn test_autonomous_research_full_roundtrip_and_status() {
         .expect("RunAutonomousResearch RPC failed")
         .into_inner();
 
-    assert!(resp.success, "expected converged run, got: {}", resp.message);
+    assert!(
+        resp.success,
+        "expected converged run, got: {}",
+        resp.message
+    );
     assert_eq!(resp.status, "converged");
     assert_eq!(resp.result_table, "german_homicides");
     assert_eq!(resp.candidates_table, "gh_candidates");
@@ -5228,7 +5232,10 @@ async fn test_autonomous_research_full_roundtrip_and_status() {
         .expect("Default state_table lookup should succeed")
         .into_inner();
     assert!(!default_state_resp.found);
-    assert_eq!(default_state_resp.state_table, "german_homicides_goal_state");
+    assert_eq!(
+        default_state_resp.state_table,
+        "german_homicides_goal_state"
+    );
 
     // Both state_table and result_table empty -> INVALID_ARGUMENT
     let invalid_status = client

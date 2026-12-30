@@ -14,7 +14,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
-type HandlerFn = Arc<dyn Fn(&RoleSpec, &RoleTaskRequest, &AgentRunOptions) -> Result<RoleExecutionOutput, AgentError> + Send + Sync>;
+type HandlerFn = Arc<
+    dyn Fn(&RoleSpec, &RoleTaskRequest, &AgentRunOptions) -> Result<RoleExecutionOutput, AgentError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 struct MockRoleExecutor {
@@ -24,7 +28,11 @@ struct MockRoleExecutor {
 impl MockRoleExecutor {
     fn new<F>(f: F) -> Self
     where
-        F: Fn(&RoleSpec, &RoleTaskRequest, &AgentRunOptions) -> Result<RoleExecutionOutput, AgentError>
+        F: Fn(
+                &RoleSpec,
+                &RoleTaskRequest,
+                &AgentRunOptions,
+            ) -> Result<RoleExecutionOutput, AgentError>
             + Send
             + Sync
             + 'static,
@@ -234,7 +242,8 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
         }
     }));
 
-    let engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor.clone());
+    let engine =
+        AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor.clone());
 
     let mut cfg = AutonomousGoalConfig::new(
         "Collect verified homicides in Germany from 2000 to 2026 with court convictions",
@@ -278,9 +287,24 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
         .find(|c| c.title == "Case Alpha Berlin")
         .unwrap();
     assert_eq!(alpha.stage_status, CandidateStageStatus::Promoted);
-    assert!(alpha.source_urls.iter().any(|u| u.contains("presseportal.de")));
-    assert!(alpha.source_urls.iter().any(|u| u.contains("landgericht-berlin.de/alpha-verdict")));
-    assert!(alpha.source_urls.iter().any(|u| u.contains("landgericht-berlin.de/alpha-sentence")));
+    assert!(
+        alpha
+            .source_urls
+            .iter()
+            .any(|u| u.contains("presseportal.de"))
+    );
+    assert!(
+        alpha
+            .source_urls
+            .iter()
+            .any(|u| u.contains("landgericht-berlin.de/alpha-verdict"))
+    );
+    assert!(
+        alpha
+            .source_urls
+            .iter()
+            .any(|u| u.contains("landgericht-berlin.de/alpha-sentence"))
+    );
 
     let rumor = candidates
         .iter()
@@ -294,7 +318,11 @@ async fn test_homicide_multi_round_pipeline_dedup_filter_enrich_verify_promote()
     for row in &promoted {
         assert_eq!(row["verification_status"], "verified");
         assert_eq!(row["verification_count"], 1);
-        assert!(row["last_verified_at"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(
+            row["last_verified_at"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
         assert_eq!(row["verification_dates"].as_array().unwrap().len(), 1);
         assert!(row["verifications"].as_array().unwrap().len() == 1);
         let charge = row["conviction_charge"].as_str().unwrap();
@@ -379,7 +407,17 @@ async fn test_multi_topic_profiles_and_custom_schemas() {
     let db = setup_mem_db().await;
     let config = Arc::new(AppConfig::default());
 
-    for (topic_key, goal_text, table_name, ddl, disc_item, enrich_item, check_field, expected_val) in cases {
+    for (
+        topic_key,
+        goal_text,
+        table_name,
+        ddl,
+        disc_item,
+        enrich_item,
+        check_field,
+        expected_val,
+    ) in cases
+    {
         let disc_clone = disc_item.clone();
         let enrich_clone = enrich_item.clone();
         let executor = Arc::new(MockRoleExecutor::new(move |_spec, req, _opts| {
@@ -547,8 +585,9 @@ async fn test_judge_driven_gap_expansion_across_rounds() {
     }));
 
     let engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor);
-    let mut cfg = AutonomousGoalConfig::new("Find 2024 homicides across German states", "expand_tbl")
-        .with_max_rounds(4);
+    let mut cfg =
+        AutonomousGoalConfig::new("Find 2024 homicides across German states", "expand_tbl")
+            .with_max_rounds(4);
     cfg.enable_enrichment = false;
 
     let report = engine
@@ -564,10 +603,7 @@ async fn test_judge_driven_gap_expansion_across_rounds() {
 
     let rows = select_all_rows(&db, "expand_tbl").await;
     assert_eq!(rows.len(), 2);
-    let titles: Vec<&str> = rows
-        .iter()
-        .filter_map(|r| r["title"].as_str())
-        .collect();
+    let titles: Vec<&str> = rows.iter().filter_map(|r| r["title"].as_str()).collect();
     assert!(titles.contains(&"Bavaria Case 1"));
     assert!(titles.contains(&"Saxony Case 1"));
 }
@@ -692,9 +728,11 @@ async fn test_resume_skips_completed_slice_and_avoids_duplicate_promotion() {
     assert_eq!(r2.total_promoted, 2);
 
     // Slice 2020 must only have been dispatched ONCE across both runs.
-    let counts = seen_slices.lock().unwrap();
-    assert_eq!(counts.get("2020").copied(), Some(1));
-    assert_eq!(counts.get("2021").copied(), Some(1));
+    {
+        let counts = seen_slices.lock().unwrap();
+        assert_eq!(counts.get("2020").copied(), Some(1));
+        assert_eq!(counts.get("2021").copied(), Some(1));
+    }
 
     // Result table must contain exactly 2 unique records (no duplicates of Incident 2020).
     let rows = select_all_rows(&db, "resume_tbl").await;
@@ -883,7 +921,9 @@ async fn test_streaming_progress_events_ordering() {
         let pos = types[cursor..]
             .iter()
             .position(|&t| t == expected)
-            .unwrap_or_else(|| panic!("expected event '{expected}' after index {cursor} in {types:?}"));
+            .unwrap_or_else(|| {
+                panic!("expected event '{expected}' after index {cursor} in {types:?}")
+            });
         cursor += pos + 1;
     }
 
@@ -946,7 +986,10 @@ async fn test_disputed_record_is_rejected_and_not_promoted() {
     let mut cfg = AutonomousGoalConfig::new("Hoax filter test", "disputed_tbl").with_max_rounds(2);
     cfg.enable_enrichment = false;
 
-    let report = engine.run(&cfg, &AgentRunOptions::new(), None).await.unwrap();
+    let report = engine
+        .run(&cfg, &AgentRunOptions::new(), None)
+        .await
+        .unwrap();
     assert_eq!(report.total_promoted, 0);
     assert_eq!(report.total_rejected, 1);
     assert_eq!(report.total_verified, 1);
@@ -960,6 +1003,152 @@ async fn test_disputed_record_is_rejected_and_not_promoted() {
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0].stage_status, CandidateStageStatus::Rejected);
     assert_eq!(cands[0].credibility_verdict.as_deref(), Some("disputed"));
+}
+
+#[tokio::test]
+async fn test_promotion_gate_rejects_unverifiable_and_low_score_and_enforces_omit_fields() {
+    let db = setup_mem_db().await;
+    let config = Arc::new(AppConfig::default());
+
+    let executor = Arc::new(MockRoleExecutor::new(move |_spec, req, _opts| {
+        match req.role.as_str() {
+            "goal_planner" => mock_out(
+                json!([{"slice_id": "s1", "label": "s1", "query_focus": "check"}]),
+                "mock",
+                "m1",
+            ),
+            "occurrence_discoverer" => mock_out(
+                json!([
+                    {
+                        "title": "Unverifiable Case",
+                        "summary": "Verifier cannot substantiate.",
+                        "occurrence_date": "2025-02-01",
+                        "source_urls": ["https://example.de/unver"]
+                    },
+                    {
+                        "title": "Low Score Partial Case",
+                        "summary": "Verifier scores below threshold.",
+                        "occurrence_date": "2025-02-02",
+                        "source_urls": ["https://example.de/low"]
+                    },
+                    {
+                        "title": "Passing Partial Case",
+                        "summary": "Verifier gives partial with acceptable score.",
+                        "occurrence_date": "2025-02-03",
+                        "internal_note": "must_be_omitted",
+                        "source_urls": ["https://example.de/ok"]
+                    }
+                ]),
+                "mock",
+                "m1",
+            ),
+            "credibility_evaluator" => mock_out(
+                json!({
+                    "is_relevant": true,
+                    "credibility_score": 0.85,
+                    "verdict": "verified",
+                    "notes": "Initially looks good",
+                    "follow_up_needed": false
+                }),
+                "mock",
+                "m1",
+            ),
+            "record_verifier" => {
+                if req.task.contains("Unverifiable Case") {
+                    mock_out(
+                        json!({
+                            "verdict": "unknown",
+                            "credibility_score": 0.8,
+                            "explanation": "Insufficient corroboration.",
+                            "sources": []
+                        }),
+                        "mock",
+                        "m1",
+                    )
+                } else if req.task.contains("Low Score Partial Case") {
+                    mock_out(
+                        json!({
+                            "verdict": "partial",
+                            "credibility_score": 0.45,
+                            "explanation": "Score too low after verification.",
+                            "sources": []
+                        }),
+                        "mock",
+                        "m1",
+                    )
+                } else {
+                    mock_out(
+                        json!({
+                            "verdict": "mostly_verified",
+                            "credibility_score": 0.72,
+                            "explanation": "Core event verified above threshold.",
+                            "sources": ["https://court.example.de/partial-ok"]
+                        }),
+                        "mock",
+                        "m1",
+                    )
+                }
+            }
+            "goal_judge" => mock_out(
+                json!({"verdict": "converged", "summary": "Checked", "new_slices": []}),
+                "mock",
+                "m1",
+            ),
+            other => panic!("unexpected role: {other}"),
+        }
+    }));
+
+    let engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(executor);
+    let mut cfg = AutonomousGoalConfig::new("Gate & omit test", "gate_tbl").with_max_rounds(2);
+    cfg.enable_enrichment = false;
+    cfg.require_verification = true;
+    cfg.min_credibility_score = 0.6;
+    cfg.omit_fields = vec!["internal_note".to_string(), "summary".to_string()];
+
+    let report = engine
+        .run(&cfg, &AgentRunOptions::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(report.total_verified, 3);
+    assert_eq!(report.total_promoted, 1);
+    assert_eq!(report.total_rejected, 2);
+
+    let rows = select_all_rows(&db, "gate_tbl").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["title"].as_str(), Some("Passing Partial Case"));
+    assert_eq!(
+        rows[0]["verification_status"].as_str(),
+        Some("partially_verified")
+    );
+    // SCHEMALESS result table must still strip omit_fields when target_fields is empty.
+    assert!(rows[0].get("internal_note").is_none());
+    assert!(rows[0].get("summary").is_none());
+
+    let cands = list_candidates_for_goal(&db, &report.candidates_table, &report.goal_id, None)
+        .await
+        .unwrap();
+    let unver = cands
+        .iter()
+        .find(|c| c.title == "Unverifiable Case")
+        .unwrap();
+    assert_eq!(unver.stage_status, CandidateStageStatus::Rejected);
+    assert_eq!(unver.credibility_verdict.as_deref(), Some("unverifiable"));
+
+    let low = cands
+        .iter()
+        .find(|c| c.title == "Low Score Partial Case")
+        .unwrap();
+    assert_eq!(low.stage_status, CandidateStageStatus::Rejected);
+    assert_eq!(
+        low.credibility_verdict.as_deref(),
+        Some("partially_verified")
+    );
+
+    let pass = cands
+        .iter()
+        .find(|c| c.title == "Passing Partial Case")
+        .unwrap();
+    assert_eq!(pass.stage_status, CandidateStageStatus::Promoted);
 }
 
 #[tokio::test]
@@ -1014,13 +1203,16 @@ async fn test_cleanup_temp_tables_and_verify_entries_isolated_ledgers() {
         }
     }));
 
-    let engine = AutonomousResearchEngine::new(Arc::clone(&config), Arc::clone(&db))
-        .with_executor(executor);
+    let engine =
+        AutonomousResearchEngine::new(Arc::clone(&config), Arc::clone(&db)).with_executor(executor);
     let mut cfg = AutonomousGoalConfig::new("Cleanup test", "clean_tbl").with_max_rounds(2);
     cfg.enable_enrichment = false;
     cfg.cleanup_temp_tables = true;
 
-    let report = engine.run(&cfg, &AgentRunOptions::new(), None).await.unwrap();
+    let report = engine
+        .run(&cfg, &AgentRunOptions::new(), None)
+        .await
+        .unwrap();
     assert_eq!(report.status, "converged");
     assert_eq!(report.total_promoted, 1);
 
@@ -1082,7 +1274,10 @@ async fn test_cleanup_temp_tables_and_verify_entries_isolated_ledgers() {
 
     let iso_engine = AutonomousResearchEngine::new(config, Arc::clone(&db)).with_executor(iso_exec);
     let iso_report = iso_engine
-        .verify_entries(&VerifyEntriesConfig::new("iso_tbl"), &AgentRunOptions::new())
+        .verify_entries(
+            &VerifyEntriesConfig::new("iso_tbl"),
+            &AgentRunOptions::new(),
+        )
         .await
         .unwrap();
     assert_eq!(iso_report.total_processed, 2);
