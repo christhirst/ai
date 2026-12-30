@@ -248,4 +248,11 @@ kv_version = 2
 # default_timeout_secs = 300
 # Enable progressive-disclosure skills stored in SurrealDB (`_agent_skills`)
 # skills_enabled = true
+# Defaults for autonomous goal-driven research runs
+# autonomous_max_rounds = 5
+# autonomous_max_spawns_per_round = 12
+# autonomous_max_total_spawns = 60
+# autonomous_max_parallel = 4
+# autonomous_slices_per_round = 4
+# autonomous_min_credibility_score = 0.6
 

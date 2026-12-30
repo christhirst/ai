@@ -1,3 +1,4 @@
+pub mod autonomous;
 pub mod error;
 pub mod evidence;
 pub mod extractor;
@@ -9,6 +10,7 @@ pub mod runtime;
 pub mod schema;
 pub mod tools;
 
+pub use autonomous::*;
 pub use error::AgentError;
 pub use evidence::{CitationAuditSummary, EvidenceLedger, ExecutedQuery, VerifiedSources};
 pub use extractor::{
@@ -16,8 +18,9 @@ pub use extractor::{
     extract_table_data_with_search_tools, extract_table_data_with_search_tools_and_fallback,
 };
 pub use fact_checker::{
-    FactCheckOutcome, FactCheckerAgent, fact_check_record, fact_check_record_with_exa,
-    fact_check_record_with_search_tools, fact_check_record_with_search_tools_and_fallback,
+    FactCheckOutcome, FactCheckerAgent, RecordVerificationOutcome, fact_check_record,
+    fact_check_record_with_exa, fact_check_record_with_search_tools,
+    fact_check_record_with_search_tools_and_fallback,
 };
 pub use manager::{
     AgentRole, DEFAULT_MAX_SPAWN_OUTPUT_BYTES, FreshEyesReviewReport, ListRolesArgs,

@@ -153,6 +153,18 @@ pub struct ResearchConfig {
     pub default_timeout_secs: Option<u64>,
     #[serde(default = "default_skills_enabled")]
     pub skills_enabled: bool,
+    #[serde(default = "default_autonomous_max_rounds")]
+    pub autonomous_max_rounds: u32,
+    #[serde(default = "default_autonomous_max_spawns_per_round")]
+    pub autonomous_max_spawns_per_round: u32,
+    #[serde(default = "default_autonomous_max_total_spawns")]
+    pub autonomous_max_total_spawns: u32,
+    #[serde(default = "default_autonomous_max_parallel")]
+    pub autonomous_max_parallel: u32,
+    #[serde(default = "default_autonomous_slices_per_round")]
+    pub autonomous_slices_per_round: u32,
+    #[serde(default = "default_autonomous_min_credibility_score")]
+    pub autonomous_min_credibility_score: f64,
 }
 
 impl Default for ResearchConfig {
@@ -175,6 +187,12 @@ impl Default for ResearchConfig {
             max_spawn_output_bytes: default_max_spawn_output_bytes(),
             default_timeout_secs: None,
             skills_enabled: default_skills_enabled(),
+            autonomous_max_rounds: default_autonomous_max_rounds(),
+            autonomous_max_spawns_per_round: default_autonomous_max_spawns_per_round(),
+            autonomous_max_total_spawns: default_autonomous_max_total_spawns(),
+            autonomous_max_parallel: default_autonomous_max_parallel(),
+            autonomous_slices_per_round: default_autonomous_slices_per_round(),
+            autonomous_min_credibility_score: default_autonomous_min_credibility_score(),
         }
     }
 }
@@ -213,6 +231,30 @@ pub fn default_max_spawn_output_bytes() -> usize {
 
 pub fn default_skills_enabled() -> bool {
     true
+}
+
+pub fn default_autonomous_max_rounds() -> u32 {
+    5
+}
+
+pub fn default_autonomous_max_spawns_per_round() -> u32 {
+    12
+}
+
+pub fn default_autonomous_max_total_spawns() -> u32 {
+    60
+}
+
+pub fn default_autonomous_max_parallel() -> u32 {
+    4
+}
+
+pub fn default_autonomous_slices_per_round() -> u32 {
+    4
+}
+
+pub fn default_autonomous_min_credibility_score() -> f64 {
+    0.6
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
