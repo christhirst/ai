@@ -1,10 +1,11 @@
 use crate::agents::{
     AgentError, AgentRole, AgentRunOptions, AutonomousGoalConfig, AutonomousGoalReport,
     AutonomousProgressEvent as RustAutonomousProgressEvent, AutonomousResearchEngine,
-    ExhaustedModelTracker, FactCheckerAgent, ManagerAgent, ManagerConfig, McpSelection,
-    ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec, SearchToolsSelection,
-    TableExtractorAgent, TopicUpdateConfig, TopicUpdateReport, VerifyEntriesConfig,
-    VerifyEntriesReport, normalize_thinking_level, resolve_mcp_tools, resolve_provider_and_model,
+    EvidenceLedger, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent, ManagerConfig,
+    McpSelection, ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec,
+    SearchToolsSelection, TableExtractorAgent, TopicUpdateConfig, TopicUpdateReport,
+    VerifyEntriesConfig, VerifyEntriesReport, normalize_thinking_level, resolve_mcp_tools,
+    resolve_provider_and_model,
 };
 use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
@@ -33,14 +34,14 @@ use crate::grpc::pb::{
     ListResearchRunsResponse, ListResearchTopicsRequest, ListResearchTopicsResponse,
     ListSkillsRequest, ListSkillsResponse, ListTablesRequest, ListTablesResponse,
     PopulateTableIntervalRequest, PopulateTableIntervalResponse, PopulateTableRequest,
-    PopulateTableResponse, ResearchDeadEndMessage, ResearchRunMessage, ResearchTopicMessage,
-    RunManagerAgentRequest, RunManagerAgentResponse, RunResearchTopicUpdateRequest,
-    RunResearchTopicUpdateResponse, SpawnedRoleRun, TopicUpdateEntryMsg, UploadSkillRequest,
-    UploadSkillResponse, UpsertResearchTopicRequest, UpsertResearchTopicResponse,
-    VerifiedEntryResult, VerifyResearchEntriesRequest, VerifyResearchEntriesResponse,
-    WorkSliceStatusMsg,
+    PopulateTableResponse, ResearchDatasetRequest, ResearchDatasetResponse, ResearchDeadEndMessage,
+    ResearchRunMessage, ResearchTopicMessage, RunManagerAgentRequest, RunManagerAgentResponse,
+    RunResearchTopicUpdateRequest, RunResearchTopicUpdateResponse, SpawnedRoleRun,
+    StartAutonomousResearchResponse, TopicUpdateEntryMsg, UploadSkillRequest, UploadSkillResponse,
+    UpsertResearchTopicRequest, UpsertResearchTopicResponse, VerifiedEntryResult,
+    VerifyResearchEntriesRequest, VerifyResearchEntriesResponse, WorkSliceStatusMsg,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -576,8 +577,14 @@ impl TablePopulatorServiceImpl {
         ns_override: Option<&str>,
         db_override: Option<&str>,
     ) -> Result<AppDb, Status> {
-        let ns = ns_override.unwrap_or(&self.config.db.namespace);
-        let db = db_override.unwrap_or(&self.config.db.database);
+        let ns = ns_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.db.namespace);
+        let db = db_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.db.database);
 
         if ns == self.config.db.namespace && db == self.config.db.database {
             Ok((*self.db).clone())
@@ -588,6 +595,7 @@ impl TablePopulatorServiceImpl {
                 database: db.to_string(),
                 username: self.config.db.username.clone(),
                 password: self.config.db.password.clone(),
+                auth_level: self.config.db.auth_level.clone(),
             };
             init_db_from_config(&custom_cfg).await.map_err(|e| {
                 Status::internal(format!(
@@ -2721,6 +2729,391 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         disconnect_guard.mark_completed();
         result
     }
+
+    async fn research_dataset(
+        &self,
+        request: Request<ResearchDatasetRequest>,
+    ) -> Result<Response<ResearchDatasetResponse>, Status> {
+        const DEFAULT_MAX_RECORDS: u32 = 50;
+
+        let req = request.into_inner();
+        let query = req.query.trim().to_string();
+        if query.is_empty() {
+            return Err(Status::invalid_argument("query must not be empty"));
+        }
+
+        let table_name = match non_empty_trimmed(req.table_name.as_deref()) {
+            Some(explicit) => {
+                format_surreal_ident(&explicit).map_err(Status::invalid_argument)?;
+                explicit
+            }
+            None => derive_research_table_name(&query),
+        };
+        let safe_table = format_surreal_ident(&table_name).map_err(Status::invalid_argument)?;
+
+        let depth = non_empty_trimmed(req.depth.as_deref())
+            .map(|d| d.to_ascii_lowercase())
+            .unwrap_or_else(|| "fast".to_string());
+        if !matches!(depth.as_str(), "fast" | "thorough") {
+            return Err(Status::invalid_argument(format!(
+                "Unsupported depth '{depth}': allowed values are 'fast' or 'thorough'."
+            )));
+        }
+
+        let max_records = match req.max_records {
+            Some(0) => {
+                return Err(Status::invalid_argument(
+                    "max_records must be greater than 0",
+                ));
+            }
+            Some(n) => n,
+            None => DEFAULT_MAX_RECORDS,
+        };
+
+        let (resolved_provider, effective_model) =
+            resolve_provider_and_model(&self.config, req.provider.as_deref(), req.model.as_deref())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let (enable_exa, exa_api_key, enable_octen, octen_api_key, enable_literature) = self
+            .config
+            .resolve_search_tools_with_literature(
+                req.tool_search.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .map_err(Status::invalid_argument)?;
+        let search_tools = SearchToolsSelection {
+            enable_exa,
+            exa_api_key,
+            enable_octen,
+            octen_api_key,
+            enable_literature,
+        };
+
+        let effective_ns = non_empty_trimmed(req.namespace.as_deref())
+            .unwrap_or_else(|| self.config.db.namespace.clone());
+        let effective_db = non_empty_trimmed(req.database.as_deref())
+            .unwrap_or_else(|| self.config.db.database.clone());
+        let requested_fields = clean_string_list(req.fields);
+        let define_table_sql = non_empty_trimmed(req.define_table_sql.as_deref());
+
+        tracing::info!(
+            table = %table_name,
+            namespace = %effective_ns,
+            database = %effective_db,
+            depth = %depth,
+            max_records,
+            provider = %resolved_provider,
+            model = %effective_model,
+            requested_fields = ?requested_fields,
+            exa = search_tools.enable_exa,
+            octen = search_tools.enable_octen,
+            literature = search_tools.enable_literature,
+            "Received request on server: ResearchDataset"
+        );
+
+        let mut persistence_error: Option<String> = None;
+        let mut db_opt: Option<AppDb> = match self
+            .get_db_for_request(Some(&effective_ns), Some(&effective_db))
+            .await
+        {
+            Ok(db) => Some(db),
+            Err(status) => {
+                tracing::warn!(
+                    table = %table_name,
+                    namespace = %effective_ns,
+                    database = %effective_db,
+                    error = %status.message(),
+                    "ResearchDataset: SurrealDB unavailable; proceeding with extraction-only fallback"
+                );
+                persistence_error = Some(status.message().to_string());
+                None
+            }
+        };
+
+        let mut model_fields: Vec<String> = Vec::new();
+        let mut target_field_names: Vec<String> = Vec::new();
+
+        if let Some(ref db) = db_opt {
+            if let Some(ref ddl) = define_table_sql {
+                if should_execute_ddl(ddl, &table_name) {
+                    if let Err(e) = execute_surrealql(db, ddl).await {
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "ResearchDataset: DDL execution failed; falling back to extraction-only result"
+                        );
+                        persistence_error = Some(format!("Failed to execute DDL: {e}"));
+                    }
+                } else {
+                    tracing::warn!(
+                        table = %table_name,
+                        ddl = %ddl,
+                        "ResearchDataset: ignoring non-DDL define_table_sql"
+                    );
+                }
+            } else {
+                let create_sql = format!("DEFINE TABLE IF NOT EXISTS {safe_table} SCHEMALESS;");
+                if let Err(e) = execute_surrealql(db, &create_sql).await {
+                    tracing::warn!(
+                        table = %table_name,
+                        error = %e,
+                        "ResearchDataset: failed to ensure SCHEMALESS table; falling back to extraction-only result"
+                    );
+                    persistence_error = Some(format!("Failed to ensure table '{table_name}': {e}"));
+                }
+            }
+
+            if persistence_error.is_none() {
+                if let Err(e) = set_table_comment(db, &table_name, &query).await {
+                    tracing::warn!(table = %table_name, error = %e, "ResearchDataset: failed to set table comment");
+                }
+                if let Ok(summary) = get_table_schema_summary(db, &table_name).await {
+                    model_fields = summary.fields;
+                    target_field_names = summary.field_names;
+                }
+            } else {
+                db_opt = None;
+            }
+        }
+
+        let effective_prompt = build_research_dataset_prompt(
+            &query,
+            &requested_fields,
+            !model_fields.is_empty(),
+            max_records,
+        );
+
+        let ledger = EvidenceLedger::new();
+        let options = AgentRunOptions {
+            provider: req.provider,
+            model: req.model,
+            temperature: None,
+            preamble: None,
+            enable_grounding: true,
+            thinking_level: None,
+            base_url: None,
+            attachments: Vec::new(),
+            search_tools,
+            mcp_tools: ResolvedMcpTools::empty(),
+            fallback_models: Vec::new(),
+            exhausted_models: Some(ExhaustedModelTracker::new()),
+            max_turns: None,
+            evidence_ledger: Some(ledger.clone()),
+            verify_citations: self.config.research.verify_citations,
+        };
+
+        let mut disconnect_guard =
+            CallerDisconnectGuard::new("ResearchDataset", table_name.clone());
+        let this = self.clone();
+
+        let handle = tokio::spawn(async move {
+            let (raw_records, extra_sources) = if depth == "thorough" {
+                let mut manager_config = ManagerConfig::new()
+                    .with_ledger_enabled(this.config.research.ledger_enabled)
+                    .with_verify_citations(this.config.research.verify_citations)
+                    .with_fresh_eyes_review(this.config.research.fresh_eyes_review)
+                    .with_skills_enabled(this.config.research.skills_enabled)
+                    .with_max_spawn_output_bytes(this.config.research.max_spawn_output_bytes);
+                if let Some(ref db) = db_opt {
+                    manager_config = manager_config.with_db(Arc::new(db.clone()));
+                }
+                if let Some(ap) = non_empty_trimmed(this.config.research.audit_provider.as_deref())
+                {
+                    manager_config = manager_config.with_audit_provider(ap);
+                }
+                if let Some(am) = non_empty_trimmed(this.config.research.audit_model.as_deref()) {
+                    manager_config = manager_config.with_audit_model(am);
+                }
+                if let Some(t) = this.config.research.default_timeout_secs.filter(|&s| s > 0) {
+                    manager_config = manager_config.with_timeout_secs(t);
+                }
+
+                let manager = ManagerAgent::with_config(Arc::clone(&this.config), manager_config);
+                let (records, run_result) = manager
+                    .run_for_table_extraction(
+                        &table_name,
+                        &effective_prompt,
+                        &model_fields,
+                        &options,
+                    )
+                    .await
+                    .map_err(|e| {
+                        map_agent_error(e, "ResearchDataset thorough extraction failed")
+                    })?;
+
+                let mut extra = run_result.verified_sources;
+                extra.extend(ledger.observed_urls_snapshot());
+                (records, extra)
+            } else {
+                let records = TableExtractorAgent::new(&this.config)
+                    .extract(&table_name, &effective_prompt, &model_fields, &options)
+                    .await
+                    .map_err(|e| map_agent_error(e, "ResearchDataset extraction failed"))?;
+                (records, ledger.observed_urls_snapshot())
+            };
+
+            let mut sanitized_records = sanitize_and_map_records(raw_records, &target_field_names);
+            sanitized_records.truncate(max_records as usize);
+
+            let mut persisted = false;
+            let final_rows = if let Some(ref db) = db_opt {
+                match insert_dynamic_records(db, &table_name, &sanitized_records).await {
+                    Ok(mut inserted) => {
+                        inserted.truncate(max_records as usize);
+                        persisted = true;
+                        inserted
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "ResearchDataset: SurrealDB insert failed; returning extracted static rows"
+                        );
+                        persistence_error = Some(format!(
+                            "Failed to insert records into SurrealDB table '{table_name}': {e}"
+                        ));
+                        sanitized_records
+                    }
+                }
+            } else {
+                sanitized_records
+            };
+
+            let columns = extract_dataset_columns(&final_rows, &requested_fields);
+            let sources = extract_dataset_sources(&final_rows, &extra_sources);
+            let records_count = u32::try_from(final_rows.len()).unwrap_or(u32::MAX);
+            let records_json =
+                serde_json::to_string(&final_rows).unwrap_or_else(|_| "[]".to_string());
+            let suggested_query = if persisted {
+                format!("SELECT * FROM {safe_table};")
+            } else {
+                String::new()
+            };
+
+            let message = if persisted {
+                format!(
+                    "Extracted and persisted {records_count} record(s) into '{effective_ns}.{effective_db}.{table_name}' (depth={depth})."
+                )
+            } else {
+                let reason = persistence_error
+                    .as_deref()
+                    .unwrap_or("unknown database error");
+                format!(
+                    "Extracted {records_count} record(s) (depth={depth}), but SurrealDB persistence failed ({reason}). Use records_json directly as static data."
+                )
+            };
+
+            tracing::info!(
+                table = %table_name,
+                namespace = %effective_ns,
+                database = %effective_db,
+                persisted,
+                records_count,
+                columns_count = columns.len(),
+                sources_count = sources.len(),
+                "ResearchDataset completed"
+            );
+
+            Ok(Response::new(ResearchDatasetResponse {
+                success: true,
+                message,
+                namespace: effective_ns,
+                database: effective_db,
+                table_name,
+                records_count,
+                columns,
+                suggested_query,
+                records_json,
+                sources,
+            }))
+        });
+
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!("ResearchDataset background task failed: {e}"))
+        })?;
+        disconnect_guard.mark_completed();
+        result
+    }
+
+    async fn start_autonomous_research(
+        &self,
+        request: Request<AutonomousResearchRequest>,
+    ) -> Result<Response<StartAutonomousResearchResponse>, Status> {
+        let prepared = self
+            .prepare_autonomous_run(request.into_inner(), "StartAutonomousResearch")
+            .await?;
+
+        let initialized = match prepared.engine.initialize_goal(&prepared.goal_cfg).await {
+            Ok(init) => init,
+            Err(e) => {
+                if prepared.mcp_tools_cleanup.has_any() {
+                    prepared.mcp_tools_cleanup.close_all().await;
+                }
+                return Err(map_agent_error(
+                    e,
+                    "Failed to initialize autonomous research goal",
+                ));
+            }
+        };
+
+        let response = StartAutonomousResearchResponse {
+            success: true,
+            goal_id: initialized.goal_id.clone(),
+            status: initialized.status.clone(),
+            message: format!(
+                "Started autonomous research goal '{}' in background (state_table='{}', result_table='{}'). Poll GetAutonomousResearchStatus for progress.",
+                initialized.goal_id, initialized.state_table, initialized.result_table
+            ),
+            namespace: prepared.effective_ns,
+            database: prepared.effective_db,
+            result_table: initialized.result_table,
+            state_table: initialized.state_table.clone(),
+            candidates_table: initialized.candidates_table,
+        };
+
+        let engine = prepared.engine;
+        let options = prepared.options;
+        let mcp_tools_cleanup = prepared.mcp_tools_cleanup;
+        let run_cfg = initialized.merged_cfg;
+        let goal_id = initialized.goal_id;
+        let state_table = initialized.state_table;
+
+        // Spawn in a detached task so returning from StartAutonomousResearch does not cancel execution.
+        tokio::spawn(async move {
+            let outcome = engine.run(&run_cfg, &options, None).await;
+            if mcp_tools_cleanup.has_any() {
+                mcp_tools_cleanup.close_all().await;
+            }
+            match outcome {
+                Ok(report) => {
+                    tracing::info!(
+                        goal_id = %report.goal_id,
+                        status = %report.status,
+                        promoted = report.total_promoted,
+                        rounds = report.rounds_completed,
+                        "Detached StartAutonomousResearch background task completed"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        goal_id = %goal_id,
+                        error = %err,
+                        "Detached StartAutonomousResearch background task failed"
+                    );
+                    engine
+                        .mark_goal_failed_if_running(&state_table, &goal_id, &err.to_string())
+                        .await;
+                }
+            }
+        });
+
+        Ok(Response::new(response))
+    }
 }
 
 fn map_agent_error(err: AgentError, context: &str) -> Status {
@@ -2858,6 +3251,8 @@ struct PreparedAutonomousRun {
     goal_cfg: AutonomousGoalConfig,
     options: AgentRunOptions,
     mcp_tools_cleanup: ResolvedMcpTools,
+    effective_ns: String,
+    effective_db: String,
 }
 
 impl TablePopulatorServiceImpl {
@@ -2926,8 +3321,12 @@ impl TablePopulatorServiceImpl {
             )
             .await?;
 
+        let effective_ns = non_empty_trimmed(req.namespace.as_deref())
+            .unwrap_or_else(|| self.config.db.namespace.clone());
+        let effective_db = non_empty_trimmed(req.database.as_deref())
+            .unwrap_or_else(|| self.config.db.database.clone());
         let db = self
-            .get_db_for_request(req.namespace.as_deref(), req.database.as_deref())
+            .get_db_for_request(Some(&effective_ns), Some(&effective_db))
             .await?;
 
         let stored_topic = if let Some(ref topic_slug) = topic {
@@ -3107,6 +3506,8 @@ impl TablePopulatorServiceImpl {
             goal_cfg,
             options,
             mcp_tools_cleanup,
+            effective_ns,
+            effective_db,
         })
     }
 }
@@ -3263,6 +3664,199 @@ fn map_agent_skill_msg(skill: AgentSkill) -> AgentSkillMessage {
         source_url: skill.source_url,
         enabled: skill.enabled,
         updated_at: skill.updated_at,
+    }
+}
+
+/// Derives a safe SurrealDB snake_case table identifier (`research_<slug>`) from a free-form query.
+pub fn derive_research_table_name(query: &str) -> String {
+    const MAX_SLUG_LEN: usize = 48;
+
+    let mut slug = String::with_capacity(query.len().min(MAX_SLUG_LEN));
+    let mut prev_sep = true;
+
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+        if slug.len() >= MAX_SLUG_LEN {
+            break;
+        }
+    }
+
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "research_dataset".to_string()
+    } else if trimmed.starts_with("research_") {
+        trimmed.to_string()
+    } else {
+        format!("research_{trimmed}")
+    }
+}
+
+/// Returns `true` if a row field name is internal storage/verification metadata noise
+/// that should be omitted from chart-facing column lists.
+fn is_internal_noise_column(key: &str) -> bool {
+    key.starts_with('_')
+        || matches!(
+            key,
+            "id" | "dedup_key"
+                | "verifications"
+                | "verification_dates"
+                | "verification_count"
+                | "verification_status"
+                | "last_verified_at"
+        )
+}
+
+/// Collects unique non-noise column keys present across extracted rows.
+/// Requested `preferred_fields` that appear in the data are placed first in their requested order,
+/// followed by any additional discovered columns in sorted order.
+pub fn extract_dataset_columns(
+    records: &[serde_json::Value],
+    preferred_fields: &[String],
+) -> Vec<String> {
+    let mut discovered = BTreeSet::new();
+    for row in records {
+        if let Some(obj) = row.as_object() {
+            for key in obj.keys() {
+                if !is_internal_noise_column(key) {
+                    discovered.insert(key.clone());
+                }
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(discovered.len());
+    for field in preferred_fields {
+        let trimmed = field.trim();
+        if !trimmed.is_empty() && discovered.remove(trimmed) {
+            ordered.push(trimmed.to_string());
+        }
+    }
+    ordered.extend(discovered);
+    ordered
+}
+
+fn push_clean_http_url(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let cleaned = raw.trim().trim_end_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ')' | ']' | '}' | '>' | '"' | '\'')
+    });
+    if (cleaned.starts_with("http://") || cleaned.starts_with("https://"))
+        && seen.insert(cleaned.to_string())
+    {
+        out.push(cleaned.to_string());
+    }
+}
+
+fn collect_urls_from_json_value(
+    val: &serde_json::Value,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    match val {
+        serde_json::Value::String(s) => push_clean_http_url(s, out, seen),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_clean_http_url(s, out, seen);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extracts deduplicated HTTP(S) source URLs from structured rows and any additional citation lists.
+pub fn extract_dataset_sources(
+    records: &[serde_json::Value],
+    extra_sources: &[String],
+) -> Vec<String> {
+    const PRIORITY_URL_KEYS: &[&str] = &[
+        "source_url",
+        "url",
+        "link",
+        "source",
+        "sources",
+        "source_urls",
+        "citation",
+        "citations",
+        "reference",
+        "references",
+    ];
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for row in records {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        for key in PRIORITY_URL_KEYS {
+            if let Some(val) = obj.get(*key) {
+                collect_urls_from_json_value(val, &mut out, &mut seen);
+            }
+        }
+        for (key, val) in obj {
+            if !PRIORITY_URL_KEYS.contains(&key.as_str()) {
+                collect_urls_from_json_value(val, &mut out, &mut seen);
+            }
+        }
+    }
+
+    for src in extra_sources {
+        push_clean_http_url(src, &mut out, &mut seen);
+    }
+
+    out
+}
+
+/// Builds the extraction prompt for `ResearchDataset`, guiding flat chart-ready JSON rows
+/// with numeric fields preserved as JSON numbers when `fields` are requested on a schemaless table.
+pub fn build_research_dataset_prompt(
+    query: &str,
+    requested_fields: &[String],
+    has_schema_fields: bool,
+    max_records: u32,
+) -> String {
+    if has_schema_fields {
+        let mut prompt = format!(
+            "{query}\n\nReturn at most {max_records} factual, deduplicated records conforming strictly to the table schema."
+        );
+        if !requested_fields.is_empty() {
+            prompt.push_str(&format!(
+                " Prioritize capturing information relevant to: {}.",
+                requested_fields.join(", ")
+            ));
+        }
+        prompt
+    } else if !requested_fields.is_empty() {
+        let field_list = requested_fields
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{query}\n\n\
+            DATASET EXTRACTION REQUIREMENTS:\n\
+            - Emit a JSON array of at most {max_records} clean, flat JSON objects.\n\
+            - Use THESE EXACT field names on every object: {field_list}.\n\
+            - Keep numeric fields (such as years, amounts, counts, percentages, scores, durations) as JSON numbers (NOT quoted strings) so the dataset can be charted directly.\n\
+            - Do NOT wrap fields in nested objects; keep every row flat and consistent.\n\
+            - Populate any source/url field with verifiable HTTP(S) URLs from real sources."
+        )
+    } else {
+        format!(
+            "{query}\n\n\
+            DATASET EXTRACTION REQUIREMENTS:\n\
+            - Emit a JSON array of at most {max_records} clean, flat, chart-ready JSON objects.\n\
+            - Use consistent, concise snake_case column names across all rows.\n\
+            - Keep numeric metrics (years, amounts, counts, percentages, scores) as JSON numbers (NOT quoted strings) for direct charting.\n\
+            - Include a `source_url` string field containing a verifiable HTTP(S) URL for each row where available."
+        )
     }
 }
 
@@ -3424,5 +4018,123 @@ mod tests {
         }];
         let err = build_role_registry(&empty_custom, &[]).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn test_derive_research_table_name_slugs() {
+        assert_eq!(
+            derive_research_table_name("Corruption from the German SPD"),
+            "research_corruption_from_the_german_spd"
+        );
+        assert_eq!(
+            derive_research_table_name("  research_custom_topic!! "),
+            "research_custom_topic"
+        );
+        assert_eq!(
+            derive_research_table_name("!!! --- ???"),
+            "research_dataset"
+        );
+        let long = derive_research_table_name(
+            "a very long natural language research query about european energy infrastructure investments 2020 2026",
+        );
+        assert!(long.starts_with("research_"));
+        assert!(!long.ends_with('_'));
+        assert!(format_surreal_ident(&long).is_ok());
+    }
+
+    #[test]
+    fn test_extract_dataset_columns_excludes_noise_and_orders_preferred() {
+        let rows = vec![
+            serde_json::json!({
+                "id": "research_spd:abc123",
+                "title": "Case A",
+                "year": 2002,
+                "amount_eur": 500000,
+                "extra_note": "Note",
+                "dedup_key": "case-a",
+                "verifications": [],
+                "verification_status": "verified",
+                "_internal": true
+            }),
+            serde_json::json!({
+                "id": "research_spd:def456",
+                "title": "Case B",
+                "year": 2019,
+                "category": "procurement",
+                "source_url": "https://example.de/case-b"
+            }),
+        ];
+
+        let preferred = vec![
+            "title".to_string(),
+            "year".to_string(),
+            "category".to_string(),
+            "missing_field".to_string(),
+        ];
+        let cols = extract_dataset_columns(&rows, &preferred);
+        assert_eq!(
+            cols,
+            vec![
+                "title".to_string(),
+                "year".to_string(),
+                "category".to_string(),
+                "amount_eur".to_string(),
+                "extra_note".to_string(),
+                "source_url".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_dataset_sources_deduplicates_and_cleans_urls() {
+        let rows = vec![
+            serde_json::json!({
+                "title": "Case A",
+                "source_url": "https://example.de/a.",
+                "sources": ["https://example.de/b", "not-a-url", "https://example.de/a"]
+            }),
+            serde_json::json!({
+                "title": "Case B",
+                "reference_link": "http://archive.example.org/doc-1)",
+                "url": "https://example.de/b"
+            }),
+        ];
+        let extra = vec![
+            "https://example.de/c".to_string(),
+            "https://example.de/b".to_string(),
+            "ftp://ignored.example.org/file".to_string(),
+        ];
+
+        let sources = extract_dataset_sources(&rows, &extra);
+        assert_eq!(
+            sources,
+            vec![
+                "https://example.de/a".to_string(),
+                "https://example.de/b".to_string(),
+                "http://archive.example.org/doc-1".to_string(),
+                "https://example.de/c".to_string(),
+            ]
+        );
+
+        let compact = serde_json::to_string(&rows).unwrap();
+        assert!(!compact.contains('\n'));
+    }
+
+    #[test]
+    fn test_build_research_dataset_prompt_guides_numeric_flat_rows() {
+        let prompt = build_research_dataset_prompt(
+            "SPD corruption cases",
+            &[
+                "title".to_string(),
+                "year".to_string(),
+                "amount_eur".to_string(),
+            ],
+            false,
+            25,
+        );
+        assert!(prompt.contains("at most 25"));
+        assert!(prompt.contains("`title`, `year`, `amount_eur`"));
+        assert!(prompt.contains("JSON numbers"));
+        assert!(!prompt.contains("raw_text"));
     }
 }

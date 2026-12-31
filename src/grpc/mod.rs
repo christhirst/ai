@@ -15,7 +15,7 @@ pub mod pb {
 
 pub use auth::{
     AuthIdentity, AuthValidator, GrpcAuthInterceptor, OAuthCheckReport, OidcDiscoveryDocument,
-    check_oauth_at_startup, create_auth_layer, discover_oidc_endpoints,
+    check_oauth_at_startup, create_auth_layer, discover_oidc_endpoints, is_reflection_path,
 };
 pub use client::{AgentGrpcClient, ClientAuth, connect_client, connect_client_with_auth};
 pub use exa_tool::{
@@ -81,6 +81,14 @@ pub async fn start_grpc_server(
         if config.grpc.auth.oauth.is_configured() {
             println!(" - OAuth 2.0 Bearer: ENABLED");
         }
+        println!(
+            " - Unauthenticated Reflection: {}",
+            if config.grpc.auth.allow_unauthenticated_reflection {
+                "ALLOWED"
+            } else {
+                "DISABLED"
+            }
+        );
         let auth_layer = create_auth_layer(&config.grpc.auth)?;
         Server::builder()
             .layer(auth_layer)

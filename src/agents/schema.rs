@@ -6,9 +6,11 @@ pub fn build_schema_prompt_section(table_name: &str, fields: &[String]) -> Strin
 
     let mut field_descriptions = Vec::new();
     let mut example_map = serde_json::Map::new();
+    let mut defined_field_names = std::collections::HashSet::new();
 
     for f in fields {
         let (name, type_str, default_val) = parse_field_info(f);
+        defined_field_names.insert(name.clone());
         let hint = semantic_hint_for_field(&name, &type_str);
 
         let mut desc = format!("- `{name}` (type: {type_str})");
@@ -26,6 +28,31 @@ pub fn build_schema_prompt_section(table_name: &str, fields: &[String]) -> Strin
     let example_json = serde_json::to_string_pretty(&serde_json::json!([example_map]))
         .unwrap_or_else(|_| "[]".to_string());
 
+    let has_raw_text = defined_field_names.contains("raw_text");
+    let has_title = defined_field_names.contains("title");
+    let has_discovery_query = defined_field_names.contains("discovery_query");
+
+    let mut rules = Vec::with_capacity(4);
+    if has_raw_text && !has_title {
+        rules.push(
+            "ONLY use the exact keys defined above. Do NOT output keys like 'title' or 'incident_title'; place all headlines and incident summaries together into 'raw_text'.",
+        );
+    } else {
+        rules.push("ONLY use the exact keys defined above.");
+    }
+    rules.push("Format all dates as 'YYYY-MM-DD' strings (e.g. \"2000-02-15\").");
+    if has_discovery_query {
+        rules.push("Store the exact boolean search string used in 'discovery_query'.");
+    }
+    rules.push("Do NOT wrap fields in nested objects or alter column names.");
+
+    let rules_section = rules
+        .iter()
+        .enumerate()
+        .map(|(idx, rule)| format!("{}. {rule}", idx + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+
     format!(
         "STRICT SCHEMA CONFORMANCE REQUIRED FOR TABLE '{table_name}':\n\
         The target database table is SCHEMAFULL. Every object in the returned JSON array MUST strictly use only the allowed keys listed below:\n\n\
@@ -34,10 +61,7 @@ pub fn build_schema_prompt_section(table_name: &str, fields: &[String]) -> Strin
         EXAMPLE JSON STRUCTURE:\n\
         {}\n\n\
         CRITICAL RULES FOR FIELD MAPPING:\n\
-        1. ONLY use the exact keys defined above. Do NOT output keys like 'title' or 'incident_title'; place all headlines and incident summaries together into 'raw_text'.\n\
-        2. Format all dates as 'YYYY-MM-DD' strings (e.g. \"2000-02-15\").\n\
-        3. Store the exact boolean search string used in 'discovery_query'.\n\
-        4. Do NOT wrap fields in nested objects or alter column names.",
+        {rules_section}",
         field_descriptions.join("\n"),
         example_json
     )
@@ -241,6 +265,51 @@ mod tests {
         assert!(section.contains("STRICT SCHEMA CONFORMANCE REQUIRED FOR TABLE 'incident_source'"));
         assert!(section.contains("- `url` (type: string)"));
         assert!(section.contains("[default: 'Pending']"));
+        // Without `raw_text` or `discovery_query`, crime-specific rules must NOT be emitted
+        assert!(!section.contains("Do NOT output keys like 'title'"));
+        assert!(!section.contains("discovery_query"));
+    }
+
+    #[test]
+    fn test_build_schema_prompt_section_non_crime_vs_crime_rules() {
+        let non_crime = build_schema_prompt_section(
+            "spd_corruption",
+            &[
+                "title (TYPE string)".to_string(),
+                "year (TYPE int)".to_string(),
+                "amount_eur (TYPE float)".to_string(),
+                "summary (TYPE string)".to_string(),
+                "source_url (TYPE string)".to_string(),
+            ],
+        );
+        assert!(non_crime.contains("- `title` (type: string)"));
+        assert!(!non_crime.contains("Do NOT output keys like 'title'"));
+        assert!(!non_crime.contains("raw_text"));
+        assert!(!non_crime.contains("discovery_query"));
+        assert!(non_crime.contains("1. ONLY use the exact keys defined above."));
+        assert!(non_crime.contains("2. Format all dates"));
+        assert!(non_crime.contains("3. Do NOT wrap fields"));
+
+        let crime = build_schema_prompt_section(
+            "incident_source",
+            &[
+                "url (TYPE string)".to_string(),
+                "raw_text (TYPE string)".to_string(),
+                "discovery_query (TYPE string)".to_string(),
+            ],
+        );
+        assert!(crime.contains("Do NOT output keys like 'title'"));
+        assert!(crime.contains("Store the exact boolean search string used in 'discovery_query'."));
+
+        // If a schema explicitly defines BOTH `raw_text` and `title`, do NOT forbid `title`.
+        let both = build_schema_prompt_section(
+            "articles",
+            &[
+                "title (TYPE string)".to_string(),
+                "raw_text (TYPE string)".to_string(),
+            ],
+        );
+        assert!(!both.contains("Do NOT output keys like 'title'"));
     }
 
     #[test]

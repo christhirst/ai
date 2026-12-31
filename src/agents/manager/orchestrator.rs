@@ -906,8 +906,11 @@ impl ManagerAgent {
                     build_qwen_client(&self.config, options.base_url.as_deref())?;
                 let normalized_thinking_level =
                     normalize_thinking_level(options.thinking_level.as_deref())?;
-                let params =
-                    build_qwen_additional_params(false, normalized_thinking_level.as_deref());
+                let params = build_qwen_additional_params(
+                    model,
+                    false,
+                    normalized_thinking_level.as_deref(),
+                );
                 let agent = attach_manager_tools(
                     client.agent(model),
                     preamble,

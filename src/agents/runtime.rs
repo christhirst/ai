@@ -402,11 +402,19 @@ pub fn normalize_thinking_level(
     }
 }
 
+/// Returns `true` when `model` is a Qwen-family model name (case-insensitive prefix `"qwen"`).
+pub fn is_qwen_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("qwen")
+}
+
 /// Builds DashScope/Qwen OpenAI-compatible `additional_params`.
 ///
 /// Explicitly sets `"enable_thinking": false` unless `effective_thinking_level` is `"medium"` or `"high"`
 /// so non-streaming tool-call turns on `qwen3.7-flash` / Qwen3 models remain fast and reliable.
+/// Only sends `enable_search` / `search_options` when `model` starts with `qwen` (case-insensitive)
+/// so non-Qwen models hosted on DashScope (e.g. `deepseek-*`) do not fail with unsupported parameter errors.
 pub fn build_qwen_additional_params(
+    model: &str,
     enable_native_search: bool,
     effective_thinking_level: Option<&str>,
 ) -> serde_json::Value {
@@ -420,7 +428,7 @@ pub fn build_qwen_additional_params(
     let mut params = serde_json::Map::new();
     params.insert("enable_thinking".to_string(), json!(enable_thinking));
 
-    if enable_native_search {
+    if enable_native_search && is_qwen_model(model) {
         params.insert("enable_search".to_string(), json!(true));
         params.insert(
             "search_options".to_string(),
@@ -774,7 +782,10 @@ fn build_provider_agent(
 
             let normalized_thinking_level =
                 normalize_thinking_level(options.thinking_level.as_deref())?;
+            let use_native_search =
+                options.enable_grounding && !has_external_tools && is_qwen_model(model);
             let params = build_qwen_additional_params(
+                model,
                 options.enable_grounding && !has_external_tools,
                 normalized_thinking_level.as_deref(),
             );
@@ -793,7 +804,7 @@ fn build_provider_agent(
                 provider = "qwen",
                 model = %model,
                 base_url = %effective_base_url,
-                grounding = options.enable_grounding && !has_external_tools,
+                grounding = use_native_search,
                 thinking_level = ?normalized_thinking_level,
                 exa = exa_enabled,
                 octen = octen_enabled,
@@ -1229,5 +1240,32 @@ mod tests {
                 "Did NOT expect quota/rate-limit detection for: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_build_qwen_additional_params_guards_non_qwen_models() {
+        assert!(is_qwen_model("qwen-plus"));
+        assert!(is_qwen_model("QWEN3.5-flash"));
+        assert!(is_qwen_model("  qwen-max  "));
+        assert!(!is_qwen_model("deepseek-v3"));
+        assert!(!is_qwen_model("DeepSeek-R1"));
+        assert!(!is_qwen_model("glm-4.5"));
+
+        // Qwen model with native search enabled gets enable_search + search_options
+        let qwen_params = build_qwen_additional_params("qwen-plus", true, None);
+        assert_eq!(qwen_params["enable_thinking"], json!(false));
+        assert_eq!(qwen_params["enable_search"], json!(true));
+        assert_eq!(qwen_params["search_options"]["forced_search"], json!(true));
+
+        // Case-insensitive Qwen prefix also gets native search
+        let qwen_upper = build_qwen_additional_params("Qwen3-Max", true, Some("high"));
+        assert_eq!(qwen_upper["enable_thinking"], json!(true));
+        assert_eq!(qwen_upper["enable_search"], json!(true));
+
+        // Non-Qwen model on DashScope (e.g. deepseek-v3) MUST NOT receive enable_search/search_options
+        let deepseek_params = build_qwen_additional_params("deepseek-v3", true, Some("low"));
+        assert_eq!(deepseek_params, json!({ "enable_thinking": false }));
+        assert!(deepseek_params.get("enable_search").is_none());
+        assert!(deepseek_params.get("search_options").is_none());
     }
 }

@@ -12,7 +12,7 @@
 
 An intelligent, production-ready ETL and autonomous research agent microservice that extracts factual, structured datasets from natural language prompts, web search engines, or document archives, and populates [SurrealDB](https://surrealdb.com/) tables.
 
-Powered by **Rig**, **Tonic gRPC**, and multi-provider LLM backends ([Google Gemini 3+](https://ai.google.dev/), [Alibaba DashScope / Qwen](https://dashscope.aliyun.com/), and OpenAI-compatible local models), the service supports configurable external search tools via `tool_search` (`exa`, `octen`, `both`, or `none`) — equipping **Exa.ai** (`exa_search`, `exa_get_contents`) and/or **Octen.ai** (`octen_search`, `octen_extract`) — alongside native Google Search / Qwen search grounding, **S3 document attachments** (CSV, JSON, PDF), **automated fact-checking**, **time-series interval stepping**, strict gRPC security middleware (OAuth 2.0 & Basic Auth), and dynamic secret resolution via **OpenBao / HashiCorp Vault**.
+Powered by **Rig**, **Tonic gRPC**, and multi-provider LLM backends ([Google Gemini 3+](https://ai.google.dev/), [Alibaba DashScope / Qwen](https://dashscope.aliyun.com/), and OpenAI-compatible local models), the service supports **autonomous goal-driven multi-round research** (`RunAutonomousResearch*`, `VerifyResearchEntries`) backed by staging/checkpoint tables and append-only verification date history, a **DB-backed Research Topic Registry & incremental update jobs** (`_autonomous_research_topics`, `Upsert/List/Get/DeleteResearchTopic`, `RunResearchTopicUpdate`), configurable external search tools via `tool_search` (`exa`, `octen`, `both`, or `none`) — equipping **Exa.ai** (`exa_search`, `exa_get_contents`) and/or **Octen.ai** (`octen_search`, `octen_extract`) — **keyless scientific literature search** (`alphaXiv`, `OpenAlex`, `bioRxiv`, `PubMed`), **MCP client integration** (`streamable_http` / `stdio`), **DB-backed agent skills** (`_agent_skills`), native Google Search / Qwen search grounding, **S3 document attachments** (CSV, JSON, PDF), **automated fact-checking**, **time-series interval stepping**, strict gRPC security middleware (OAuth 2.0 & Basic Auth), and dynamic secret resolution via **OpenBao / HashiCorp Vault**.
 
 ---
 
@@ -33,14 +33,15 @@ flowchart TD
     end
 
     subgraph CoreService["Tonic gRPC Server (TablePopulatorService)"]
-        PopService["TablePopulatorService<br/>- PopulateTable / Exa / Octen<br/>- RunManagerAgent (ManagerAgent)<br/>- Intervals (Batch & Stream)<br/>- Fact-Checking (Batch & Stream)<br/>- Schema Introspection & SurrealQL"]
+        PopService["TablePopulatorService<br/>- PopulateTable / Exa / Octen<br/>- RunManagerAgent (ManagerAgent)<br/>- RunAutonomousResearch / Stream / Status<br/>- VerifyResearchEntries<br/>- Research Topics & Incremental Updates<br/>- Skills & Research Ledger<br/>- Intervals & Fact-Checking (Batch/Stream)<br/>- Schema Introspection & SurrealQL"]
         Reflection["gRPC Server Reflection (v1 & v1alpha)"]
     end
 
     subgraph AgentRuntime["Refactored Agent Runtime (src/agents/)"]
-        Manager["ManagerAgent<br/>(list_available_roles, spawn_role_agent,<br/>spawn_role_agents_parallel)"]
-        SpecializedAgents["Specialized Role Sub-Agents & Single Agents<br/>(researcher, fact_checker, extractor,<br/>analyst, reviewer, summarizer, custom)"]
-        SharedRuntime["Shared Runtime & Tools<br/>(Provider Dispatch, ExhaustedModelTracker,<br/>Exa & Octen PortableTools)"]
+        Autonomous["AutonomousResearchEngine<br/>(goal_planner, occurrence_discoverer,<br/>credibility_evaluator, case_enricher,<br/>record_verifier, goal_judge)"]
+        Manager["ManagerAgent<br/>(list_available_roles, spawn_role_agent,<br/>spawn_role_agents_parallel, read_spawn_output)"]
+        SpecializedAgents["Specialized Role Sub-Agents & Single Agents<br/>(researcher, fact_checker, extractor, analyst,<br/>reviewer, summarizer, data_architect, custom)"]
+        SharedRuntime["Shared Runtime & EvidenceLedger<br/>(Provider Dispatch, ExhaustedModelTracker,<br/>Citation Verification, Exa/Octen/Paper/MCP Tools)"]
     end
 
     subgraph LLMProviders["Multi-Model LLM Providers"]
@@ -49,17 +50,19 @@ flowchart TD
         LocalLLM["Company-Hosted Local LLMs<br/>(vLLM, Ollama, LiteLLM via local1/local2)"]
     end
 
-    subgraph ResearchTools["Web Research (tool_search) & Document Grounding"]
+    subgraph ResearchTools["Web Research, Literature, MCP & Document Grounding"]
         ExaSearch["Exa.ai Search (/search)<br/>(Date filters, domains, text & highlights)"]
         ExaContents["Exa.ai Contents (/contents)<br/>(Full document text retrieval)"]
         OctenSearch["Octen.ai Search (/search)<br/>(Time/domain filters, highlights & content)"]
         OctenExtract["Octen.ai Extract (/extract)<br/>(Structured page extraction & markdown)"]
+        Literature["Scientific Literature (keyless)<br/>(alphaXiv, OpenAlex, bioRxiv, PubMed)"]
+        McpServers["MCP Servers (solid-api via HTTP/stdio)<br/>(Schema, CRUD & query tools)"]
         GoogleGround["Native Provider Search<br/>(Gemini google_search / Qwen enable_search)"]
         S3Storage["S3 Storage (AWS S3, MinIO, Ceph)<br/>(PDF, CSV, text attachments)"]
     end
 
     subgraph StorageSecrets["Data & Secret Infrastructure"]
-        SurrealDB[("SurrealDB<br/>(Embedded mem:// or Remote ws://)")]
+        SurrealDB[("SurrealDB (mem:// or ws://)<br/>(Result, *_candidates, *_goal_state,<br/>_autonomous_research_topics, _agent_skills,<br/>_research_runs, _research_dead_ends)")]
         Vault["OpenBao / HashiCorp Vault<br/>(Secret Resolution & Lease Auto-Renew)"]
     end
 
@@ -75,8 +78,10 @@ flowchart TD
     BasicAuth -->|Authenticated Identity| Reflection
     OAuth -->|Authenticated Identity| Reflection
 
+    PopService -->|Closed-Loop Goal Runs & Updates| Autonomous
     PopService -->|Orchestrate / Extract / Verify| Manager
     PopService -->|Single-Agent Dispatch| SpecializedAgents
+    Autonomous --> SharedRuntime
     Manager -->|Bounded Parallel Spawns| SpecializedAgents
     Manager --> SharedRuntime
     SpecializedAgents --> SharedRuntime
@@ -89,26 +94,32 @@ flowchart TD
     Gemini & Qwen & LocalLLM <-->|tool_search: octen / both| OctenSearch
     Gemini & Qwen & LocalLLM <-->|tool_search: exa / both| ExaContents
     Gemini & Qwen & LocalLLM <-->|tool_search: octen / both| OctenExtract
+    Gemini & Qwen & LocalLLM <-->|enable_literature=true| Literature
+    SpecializedAgents <-->|data_architect / MCP| McpServers
     PopService <-->|Fetch Documents| S3Storage
 
-    PopService -->|Introspect & Insert Records| SurrealDB
+    PopService -->|Introspect, Stage, Persist & Watermark| SurrealDB
+    Autonomous -->|Stage, Checkpoint & Promote| SurrealDB
     PopService -.->|Fetch & Renew Secrets| Vault
 ```
 
-### Agent Module Architecture (`src/agents/`)
+### Agent & Database Module Architecture (`src/agents/`, `src/db/`)
 
-All LLM prompt execution, structured extraction, investigative fact-checking, search tools, and hierarchical orchestration are consolidated under `src/agents/`:
+All LLM prompt execution, structured extraction, investigative fact-checking, evidence verification, autonomous goal-driven research, search/literature/MCP tools, hierarchical orchestration, and persistence are consolidated under `src/agents/` and `src/db/`:
 
 | Module | Responsibility |
 | :--- | :--- |
-| `src/agents/error.rs` | Unified `Send + Sync + 'static` `AgentError` enum (`Config`, `UnsupportedModel`, `InvalidThinkingLevel`, `Provider`, `QuotaOrRateLimit`, `JsonParse`, `Tool`, `RoleNotFound`, `BudgetExceeded`, `Execution`). |
+| `src/agents/error.rs` | Unified `Send + Sync + 'static` `AgentError` enum (`Config`, `UnsupportedModel`, `InvalidThinkingLevel`, `Provider`, `QuotaOrRateLimit`, `JsonParse`, `Tool`, `RoleNotFound`, `BudgetExceeded`, `Timeout`, `Execution`). |
 | `src/agents/runtime.rs` | Shared provider clients (`build_gemini_client`, `build_qwen_client`, `build_local_client`), `AgentRunOptions`, `ExhaustedModelTracker`, quota/rate-limit detection, JSON response parsing, and `execute_agent_prompt_with_fallbacks`. |
-| `src/agents/schema.rs` | SurrealDB schema prompt formatting (`build_schema_prompt_section`), field parsing (`parse_field_info`), semantic hints, and example synthesis. |
+| `src/agents/evidence.rs` | `EvidenceLedger` canonical URL/paper-ID tracking and deterministic filtering of unobserved citation URLs across `sources`, `source_urls`, `url`, and `source_url`. |
+| `src/agents/schema.rs` | SurrealDB schema prompt formatting (`build_schema_prompt_section`), field parsing (`parse_field_info`), semantic hints (including verification and topic-agnostic fields), and example synthesis. |
 | `src/agents/extractor.rs` | `TableExtractorAgent` and backwards-compatible `extract_table_data*` entry points. |
-| `src/agents/fact_checker.rs` | `FactCheckerAgent`, `FactCheckOutcome`, and `fact_check_record*` entry points. |
+| `src/agents/fact_checker.rs` | `FactCheckerAgent`, `FactCheckOutcome`, `RecordVerificationOutcome`, `verify_record`, shared `normalize_verification_verdict` / `clamp_credibility_score` / `parse_credibility_score` helpers, and `fact_check_record*` entry points. |
+| `src/agents/autonomous/{mod,types,topics,engine}.rs` | `AutonomousResearchEngine`, request/DB-driven `TopicProfile` (`resolve_topic_profile_from_inputs`, zero hardcoded domain presets), `build_autonomous_role_registry`, `AutonomousGoalConfig`, `TopicUpdateConfig`, and `VerifyEntriesConfig`. |
 | `src/agents/prompt.rs` & `prompt_typed.rs` | Standalone unstructured and typed (`GdpRecord`, `Homecides`) agents built on the shared runtime. |
-| `src/agents/tools/{mod,exa,octen}.rs` | `SearchToolsSelection`, `ResolvedSearchTools`, `ExaSearchTool`, `ExaContentsTool`, `OctenSearchTool`, `OctenExtractTool`, and `build_agent_with_search_tools`. |
-| `src/agents/manager/{mod,roles,spawn_tool,orchestrator}.rs` | `ManagerAgent`, `ManagerConfig`, `RoleRegistry`, `RoleSpec`, `SpawnCoordinator`, and Rig `PortableTool` orchestration tools (`list_available_roles`, `spawn_role_agent`, `spawn_role_agents_parallel`). |
+| `src/agents/tools/{mod,exa,octen,literature,mcp}.rs` | `SearchToolsSelection`, `ResolvedSearchTools`, `ExaSearchTool`, `ExaContentsTool`, `OctenSearchTool`, `OctenExtractTool`, `PaperDiscoverTool`, `PaperReadTool`, `StreamableHttpMcpClient`, `StdioMcpClient`, and `build_agent_with_tools`. |
+| `src/agents/manager/{mod,roles,spawn_tool,orchestrator,ledger_tools,skill_tools}.rs` | `ManagerAgent`, `ManagerConfig`, `RoleRegistry`, `RoleSpec`, `SpawnCoordinator`, and Rig `PortableTool` orchestration tools (`list_available_roles`, `spawn_role_agent`, `spawn_role_agents_parallel`, `read_spawn_output`, `query_research_ledger`, `record_research_dead_end`, `list_skills`, `read_skill`). |
+| `src/db/{autonomous_research,research_ledger,skills}.rs` | `ResearchTopicRecord` CRUD & monotonic watermarks (`_autonomous_research_topics`), staging/goal-state persistence, result promotion & append-only verification history, incremental update date-window computation, research ledger (`_research_runs`, `_research_dead_ends`), and skills storage (`_agent_skills`). |
 
 ---
 
@@ -143,6 +154,11 @@ All LLM prompt execution, structured extraction, investigative fact-checking, se
   - **Custom Roles & Role Filtering**: Register custom `AgentRoleSpec` definitions (per-role `provider`, `model`, `temperature`, `thinking_level`, `enable_grounding`, `allow_search_tools`, `max_turns`) and restrict the active role set via `enabled_roles` (`--roles`).
   - **Parallel Execution, Spawn Budgets & Concurrency Controls**: `SpawnCoordinator` enforces an atomic `max_spawns` budget (default `8`), bounds concurrent sub-agents with a Tokio `Semaphore` (`max_parallel`, default `4`), caps orchestrator turns (`max_manager_turns`, default `12`, clamped `>= 2`), prevents recursive sub-agent spawning, and shares one `ExhaustedModelTracker` across the manager and all spawned sub-agents.
   - **Dual Execution Modes**: Run free-form analytical/research objectives, or pass `table_name` (with optional `define_table_sql` and `omit_fields`) to extract, sanitize, and persist structured records directly into SurrealDB via `ManagerAgent::run_for_table_extraction`.
+- **Autonomous Goal-Driven Multi-Round Research, DB Topic Registry & Incremental Updates**:
+  - Qoder-style closed-loop engine (`plan -> parallel discover -> deduplicate -> evaluate -> enrich -> verify -> promote -> fresh-eyes judge / expand_slices`) exposed via `RunAutonomousResearch`, streaming `RunAutonomousResearchStream`, `GetAutonomousResearchStatus`, and standalone/periodic `VerifyResearchEntries`.
+  - **3-Table SurrealDB Architecture**: Uses staging `candidates_table` (`<result_table>_candidates`), checkpoint `state_table` (`<result_table>_goal_state`) for timeout recovery & `resume_goal_id`, and verified `result_table` with append-only verification history (`verification_status`, `last_verified_at`, `verification_dates`, `verification_count`, `credibility_score`, `dedup_key`, `verifications`).
+  - **100% Request- & DB-Driven Topic Registry**: Zero hardcoded domain presets in server code — topic slugs, discovery guidance, evaluation criteria, enrichment objectives, and schemas come from requests and persist in `_autonomous_research_topics` (or custom `topics_table`) via `Upsert/List/Get/DeleteResearchTopic`.
+  - **Incremental Update Jobs (`RunResearchTopicUpdate`)**: Tracks a monotonic `last_covered_date` watermark per topic (updated only on `converged` runs) and updates single, selected, or all enabled topics over `[start_date, target_end_date]` with optional `overlap_days`, `force_rerun`, and per-topic failure isolation.
 - **Automated Investigative Fact-Checking**:
   - `FactCheckEntries` and server-streaming `FactCheckEntriesStream` audit existing database records (filtered by `record_ids`, `start_date`/`end_date` on `incident_date` or `fetched_at` via `date_field`, `status_filter`, and `limit`) against real-time web sources.
   - Supports native grounding as well as `tool_search` (`exa`, `octen`, `both`, `none`), `tool_search_api_key`, `exa_api_key`/`enable_exa`, and `octen_api_key`/`enable_octen`.
@@ -229,7 +245,7 @@ gRPC Authentication: ACTIVE
 
 ## Using the CLI (`grpc_client`)
 
-The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), `ManagerAgent` orchestration (`--manager`), automatic model fallback (`--fallback-models`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
+The `grpc_client` CLI supports all authentication methods, LLM providers (`gemini`, `qwen`, `local1`, `local2`), autonomous goal-driven research (`--autonomous`, `--verify-entries`, `--autonomous-status`), DB-backed topic registry & incremental update jobs (`--upsert-topic`, `--list-topics`, `--get-topic`, `--delete-topic`, `--run-topic-update`), `ManagerAgent` orchestration (`--manager`), keyless literature tools (`--literature`), database-backed skills (`--upload-skill`, `--list-skills`, `--get-skill`, `--delete-skill`), automatic model fallback (`--fallback-models`), external search tools (`--tool-search`, `--exa`, `--octen`), S3 attachments, and interval stepping.
 
 ### 1. Basic Operations & Schema Inspection
 
@@ -593,6 +609,17 @@ fresh_eyes_review = false            # Run unbiased fresh-eyes Reviewer pass bef
 max_spawn_output_bytes = 8192        # Inline byte budget per spawned output (full output via `read_spawn_output`)
 # default_timeout_secs = 300         # Optional default run-level timeout in seconds for ManagerAgent
 skills_enabled = true                # Load progressive-disclosure skills from SurrealDB (`_agent_skills`)
+# autonomous_max_rounds = 5
+# autonomous_max_spawns_per_round = 12
+# autonomous_max_total_spawns = 60
+# autonomous_max_parallel = 4
+# autonomous_slices_per_round = 4
+# autonomous_min_credibility_score = 0.6
+
+# Optional MCP client configuration (see `config.toml.example` for full streamable_http & stdio options)
+# [mcp]
+# enabled = false
+# default_timeout_secs = 30
 
 [vault.keys]
 # gemini_api_key = ["gemini_api_key", "api_key"]
@@ -831,15 +858,30 @@ For long-running, high-recall investigative datasets, the service provides a clo
 2. **`state_table`** (temp table #2; defaults to `<result_table>_goal_state`): Persists `GoalStateRecord` checkpoints, work slices (`pending` / `in_progress` / `completed` / `exhausted` / `failed`), spawn usage, coverage notes, and dead ends so interrupted runs can be inspected (`GetAutonomousResearchStatus`) or resumed (`resume_goal_id`).
 3. **`result_table`**: Holds only verified, schema-conforming records promoted from staging, with optional `cleanup_temp_tables = true` to prune staging rows once converged.
 
+#### Closed-Loop Phases & Verification Gate
+
+Each round coordinates specialized autonomous roles registered via `build_autonomous_role_registry(...)` (leaving the 7-role `RoleRegistry::with_defaults()` untouched):
+
+1. **Plan** (`goal_planner` or deterministic date intervals from `start_date` / `end_date` / `interval`) → orthogonal `WorkSlice` queue persisted in `state_table`.
+2. **Discover** (`occurrence_discoverer`) → parallel slice search, `EvidenceLedger` URL verification, and deduplicated upsert into `candidates_table` by `(goal_id, dedup_key)`.
+3. **Evaluate** (`credibility_evaluator`) → relevance and credibility scoring (`0.0..=1.0`); rejects irrelevant, `disputed`, or below-threshold leads.
+4. **Enrich** (`case_enricher`, optional via `enable_enrichment`) → domain-neutral follow-up research driven purely by the request/DB `enrichment_objectives`.
+5. **Verify & Promote** (`record_verifier`, optional `extractor` for custom schemas) → strict promotion gate: when `require_verification = true` (default), `disputed`, `unverifiable`, and `credibility_score < min_credibility_score` candidates are **rejected** rather than promoted (`partially_verified` is promoted only when score meets the threshold). Omitted fields (`omit_fields`) are stripped even on `SCHEMALESS` result tables.
+6. **Judge Convergence** (`goal_judge`, when `fresh_eyes_judge = true`) → decides `converged`, `continue`, or `expand_slices` (appending deduplicated gap-closing slices for the next round).
+
 #### DB-Backed Research Topic Registry (`_autonomous_research_topics`)
 
-Autonomous research topics are **request-driven and persisted in SurrealDB** — there are no hardcoded domain presets required inside the server. Supply a `topic` slug along with `description`, `discovery_guidance`, `evaluation_criteria`, `enrichment_objectives`, and `recommended_result_fields` in `RunAutonomousResearch` (with `save_topic: true`, the default when `topic` is set), or manage definitions directly with the registry RPCs:
+Autonomous research topics are **request-driven and persisted in SurrealDB** — there are no hardcoded domain presets inside the server. Supply a `topic` slug along with `description`, `discovery_guidance`, `evaluation_criteria`, `enrichment_objectives`, and `recommended_result_fields` in `RunAutonomousResearch`, or manage definitions directly with the registry RPCs:
 
-- `UpsertResearchTopic`: Creates or updates a topic definition in `topics_table` (default `_autonomous_research_topics`), preserving `total_runs`, `total_promoted_records`, and existing run watermarks.
+- `save_topic` default behavior: defaults to `true` when `topic`, `goal`, **and** `result_table` are all provided, and `false` when re-running by `topic` alone so stored settings (`enabled`, `initial_start_date`, `min_credibility_score`, `require_verification`, `enable_enrichment`, `auto_define_verification_fields`) are preserved without accidental overwrite.
+- `UpsertResearchTopic`: Creates or updates a topic definition in `topics_table` (default `_autonomous_research_topics`), preserving `created_at`, `initial_start_date` (when already set), `total_runs`, `total_promoted_records`, and any newer `last_covered_date` watermark.
 - `ListResearchTopics`: Lists stored topics (optionally filtered with `enabled_only`).
 - `GetResearchTopic` / `DeleteResearchTopic`: Fetches or deletes a topic definition by normalized slug.
-- **Re-running a saved topic**: Once persisted, `RunAutonomousResearch` allows omitting `result_table` and `goal` when `topic` is set — missing fields are loaded from `_autonomous_research_topics`.
-- **Incremental update jobs (`RunResearchTopicUpdate`)**: Runs sequential incremental updates for specific `topics` or all enabled topics (`run_all_enabled = true`). For each topic, the engine computes the next `[start_date, target_end_date]` window from `last_covered_date` (with optional `overlap_days`), skips topics already covering `target_end_date` unless `force_rerun = true`, and monotonically advances `last_covered_date` after each run.
+- **Re-running a saved topic**: Once persisted, `RunAutonomousResearch` allows omitting `result_table` and `goal` when `topic` is set — missing fields (including `goal` before appending `target_database` instructions) and topic settings are loaded from `_autonomous_research_topics`.
+- **Incremental update jobs (`RunResearchTopicUpdate`)**: Runs sequential incremental updates for specific `topics` or all enabled topics (`run_all_enabled = true`):
+  - `last_covered_date` advances **monotonically** and **only** when a run finishes with `status = "converged"`; non-converged runs (`stopped_budget`, `stopped_max_rounds`, `stopped_timeout`, `failed`) still record `last_run_at`, `last_goal_id`, and `last_run_status` without poisoning `last_covered_date`.
+  - Computes `[start_date, target_end_date]` strictly from `last_covered_date` (never `last_run_at`). When a topic has never converged, falls back to `initial_start_date` → `fallback_start_date` → `target_end_date - 30 days`.
+  - Supports `overlap_days` and `force_rerun`, skips already up-to-date (`status = "up_to_date"`) or disabled (`status = "disabled"`, unless `force_rerun = true`) topics, isolates missing (`status = "not_found"`) or failed topics per entry, and reports non-converged updates as `success = false` under `topics_failed`.
 
 #### Verification History Fields
 
@@ -946,7 +988,7 @@ grpcurl -plaintext \
 
 ### External Search & Key Request Fields
 
-Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckEntriesRequest`, and `RunManagerAgentRequest`:
+Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckEntriesRequest`, `RunManagerAgentRequest`, `AutonomousResearchRequest`, `VerifyResearchEntriesRequest`, and `RunResearchTopicUpdateRequest`:
 
 | Proto Field | CLI Flag (`grpc_client`) | Description |
 | :--- | :--- | :--- |
@@ -956,10 +998,11 @@ Available on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckE
 | `exa_api_key` | `--exa-api-key <KEY>` | Per-request Exa.ai API key override. |
 | `enable_octen` | `--octen` | Enables Octen.ai tools (`octen_search`, `octen_extract`); automatically `true` on `PopulateTableOcten*` RPCs. |
 | `octen_api_key` | `--octen-api-key <KEY>` | Per-request Octen.ai API key override. |
+| `enable_literature` | `--literature` | Enables keyless scientific literature tools (`paper_discover`, `paper_read` via alphaXiv, OpenAlex, bioRxiv, PubMed). |
 
 ### Model Quota Fallback Request Fields
 
-Available via `repeated string fallback_models` on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckEntriesRequest`, and `RunManagerAgentRequest`:
+Available via `repeated string fallback_models` on `PopulateTableRequest`, `PopulateTableIntervalRequest`, `FactCheckEntriesRequest`, `RunManagerAgentRequest`, `AutonomousResearchRequest`, `VerifyResearchEntriesRequest`, and `RunResearchTopicUpdateRequest`:
 
 | Proto Field | CLI Flag (`grpc_client`) | Description |
 | :--- | :--- | :--- |
@@ -1040,14 +1083,17 @@ Run the comprehensive automated test suite (including Exa.ai and Octen.ai mock s
 cargo test --all-targets
 ```
 
-To run gRPC integration tests specifically:
+To run specific integration test suites:
 ```bash
+cargo test --test autonomous_research_tests
+cargo test --test manager_agent_tests
+cargo test --test db_tests
 cargo test --test grpc_tests
 ```
 
 Run formatting and linting checks:
 ```bash
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 ```
 

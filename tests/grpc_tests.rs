@@ -129,6 +129,7 @@ async fn test_grpc_service_methods() {
             database: "test_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: "127.0.0.1".to_string(),
@@ -210,6 +211,7 @@ async fn test_grpc_network_roundtrip() {
             database: "net_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: addr.ip().to_string(),
@@ -305,6 +307,7 @@ async fn test_populate_table_request_receipt_and_validation() {
             database: "pop_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: "127.0.0.1".to_string(),
@@ -590,6 +593,7 @@ async fn test_populate_table_interval_validation_and_stepping() {
             database: "test_db".to_string(),
             username: Some("root".to_string()),
             password: Some("root".to_string()),
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: "127.0.0.1".to_string(),
@@ -680,6 +684,7 @@ async fn test_gemini_3_model_enforcement_and_thinking_level() {
             database: "test_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: "127.0.0.1".to_string(),
@@ -852,6 +857,7 @@ async fn test_grpc_middleware_authentication_full_suite() {
             static_tokens: vec!["static_secret_token_123".to_string()],
             ..Default::default()
         },
+        ..Default::default()
     };
 
     let config = Arc::new(AppConfig {
@@ -863,6 +869,7 @@ async fn test_grpc_middleware_authentication_full_suite() {
             database: "auth_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: addr.ip().to_string(),
@@ -1174,6 +1181,7 @@ async fn test_grpc_reflection_v1_and_v1alpha() {
             database: "refl_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: addr.ip().to_string(),
@@ -2187,6 +2195,7 @@ async fn test_populate_table_exa_end_to_end_tool_call_with_qwen() {
             database: "exa_e2e_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         ..Default::default()
     });
@@ -2684,6 +2693,7 @@ async fn test_populate_table_octen_end_to_end_multi_turn_with_qwen() {
             database: "octen_e2e_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         ..Default::default()
     });
@@ -2781,6 +2791,7 @@ async fn test_populate_table_both_tools_advertised_with_qwen() {
             database: "both_e2e_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         ..Default::default()
     });
@@ -3058,6 +3069,7 @@ async fn test_bare_table_name_in_define_table_sql_ignored() {
             database: "bare_ddl_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         ..Default::default()
     });
@@ -3100,27 +3112,27 @@ fn test_qwen_additional_params_disables_thinking_by_default() {
     use ai::grpc::extractor::build_qwen_additional_params;
 
     assert_eq!(
-        build_qwen_additional_params(false, None),
+        build_qwen_additional_params("qwen-plus", false, None),
         json!({ "enable_thinking": false })
     );
     assert_eq!(
-        build_qwen_additional_params(false, Some("minimal")),
+        build_qwen_additional_params("qwen-plus", false, Some("minimal")),
         json!({ "enable_thinking": false })
     );
     assert_eq!(
-        build_qwen_additional_params(false, Some("low")),
+        build_qwen_additional_params("qwen-plus", false, Some("low")),
         json!({ "enable_thinking": false })
     );
     assert_eq!(
-        build_qwen_additional_params(false, Some("medium")),
+        build_qwen_additional_params("qwen-plus", false, Some("medium")),
         json!({ "enable_thinking": true })
     );
     assert_eq!(
-        build_qwen_additional_params(false, Some("high")),
+        build_qwen_additional_params("qwen-plus", false, Some("high")),
         json!({ "enable_thinking": true })
     );
     assert_eq!(
-        build_qwen_additional_params(true, None),
+        build_qwen_additional_params("qwen-plus", true, None),
         json!({
             "enable_thinking": false,
             "enable_search": true,
@@ -3132,7 +3144,7 @@ fn test_qwen_additional_params_disables_thinking_by_default() {
         })
     );
     assert_eq!(
-        build_qwen_additional_params(true, Some("high")),
+        build_qwen_additional_params("QWEN3-max", true, Some("high")),
         json!({
             "enable_thinking": true,
             "enable_search": true,
@@ -3142,6 +3154,10 @@ fn test_qwen_additional_params_disables_thinking_by_default() {
                 "enable_source": true
             }
         })
+    );
+    assert_eq!(
+        build_qwen_additional_params("deepseek-v3", true, Some("low")),
+        json!({ "enable_thinking": false })
     );
 }
 
@@ -3273,6 +3289,7 @@ async fn test_populate_table_interval_persists_when_unary_caller_cancels() {
             database: "cancel_persist_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: grpc_addr.ip().to_string(),
@@ -3513,6 +3530,7 @@ async fn test_populate_table_interval_qwen_quota_fallback_chain() {
             database: "fallback_chain_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         ..Default::default()
     });
@@ -3947,6 +3965,7 @@ async fn test_run_manager_agent_end_to_end_live_grpc_with_local1_mock() {
             database: "mgr_e2e_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: grpc_addr.ip().to_string(),
@@ -4134,6 +4153,7 @@ async fn test_run_manager_agent_table_extraction_end_to_end_live_grpc() {
             database: "mgr_tbl_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: grpc_addr.ip().to_string(),
@@ -4256,6 +4276,7 @@ async fn test_fact_check_entries_quotes_uuid_digit_and_numeric_record_ids() {
             database: "fc_ids_db".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         ..Default::default()
     });
@@ -5036,6 +5057,7 @@ async fn spawn_grpc_test_server(
             database: db_name.to_string(),
             username: None,
             password: None,
+            auth_level: None,
         },
         grpc: GrpcConfig {
             host: addr.ip().to_string(),
@@ -6052,6 +6074,748 @@ async fn test_rerun_by_topic_preserves_settings_and_appends_target_database() {
     assert_eq!(after.enable_enrichment, Some(false));
     assert_eq!(after.auto_define_verification_fields, Some(false));
     assert_eq!(after.last_covered_date.as_deref(), Some("2025-03-31"));
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_research_dataset_fast_persists_and_returns_compact_metadata() {
+    use ai::grpc::ResearchDatasetRequest;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let seen_prompt = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_prompt_cl = std::sync::Arc::clone(&seen_prompt);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let llm_handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let req = read_full_http_request(&mut stream).await;
+            *seen_prompt_cl.lock().unwrap() = req;
+            let content = json!([
+                {
+                    "title": "Case One",
+                    "year": 2002,
+                    "category": "donations",
+                    "amount_eur": 420000,
+                    "source_url": "https://example.de/case-1"
+                },
+                {
+                    "title": "Case Two",
+                    "year": 2018,
+                    "category": "procurement",
+                    "amount_eur": 150000,
+                    "source_url": "https://example.de/case-2"
+                },
+                {
+                    "title": "Case Three (capped)",
+                    "year": 2021,
+                    "category": "lobbying",
+                    "amount_eur": 75000,
+                    "source_url": "https://example.de/case-3"
+                }
+            ])
+            .to_string();
+            let body = mock_chat_completion_text("chatcmpl-rd", "mock-rd", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (grpc_addr, app_db, server_handle) =
+        spawn_grpc_test_server("rd_ns", "rd_db", llm_addr).await;
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let resp = client
+        .research_dataset(ResearchDatasetRequest {
+            query: "German SPD corruption cases".to_string(),
+            table_name: None,
+            namespace: None,
+            database: None,
+            fields: vec![
+                "title".to_string(),
+                "year".to_string(),
+                "category".to_string(),
+                "amount_eur".to_string(),
+                "source_url".to_string(),
+            ],
+            define_table_sql: None,
+            depth: Some("fast".to_string()),
+            max_records: Some(2),
+            tool_search: Some("none".to_string()),
+            provider: Some("local1".to_string()),
+            model: None,
+        })
+        .await
+        .expect("ResearchDataset RPC failed")
+        .into_inner();
+
+    assert!(resp.success, "Expected success, got: {}", resp.message);
+    assert_eq!(resp.namespace, "rd_ns");
+    assert_eq!(resp.database, "rd_db");
+    assert_eq!(resp.table_name, "research_german_spd_corruption_cases");
+    assert_eq!(resp.records_count, 2);
+    assert_eq!(
+        resp.columns,
+        vec!["title", "year", "category", "amount_eur", "source_url"]
+    );
+    assert_eq!(
+        resp.suggested_query,
+        "SELECT * FROM research_german_spd_corruption_cases;"
+    );
+    assert!(
+        !resp.records_json.contains('\n'),
+        "records_json must be compact JSON"
+    );
+    assert_eq!(
+        resp.sources,
+        vec!["https://example.de/case-1", "https://example.de/case-2"]
+    );
+
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&resp.records_json).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0]["year"], json!(2002));
+    assert_eq!(parsed[0]["amount_eur"], json!(420000));
+
+    let prompt_sent = seen_prompt.lock().unwrap().clone();
+    assert!(prompt_sent.contains("JSON numbers"));
+    assert!(!prompt_sent.contains("Do NOT output keys like 'title'"));
+
+    let db_rows = execute_surrealql(
+        &*app_db,
+        "SELECT * FROM research_german_spd_corruption_cases;",
+    )
+    .await
+    .unwrap();
+    assert_eq!(db_rows.as_array().unwrap().len(), 2);
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_research_dataset_returns_static_records_when_db_persistence_fails() {
+    use ai::config::LocalLlmConfig;
+    use ai::grpc::ResearchDatasetRequest;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let llm_handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let _req = read_full_http_request(&mut stream).await;
+            let content = json!([
+                {
+                    "title": "Fallback Row",
+                    "year": 2024,
+                    "amount_eur": 99000,
+                    "source_url": "https://example.org/fallback"
+                }
+            ])
+            .to_string();
+            let body = mock_chat_completion_text("chatcmpl-fb", "mock-fb", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Bind a closed local port so remote SurrealDB connection fails cleanly and fast.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_db_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let db = init_memory_db("default_ns", "default_db").await.unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    drop(grpc_listener);
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("test-key".to_string()),
+            model: Some("mock-fb".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: format!("http://{closed_db_addr}"),
+            namespace: "default_ns".to_string(),
+            database: "default_db".to_string(),
+            username: Some("root".to_string()),
+            password: Some("root".to_string()),
+            auth_level: Some("auto".to_string()),
+        },
+        grpc: GrpcConfig {
+            host: grpc_addr.ip().to_string(),
+            port: grpc_addr.port(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+    let server = TablePopulatorServiceServer::new(service);
+    let server_handle = tokio::spawn(async move {
+        let _ = Server::builder().add_service(server).serve(grpc_addr).await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    // Request an overridden namespace so get_db_for_request tries to reach the closed remote endpoint.
+    let resp = client
+        .research_dataset(ResearchDatasetRequest {
+            query: "Fallback static dataset test".to_string(),
+            table_name: Some("fallback_static_tbl".to_string()),
+            namespace: Some("solidflow".to_string()),
+            database: Some("research".to_string()),
+            fields: vec![
+                "title".to_string(),
+                "year".to_string(),
+                "amount_eur".to_string(),
+                "source_url".to_string(),
+            ],
+            define_table_sql: None,
+            depth: Some("fast".to_string()),
+            max_records: Some(10),
+            tool_search: Some("none".to_string()),
+            provider: Some("local1".to_string()),
+            model: None,
+        })
+        .await
+        .expect("ResearchDataset should still succeed when DB persistence fails")
+        .into_inner();
+
+    assert!(resp.success);
+    assert!(
+        resp.message.contains("SurrealDB persistence failed"),
+        "Expected clear persistence warning, got: {}",
+        resp.message
+    );
+    assert_eq!(resp.suggested_query, "");
+    assert_eq!(resp.records_count, 1);
+    assert_eq!(
+        resp.columns,
+        vec!["title", "year", "amount_eur", "source_url"]
+    );
+    assert_eq!(resp.sources, vec!["https://example.org/fallback"]);
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&resp.records_json).unwrap();
+    assert_eq!(parsed[0]["title"], json!("Fallback Row"));
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_start_autonomous_research_non_blocking_returns_goal_id_and_completes_in_background() {
+    use ai::grpc::{AutonomousResearchRequest, GetAutonomousResearchStatusRequest};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let llm_handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let req = read_full_http_request(&mut stream).await;
+            let content = if req.contains("Decompose this autonomous research goal") {
+                tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
+                json!([{
+                    "slice_id": "s1",
+                    "label": "Overview",
+                    "query_focus": "Background slice"
+                }])
+                .to_string()
+            } else if req.contains("Discover all distinct real-world occurrences") {
+                json!({"occurrences": [], "dead_ends": []}).to_string()
+            } else {
+                json!({
+                    "verdict": "converged",
+                    "summary": "Background research finished",
+                    "coverage_notes": ["Completed overview"],
+                    "new_slices": []
+                })
+                .to_string()
+            };
+            let body = mock_chat_completion_text("chatcmpl-bg", "mock-bg", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("bg_auton_ns", "bg_auton_db", llm_addr).await;
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    let started = std::time::Instant::now();
+    let start_resp = client
+        .start_autonomous_research(AutonomousResearchRequest {
+            goal: "Research background test topic".to_string(),
+            result_table: "bg_results".to_string(),
+            max_rounds: Some(1),
+            verify_citations: Some(false),
+            provider: Some("local1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("StartAutonomousResearch RPC failed")
+        .into_inner();
+    let rpc_elapsed = started.elapsed();
+
+    assert!(start_resp.success);
+    assert!(!start_resp.goal_id.is_empty());
+    assert_eq!(start_resp.status, "running");
+    assert_eq!(start_resp.namespace, "bg_auton_ns");
+    assert_eq!(start_resp.database, "bg_auton_db");
+    assert_eq!(start_resp.result_table, "bg_results");
+    assert_eq!(start_resp.state_table, "bg_results_goal_state");
+    assert_eq!(start_resp.candidates_table, "bg_results_candidates");
+    assert!(
+        rpc_elapsed < std::time::Duration::from_secs(2),
+        "StartAutonomousResearch should return promptly without blocking, took {rpc_elapsed:?}"
+    );
+
+    // Poll GetAutonomousResearchStatus until the detached background task converges.
+    let mut final_status = String::new();
+    for _ in 0..40 {
+        let st = client
+            .get_autonomous_research_status(GetAutonomousResearchStatusRequest {
+                goal_id: start_resp.goal_id.clone(),
+                state_table: start_resp.state_table.clone(),
+                result_table: Some(start_resp.result_table.clone()),
+                namespace: None,
+                database: None,
+            })
+            .await
+            .expect("GetAutonomousResearchStatus failed")
+            .into_inner();
+        assert!(
+            st.found,
+            "Initialized goal must immediately exist in state_table"
+        );
+        final_status = st.status;
+        if final_status != "running" {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_status, "converged");
+
+    server_handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_reflection_includes_source_info_and_bypasses_auth_while_rpcs_require_auth() {
+    use ai::config::GrpcAuthConfig;
+    use ai::grpc::{ClientAuth, connect_client_with_auth, create_auth_layer};
+    use prost::Message as _;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient as ReflectionClientV1;
+    use tonic_reflection::pb::v1::{
+        ServerReflectionRequest as ReflectionReqV1,
+        server_reflection_request::MessageRequest as MessageReqV1,
+        server_reflection_response::MessageResponse as MessageRespV1,
+    };
+
+    // 1. Server with auth active and default allow_unauthenticated_reflection = true
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let db = init_memory_db("refl_auth_ns", "refl_auth_db")
+        .await
+        .unwrap();
+    let app_db = Arc::new(AppDb::Local(db));
+
+    let auth_config = GrpcAuthConfig {
+        enabled: Some(true),
+        admin_user: "admin".to_string(),
+        admin_password: Some("refl-secret-pw".to_string()),
+        ..Default::default()
+    };
+    assert!(auth_config.allow_unauthenticated_reflection);
+
+    let config = Arc::new(AppConfig {
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "refl_auth_ns".to_string(),
+            database: "refl_auth_db".to_string(),
+            username: None,
+            password: None,
+            auth_level: None,
+        },
+        grpc: GrpcConfig {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            auth: auth_config.clone(),
+        },
+        ..Default::default()
+    });
+
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+    let svc = TablePopulatorServiceServer::new(service);
+    let reflection_v1 = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(ai::grpc::FILE_DESCRIPTOR_SET)
+        .build_v1()
+        .unwrap();
+    let reflection_v1alpha = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(ai::grpc::FILE_DESCRIPTOR_SET)
+        .build_v1alpha()
+        .unwrap();
+    let auth_layer = create_auth_layer(&auth_config).unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .layer(auth_layer)
+            .add_service(reflection_v1)
+            .add_service(reflection_v1alpha)
+            .add_service(svc)
+            .serve(addr)
+            .await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+
+    // Unauthenticated v1 reflection succeeds and returns descriptor with source_code_info comments
+    let mut refl_client = ReflectionClientV1::new(channel);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(ReflectionReqV1 {
+        host: String::new(),
+        message_request: Some(MessageReqV1::FileContainingSymbol(
+            "table_populator.TablePopulatorService".to_string(),
+        )),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    let mut stream = refl_client
+        .server_reflection_info(ReceiverStream::new(rx))
+        .await
+        .expect("Unauthenticated v1 reflection should succeed by default")
+        .into_inner();
+    let resp = stream.message().await.unwrap().unwrap();
+    let fds_bytes = match resp.message_response {
+        Some(MessageRespV1::FileDescriptorResponse(fdr)) => fdr.file_descriptor_proto,
+        other => panic!("Unexpected reflection response: {other:?}"),
+    };
+    assert!(!fds_bytes.is_empty());
+
+    #[derive(prost::Message)]
+    struct MinimalLocation {
+        #[prost(string, optional, tag = "3")]
+        leading_comments: Option<String>,
+    }
+    #[derive(prost::Message)]
+    struct MinimalSourceCodeInfo {
+        #[prost(message, repeated, tag = "1")]
+        location: Vec<MinimalLocation>,
+    }
+    #[derive(prost::Message)]
+    struct MinimalFileDescriptorProto {
+        #[prost(message, optional, tag = "9")]
+        source_code_info: Option<MinimalSourceCodeInfo>,
+    }
+
+    let fd = MinimalFileDescriptorProto::decode(fds_bytes[0].as_slice()).unwrap();
+    let comments: Vec<String> = fd
+        .source_code_info
+        .expect("Descriptor must include source_code_info with proto doc comments")
+        .location
+        .into_iter()
+        .filter_map(|loc| loc.leading_comments)
+        .collect();
+    assert!(
+        comments.iter().any(|c| c.contains("chart-ready")),
+        "Expected ResearchDataset doc comment in reflection source_code_info, got: {comments:?}"
+    );
+    assert!(
+        comments.iter().any(|c| c.contains("Non-blocking variant")),
+        "Expected StartAutonomousResearch doc comment in reflection source_code_info"
+    );
+
+    // Unauthenticated TablePopulatorService RPC is strictly rejected
+    let mut unauth_client = connect_client(&format!("http://{addr}")).await.unwrap();
+    let err = unauth_client
+        .list_tables(ListTablesRequest {
+            namespace: None,
+            database: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    // Authenticated TablePopulatorService RPC succeeds
+    let mut auth_client = connect_client_with_auth(
+        &format!("http://{addr}"),
+        Some(ClientAuth::Basic {
+            user: "admin".to_string(),
+            pass: "refl-secret-pw".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        auth_client
+            .list_tables(ListTablesRequest {
+                namespace: None,
+                database: None,
+            })
+            .await
+            .is_ok()
+    );
+
+    server_handle.abort();
+
+    // 2. Server with allow_unauthenticated_reflection = false rejects unauthenticated reflection
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    drop(listener2);
+
+    let auth_deny_cfg = GrpcAuthConfig {
+        enabled: Some(true),
+        admin_user: "admin".to_string(),
+        admin_password: Some("refl-secret-pw".to_string()),
+        allow_unauthenticated_reflection: false,
+        ..Default::default()
+    };
+    let reflection_v1_deny = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(ai::grpc::FILE_DESCRIPTOR_SET)
+        .build_v1()
+        .unwrap();
+    let auth_deny_layer = create_auth_layer(&auth_deny_cfg).unwrap();
+    let server2_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .layer(auth_deny_layer)
+            .add_service(reflection_v1_deny)
+            .serve(addr2)
+            .await;
+    });
+    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+    let channel2 = tonic::transport::Channel::from_shared(format!("http://{addr2}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut refl_client2 = ReflectionClientV1::new(channel2);
+    let (tx2, rx2) = tokio::sync::mpsc::channel(1);
+    tx2.send(ReflectionReqV1 {
+        host: String::new(),
+        message_request: Some(MessageReqV1::ListServices(String::new())),
+    })
+    .await
+    .unwrap();
+    drop(tx2);
+    let mut denied_stream = match refl_client2
+        .server_reflection_info(ReceiverStream::new(rx2))
+        .await
+    {
+        Err(status) => {
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+            server2_handle.abort();
+            return;
+        }
+        Ok(resp) => resp.into_inner(),
+    };
+    let err = denied_stream.message().await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    server2_handle.abort();
+}
+
+#[tokio::test]
+async fn test_research_dataset_validation_and_thorough_depth() {
+    use ai::grpc::ResearchDatasetRequest;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let llm_handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = match accept_res {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let _req = read_full_http_request(&mut stream).await;
+            let content = json!([
+                {
+                    "title": "Thorough Case",
+                    "year": 2023,
+                    "amount_eur": 310000,
+                    "source_url": "https://example.de/thorough-1"
+                }
+            ])
+            .to_string();
+            let body = mock_chat_completion_text("chatcmpl-rd-th", "mock-rd-th", &content);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (grpc_addr, _app_db, server_handle) =
+        spawn_grpc_test_server("rd_th_ns", "rd_th_db", llm_addr).await;
+    let mut client = connect_client(&format!("http://{grpc_addr}"))
+        .await
+        .expect("Failed to connect gRPC client");
+
+    // 1. Empty query rejected
+    let err = client
+        .research_dataset(ResearchDatasetRequest {
+            query: "   ".to_string(),
+            table_name: None,
+            namespace: None,
+            database: None,
+            fields: vec![],
+            define_table_sql: None,
+            depth: None,
+            max_records: None,
+            tool_search: None,
+            provider: Some("local1".to_string()),
+            model: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 2. Invalid depth rejected
+    let err = client
+        .research_dataset(ResearchDatasetRequest {
+            query: "Valid query".to_string(),
+            table_name: None,
+            namespace: None,
+            database: None,
+            fields: vec![],
+            define_table_sql: None,
+            depth: Some("ultra".to_string()),
+            max_records: None,
+            tool_search: None,
+            provider: Some("local1".to_string()),
+            model: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 3. max_records = 0 rejected
+    let err = client
+        .research_dataset(ResearchDatasetRequest {
+            query: "Valid query".to_string(),
+            table_name: None,
+            namespace: None,
+            database: None,
+            fields: vec![],
+            define_table_sql: None,
+            depth: Some("fast".to_string()),
+            max_records: Some(0),
+            tool_search: None,
+            provider: Some("local1".to_string()),
+            model: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    // 4. Thorough depth runs ManagerAgent::run_for_table_extraction and persists rows
+    let resp = client
+        .research_dataset(ResearchDatasetRequest {
+            query: "Thorough dataset test".to_string(),
+            table_name: Some("thorough_cases".to_string()),
+            namespace: None,
+            database: None,
+            fields: vec![
+                "title".to_string(),
+                "year".to_string(),
+                "amount_eur".to_string(),
+                "source_url".to_string(),
+            ],
+            define_table_sql: None,
+            depth: Some("thorough".to_string()),
+            max_records: Some(10),
+            tool_search: Some("none".to_string()),
+            provider: Some("local1".to_string()),
+            model: None,
+        })
+        .await
+        .expect("ResearchDataset thorough RPC failed")
+        .into_inner();
+    assert!(resp.success);
+    assert_eq!(resp.table_name, "thorough_cases");
+    assert_eq!(resp.records_count, 1);
+    assert_eq!(resp.suggested_query, "SELECT * FROM thorough_cases;");
+    assert_eq!(
+        resp.columns,
+        vec!["title", "year", "amount_eur", "source_url"]
+    );
+    assert_eq!(resp.sources, vec!["https://example.de/thorough-1"]);
 
     server_handle.abort();
     let _ = shutdown_tx.send(());

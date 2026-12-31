@@ -305,6 +305,9 @@ pub struct DatabaseConfig {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// SurrealDB signin scope: `"auto"` (default), `"root"`, `"namespace"`, or `"database"`.
+    #[serde(default = "default_db_auth_level")]
+    pub auth_level: Option<String>,
 }
 
 impl Default for DatabaseConfig {
@@ -315,6 +318,7 @@ impl Default for DatabaseConfig {
             database: default_db_database(),
             username: None,
             password: None,
+            auth_level: default_db_auth_level(),
         }
     }
 }
@@ -329,6 +333,10 @@ fn default_db_namespace() -> String {
 
 fn default_db_database() -> String {
     "ai".to_string()
+}
+
+pub fn default_db_auth_level() -> Option<String> {
+    Some("auto".to_string())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -381,7 +389,11 @@ pub fn default_admin_user() -> String {
     "admin".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+pub fn default_allow_unauthenticated_reflection() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct GrpcAuthConfig {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -391,6 +403,20 @@ pub struct GrpcAuthConfig {
     pub admin_password: Option<String>,
     #[serde(default)]
     pub oauth: GrpcOauthConfig,
+    #[serde(default = "default_allow_unauthenticated_reflection")]
+    pub allow_unauthenticated_reflection: bool,
+}
+
+impl Default for GrpcAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            admin_user: default_admin_user(),
+            admin_password: None,
+            oauth: GrpcOauthConfig::default(),
+            allow_unauthenticated_reflection: default_allow_unauthenticated_reflection(),
+        }
+    }
 }
 
 impl GrpcAuthConfig {
@@ -1321,8 +1347,13 @@ impl AppConfig {
             .set_default("db.endpoint", default_db_endpoint())?
             .set_default("db.namespace", default_db_namespace())?
             .set_default("db.database", default_db_database())?
+            .set_default("db.auth_level", "auto")?
             .set_default("grpc.host", default_grpc_host())?
             .set_default("grpc.port", default_grpc_port() as i64)?
+            .set_default(
+                "grpc.auth.allow_unauthenticated_reflection",
+                default_allow_unauthenticated_reflection(),
+            )?
             .set_default("vault.enabled", default_vault_enabled())?
             .set_default("vault.address", default_vault_address())?
             .set_default("vault.mount", default_vault_mount())?
@@ -1557,6 +1588,17 @@ impl AppConfig {
             config.db.database = db;
         }
 
+        if let Some(auth_level) = first_trimmed_env(&[
+            "SURREALDB_AUTH_LEVEL",
+            "SURREAL_AUTH_LEVEL",
+            "DB_AUTH_LEVEL",
+            "APP_SURREALDB_AUTH_LEVEL",
+            "APP_SURREAL_AUTH_LEVEL",
+            "APP_DB_AUTH_LEVEL",
+        ]) {
+            config.db.auth_level = Some(auth_level);
+        }
+
         if let Some(host) = first_trimmed_env(&["GRPC_HOST", "APP_GRPC_HOST"]) {
             config.grpc.host = host;
         }
@@ -1588,6 +1630,14 @@ impl AppConfig {
 
         if let Some(auth_enabled) = first_raw_env(&["GRPC_AUTH_ENABLED", "APP_GRPC_AUTH_ENABLED"]) {
             config.grpc.auth.enabled = Some(parse_bool_flag(&auth_enabled));
+        }
+
+        if let Some(allow_refl) = first_raw_env(&[
+            "GRPC_ALLOW_UNAUTHENTICATED_REFLECTION",
+            "APP_GRPC_ALLOW_UNAUTHENTICATED_REFLECTION",
+            "ALLOW_UNAUTHENTICATED_REFLECTION",
+        ]) {
+            config.grpc.auth.allow_unauthenticated_reflection = parse_bool_flag(&allow_refl);
         }
 
         if let Some(jwks) = first_trimmed_env(&[
@@ -2503,6 +2553,7 @@ address = "http://127.0.0.1:8200"
                 database: "original_db".to_string(),
                 username: Some("orig_user".to_string()),
                 password: Some("orig_pass".to_string()),
+                auth_level: None,
             },
             ..Default::default()
         };
@@ -3668,5 +3719,31 @@ args = ["mcp", "--profile", "research"]
             McpTransport::Stdio
         );
         assert!("sse".parse::<McpTransport>().is_err());
+    }
+
+    #[test]
+    fn test_db_auth_level_and_reflection_auth_defaults_and_toml() {
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.db.auth_level.as_deref(), Some("auto"));
+        assert!(default_cfg.grpc.auth.allow_unauthenticated_reflection);
+
+        let toml_str = r#"
+[db]
+endpoint = "http://surrealdb:8000"
+namespace = "solidflow"
+database = "research"
+auth_level = "root"
+
+[grpc.auth]
+enabled = true
+admin_password = "pw"
+allow_unauthenticated_reflection = false
+"#;
+        let builder =
+            Config::builder().add_source(config::File::from_str(toml_str, FileFormat::Toml));
+        let cfg: AppConfig = builder.build().unwrap().try_deserialize().unwrap();
+        assert_eq!(cfg.db.auth_level.as_deref(), Some("root"));
+        assert!(!cfg.grpc.auth.allow_unauthenticated_reflection);
+        assert!(cfg.grpc.auth.is_active());
     }
 }

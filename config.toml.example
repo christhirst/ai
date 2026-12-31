@@ -116,6 +116,9 @@ namespace = "data"
 database = "ai"
 # username = "root"
 # password = "root"
+# Signin scope: "auto" (default: db -> ns -> root fallback), "root", "namespace", or "database"
+# Can also be set via SURREALDB_AUTH_LEVEL / DB_AUTH_LEVEL env var.
+# auth_level = "auto"
 
 # Tonic gRPC Server configuration
 [grpc]
@@ -127,6 +130,9 @@ port = 50051
 # If omitted, authentication is activated automatically whenever admin_password or oauth is configured.
 [grpc.auth]
 # enabled = true
+# Allow unauthenticated gRPC Server Reflection (v1/v1alpha) for tool discovery while keeping
+# all TablePopulatorService RPCs authenticated (default: true; env: GRPC_ALLOW_UNAUTHENTICATED_REFLECTION).
+# allow_unauthenticated_reflection = true
 
 # Basic Auth settings for admin
 admin_user = "admin"

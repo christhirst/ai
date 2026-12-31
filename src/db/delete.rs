@@ -241,6 +241,7 @@ mod tests {
             database: "ai".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         }))
     }
 

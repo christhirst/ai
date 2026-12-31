@@ -8,7 +8,7 @@ pub use crate::agents::fact_checker::{
 };
 pub use crate::agents::runtime::{
     build_effective_prompt_with_text_attachments, build_qwen_additional_params,
-    is_quota_or_rate_limit_error,
+    is_quota_or_rate_limit_error, is_qwen_model,
 };
 pub use crate::agents::schema::{build_schema_prompt_section, parse_field_info};
 pub use crate::agents::tools::SearchToolsSelection;

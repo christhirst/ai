@@ -91,6 +91,19 @@ service TablePopulatorService {
 
   // Runs incremental autonomous updates across selected or all enabled DB-backed research topics.
   rpc RunResearchTopicUpdate (RunResearchTopicUpdateRequest) returns (RunResearchTopicUpdateResponse);
+
+  // Researches a topic and extracts clean, flat, chart-ready structured rows, persisting them
+  // into SurrealDB (creating a SCHEMALESS table if needed) and returning metadata before
+  // compact records_json, detected columns, suggested_query, and deduplicated source URLs.
+  // If SurrealDB persistence fails, still returns extracted records_json with success=true
+  // and a clear warning in message so callers can chart static data directly.
+  rpc ResearchDataset (ResearchDatasetRequest) returns (ResearchDatasetResponse);
+
+  // Non-blocking variant of RunAutonomousResearch. Validates inputs, initializes the goal
+  // checkpoint in SurrealDB state_table, spawns the multi-round autonomous research engine
+  // in a detached background task, and returns goal_id immediately (status="running") so
+  // callers can poll progress via GetAutonomousResearchStatus without RPC timeouts.
+  rpc StartAutonomousResearch (AutonomousResearchRequest) returns (StartAutonomousResearchResponse);
 }
 
 message PopulateTableRequest {
@@ -991,6 +1004,81 @@ message RunResearchTopicUpdateResponse {
   repeated TopicUpdateEntryMsg results = 9;
   uint64 total_duration_ms = 10;
   string message = 11;
+}
+
+// Streamlined, LLM-friendly request to research a topic and return a chart-ready dataset.
+message ResearchDatasetRequest {
+  // Required research topic or question (e.g. "corruption scandals involving German SPD with year and EUR amount").
+  string query = 1;
+  // Target SurrealDB table name. If omitted or empty, auto-derived as a safe snake_case identifier like "research_<slug>".
+  optional string table_name = 2;
+  // SurrealDB namespace override (defaults to server configured db.namespace).
+  optional string namespace = 3;
+  // SurrealDB database override (defaults to server configured db.database).
+  optional string database = 4;
+  // Optional list of desired column names for chart-ready structured rows
+  // (e.g. ["title", "year", "category", "amount_eur", "summary", "source_url"]).
+  repeated string fields = 5;
+  // Optional explicit SurrealQL DDL (e.g. "DEFINE TABLE ... SCHEMAFULL; DEFINE FIELD ...").
+  // When omitted and the table does not exist, a SCHEMALESS table is created automatically.
+  optional string define_table_sql = 6;
+  // Research depth: "fast" (default, single-agent TableExtractorAgent) or "thorough" (ManagerAgent multi-role pipeline).
+  optional string depth = 7;
+  // Optional row cap for returned and persisted records (default: 50).
+  optional uint32 max_records = 8;
+  // External search provider override: "none", "exa", "octen", or "both".
+  optional string tool_search = 9;
+  // Optional LLM provider override: "gemini", "qwen", "local1", or "local2".
+  optional string provider = 10;
+  // Optional LLM model override.
+  optional string model = 11;
+}
+
+// Compact response for ResearchDataset ordered with metadata first before records_json
+// so downstream truncation preserves table location, columns, row count, and suggested query.
+message ResearchDatasetResponse {
+  // True when research extraction succeeded (even if SurrealDB persistence fell back to static data).
+  bool success = 1;
+  // Human-readable summary of extraction and persistence status (notes any DB persistence error).
+  string message = 2;
+  // Effective SurrealDB namespace where the dataset was stored (or targeted).
+  string namespace = 3;
+  // Effective SurrealDB database where the dataset was stored (or targeted).
+  string database = 4;
+  // Effective SurrealDB table name (explicit or auto-derived snake_case identifier).
+  string table_name = 5;
+  // Number of rows present in records_json (capped to max_records).
+  uint32 records_count = 6;
+  // Unique ordered field keys present across extracted rows (excluding internal noise fields).
+  repeated string columns = 7;
+  // Ready-to-run SurrealQL query (e.g. "SELECT * FROM <table>;"), or empty if DB persistence failed.
+  string suggested_query = 8;
+  // Compact JSON array of extracted rows, capped to max_records.
+  string records_json = 9;
+  // Deduplicated HTTP(S) source URLs extracted from rows and verified citations.
+  repeated string sources = 10;
+}
+
+// Immediate acknowledgement returned by StartAutonomousResearch after spawning a background job.
+message StartAutonomousResearchResponse {
+  // True when the autonomous research goal was initialized and spawned in the background.
+  bool success = 1;
+  // Unique goal identifier to pass to GetAutonomousResearchStatus.
+  string goal_id = 2;
+  // Initial job status ("running").
+  string status = 3;
+  // Human-readable confirmation message.
+  string message = 4;
+  // Effective SurrealDB namespace used by the autonomous job.
+  string namespace = 5;
+  // Effective SurrealDB database used by the autonomous job.
+  string database = 6;
+  // Target SurrealDB result table receiving verified promoted records.
+  string result_table = 7;
+  // SurrealDB checkpoint table to poll via GetAutonomousResearchStatus.
+  string state_table = 8;
+  // SurrealDB staging table holding discovered candidate occurrences.
+  string candidates_table = 9;
 }
 
 

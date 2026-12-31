@@ -27,6 +27,97 @@ pub fn normalize_base_url(endpoint: &str) -> String {
     url_str.trim_end_matches('/').to_string()
 }
 
+/// SurrealDB signin scope level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DbAuthLevel {
+    /// Attempt database, then namespace, then root signin until one succeeds.
+    #[default]
+    Auto,
+    /// Root-level signin (`{"user", "pass"}` without `ns`/`db`).
+    Root,
+    /// Namespace-level signin (`{"user", "pass", "ns"}`).
+    Namespace,
+    /// Database-level signin (`{"user", "pass", "ns", "db"}`).
+    Database,
+}
+
+impl DbAuthLevel {
+    /// Parses an optional auth-level string (`"auto"`, `"root"`, `"namespace"`/`"ns"`, `"database"`/`"db"`).
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Auto),
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "auto" => Ok(Self::Auto),
+                "root" => Ok(Self::Root),
+                "namespace" | "ns" => Ok(Self::Namespace),
+                "database" | "db" => Ok(Self::Database),
+                other => Err(format!(
+                    "Unsupported db.auth_level '{other}': allowed values are 'auto', 'root', 'namespace', or 'database'."
+                )),
+            },
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Root => "root",
+            Self::Namespace => "namespace",
+            Self::Database => "database",
+        }
+    }
+}
+
+/// Returns the ordered sequence of signin scopes to attempt for a configured [`DbAuthLevel`].
+pub fn signin_attempt_levels(level: DbAuthLevel) -> &'static [DbAuthLevel] {
+    match level {
+        DbAuthLevel::Auto => &[
+            DbAuthLevel::Database,
+            DbAuthLevel::Namespace,
+            DbAuthLevel::Root,
+        ],
+        DbAuthLevel::Root => &[DbAuthLevel::Root],
+        DbAuthLevel::Namespace => &[DbAuthLevel::Namespace],
+        DbAuthLevel::Database => &[DbAuthLevel::Database],
+    }
+}
+
+/// Builds the SurrealDB `/rpc` `signin` JSON payload for a given authentication scope.
+pub fn build_signin_payload(
+    level: DbAuthLevel,
+    username: &str,
+    password: &str,
+    namespace: &str,
+    database: &str,
+) -> serde_json::Value {
+    match level {
+        DbAuthLevel::Root => serde_json::json!({
+            "method": "signin",
+            "params": [{
+                "user": username,
+                "pass": password,
+            }]
+        }),
+        DbAuthLevel::Namespace => serde_json::json!({
+            "method": "signin",
+            "params": [{
+                "user": username,
+                "pass": password,
+                "ns": namespace,
+            }]
+        }),
+        DbAuthLevel::Database | DbAuthLevel::Auto => serde_json::json!({
+            "method": "signin",
+            "params": [{
+                "user": username,
+                "pass": password,
+                "ns": namespace,
+                "db": database,
+            }]
+        }),
+    }
+}
+
 /// HTTP client for remote SurrealDB instances (supports SurrealDB 2.x Cloud and 3.x).
 #[derive(Clone, Debug)]
 pub struct HttpDbClient {
@@ -35,6 +126,7 @@ pub struct HttpDbClient {
     pub database: String,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub auth_level: Option<String>,
     pub client: reqwest::Client,
     pub auth_token: Arc<RwLock<Option<String>>>,
 }
@@ -67,12 +159,14 @@ impl HttpDbClient {
             database: config.database.clone(),
             username: config.username.clone(),
             password: config.password.clone(),
+            auth_level: config.auth_level.clone(),
             client,
             auth_token: Arc::new(RwLock::new(None)),
         }
     }
 
     /// Performs authentication against the remote SurrealDB instance via the `/rpc` signin method.
+    /// Supports root, namespace, database, and automatic fallback signin scopes.
     /// Obtains a JWT token and caches it in `self.auth_token`.
     pub async fn signin(&self) -> Result<String, Box<dyn std::error::Error>> {
         let (username, password) =
@@ -84,61 +178,104 @@ impl HttpDbClient {
                 ),
             };
 
+        let configured_level = DbAuthLevel::parse(self.auth_level.as_deref())
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let attempt_levels = signin_attempt_levels(configured_level);
         let rpc_url = format!("{}/rpc", self.endpoint);
-        let payload = serde_json::json!({
-            "method": "signin",
-            "params": [{
-                "user": username,
-                "pass": password,
-                "ns": self.namespace,
-                "db": self.database,
-            }]
-        });
+        let mut last_auth_error: Option<String> = None;
 
-        let response = self
-            .client
-            .post(&rpc_url)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> {
-                format!("Failed to connect to SurrealDB endpoint at {rpc_url}: {e}").into()
-            })?;
+        for (idx, &level) in attempt_levels.iter().enumerate() {
+            let payload =
+                build_signin_payload(level, username, password, &self.namespace, &self.database);
 
-        let status = response.status();
-        let body: serde_json::Value =
-            response
-                .json()
+            let response = match self
+                .client
+                .post(&rpc_url)
+                .header("Content-Type", "application/json")
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if let Some(prev_err) = last_auth_error {
+                        return Err(prev_err.into());
+                    }
+                    return Err(format!(
+                        "Failed to connect to SurrealDB endpoint at {rpc_url}: {e}"
+                    )
+                    .into());
+                }
+            };
+
+            let status = response.status();
+            let text = response
+                .text()
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> {
+                    format!("Failed to read response from SurrealDB RPC at {rpc_url}: {e}").into()
+                })?;
+
+            if !status.is_success() {
+                let err_msg = format!("SurrealDB authentication HTTP error {status}: {text}");
+                tracing::debug!(
+                    auth_level = level.as_str(),
+                    status = %status,
+                    "SurrealDB signin attempt failed with HTTP error"
+                );
+                last_auth_error = Some(err_msg);
+                continue;
+            }
+
+            let body: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| -> Box<dyn std::error::Error> {
                     format!("Invalid JSON response from SurrealDB RPC at {rpc_url}: {e}").into()
                 })?;
 
-        if !status.is_success() {
-            return Err(format!("SurrealDB authentication HTTP error {status}: {body}").into());
+            if let Some(err) = body.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("Authentication failed");
+                let err_msg = format!("Database authentication failed: {msg}");
+                tracing::debug!(
+                    auth_level = level.as_str(),
+                    error = %msg,
+                    "SurrealDB signin attempt rejected by RPC"
+                );
+                last_auth_error = Some(err_msg);
+                continue;
+            }
+
+            let Some(token) = body
+                .get("result")
+                .and_then(|r| r.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .map(ToString::to_string)
+            else {
+                last_auth_error =
+                    Some("Failed to obtain auth token from SurrealDB signin response".to_string());
+                continue;
+            };
+
+            if idx > 0 {
+                tracing::debug!(
+                    auth_level = level.as_str(),
+                    namespace = %self.namespace,
+                    database = %self.database,
+                    "SurrealDB signin succeeded using fallback auth level"
+                );
+            }
+
+            let mut token_lock = self.auth_token.write().await;
+            *token_lock = Some(token.clone());
+
+            return Ok(token);
         }
 
-        if let Some(err) = body.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("Authentication failed");
-            return Err(format!("Database authentication failed: {msg}").into());
-        }
-
-        let token = body
-            .get("result")
-            .and_then(|r| r.as_str())
-            .ok_or_else(|| -> Box<dyn std::error::Error> {
-                "Failed to obtain auth token from SurrealDB signin response".into()
-            })?
-            .to_string();
-
-        let mut token_lock = self.auth_token.write().await;
-        *token_lock = Some(token.clone());
-
-        Ok(token)
+        Err(last_auth_error
+            .unwrap_or_else(|| "Database authentication failed".to_string())
+            .into())
     }
 
     /// Verifies authentication and authorization against the target SurrealDB instance.
@@ -306,6 +443,7 @@ mod tests {
             database: db.to_string(),
             username: Some("admin".to_string()),
             password: Some("secret".to_string()),
+            auth_level: None,
         }
     }
 
@@ -378,6 +516,7 @@ mod tests {
             database: "ai".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         });
         let err = client.query_raw("INFO FOR DB").await.unwrap_err();
         assert!(err.to_string().contains("Invalid SurrealQL identifier"));
@@ -408,5 +547,178 @@ mod tests {
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|re| re.is_timeout());
         assert!(is_timeout, "Expected reqwest timeout error, got: {err:?}");
+    }
+
+    #[test]
+    fn test_db_auth_level_parsing_and_signin_payload_builder() {
+        assert_eq!(DbAuthLevel::parse(None).unwrap(), DbAuthLevel::Auto);
+        assert_eq!(DbAuthLevel::parse(Some("")).unwrap(), DbAuthLevel::Auto);
+        assert_eq!(DbAuthLevel::parse(Some("auto")).unwrap(), DbAuthLevel::Auto);
+        assert_eq!(DbAuthLevel::parse(Some("ROOT")).unwrap(), DbAuthLevel::Root);
+        assert_eq!(
+            DbAuthLevel::parse(Some("namespace")).unwrap(),
+            DbAuthLevel::Namespace
+        );
+        assert_eq!(
+            DbAuthLevel::parse(Some("ns")).unwrap(),
+            DbAuthLevel::Namespace
+        );
+        assert_eq!(
+            DbAuthLevel::parse(Some("database")).unwrap(),
+            DbAuthLevel::Database
+        );
+        assert_eq!(
+            DbAuthLevel::parse(Some("db")).unwrap(),
+            DbAuthLevel::Database
+        );
+        assert!(DbAuthLevel::parse(Some("invalid")).is_err());
+
+        assert_eq!(
+            signin_attempt_levels(DbAuthLevel::Auto),
+            &[
+                DbAuthLevel::Database,
+                DbAuthLevel::Namespace,
+                DbAuthLevel::Root
+            ]
+        );
+        assert_eq!(
+            signin_attempt_levels(DbAuthLevel::Root),
+            &[DbAuthLevel::Root]
+        );
+
+        let root_payload =
+            build_signin_payload(DbAuthLevel::Root, "root", "pass", "solidflow", "research");
+        assert_eq!(
+            root_payload,
+            serde_json::json!({
+                "method": "signin",
+                "params": [{"user": "root", "pass": "pass"}]
+            })
+        );
+
+        let ns_payload = build_signin_payload(
+            DbAuthLevel::Namespace,
+            "ns_user",
+            "pass",
+            "solidflow",
+            "research",
+        );
+        assert_eq!(
+            ns_payload,
+            serde_json::json!({
+                "method": "signin",
+                "params": [{"user": "ns_user", "pass": "pass", "ns": "solidflow"}]
+            })
+        );
+
+        let db_payload = build_signin_payload(
+            DbAuthLevel::Database,
+            "db_user",
+            "pass",
+            "solidflow",
+            "research",
+        );
+        assert_eq!(
+            db_payload,
+            serde_json::json!({
+                "method": "signin",
+                "params": [{"user": "db_user", "pass": "pass", "ns": "solidflow", "db": "research"}]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_auto_auth_falls_back_from_db_to_ns_to_root() {
+        let (addr, server) = spawn_sequence_http_server(3, |idx, req| match idx {
+            0 => {
+                assert!(req.contains("\"ns\":\"solidflow\""));
+                assert!(req.contains("\"db\":\"research\""));
+                (
+                    200,
+                    r#"{"error":{"code":-32000,"message":"There was a problem with authentication"}}"#
+                        .to_string(),
+                )
+            }
+            1 => {
+                assert!(req.contains("\"ns\":\"solidflow\""));
+                assert!(!req.contains("\"db\":\"research\""));
+                (
+                    200,
+                    r#"{"error":{"code":-32000,"message":"There was a problem with authentication"}}"#
+                        .to_string(),
+                )
+            }
+            2 => {
+                assert!(!req.contains("\"ns\""));
+                assert!(!req.contains("\"db\""));
+                (200, r#"{"result":"root-jwt-token"}"#.to_string())
+            }
+            _ => unreachable!(),
+        })
+        .await;
+
+        let client = HttpDbClient::new(&DatabaseConfig {
+            endpoint: format!("http://{addr}"),
+            namespace: "solidflow".to_string(),
+            database: "research".to_string(),
+            username: Some("root".to_string()),
+            password: Some("rootpass".to_string()),
+            auth_level: Some("auto".to_string()),
+        });
+
+        let token = client.signin().await.unwrap();
+        assert_eq!(token, "root-jwt-token");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_explicit_root_signin_uses_single_request() {
+        let (addr, server) = spawn_sequence_http_server(1, |_idx, req| {
+            assert!(req.starts_with("POST /rpc "));
+            assert!(req.contains("\"user\":\"root\""));
+            assert!(!req.contains("\"ns\""));
+            assert!(!req.contains("\"db\""));
+            (200, r#"{"result":"direct-root-jwt"}"#.to_string())
+        })
+        .await;
+
+        let client = HttpDbClient::new(&DatabaseConfig {
+            endpoint: format!("http://{addr}"),
+            namespace: "solidflow".to_string(),
+            database: "research".to_string(),
+            username: Some("root".to_string()),
+            password: Some("rootpass".to_string()),
+            auth_level: Some("root".to_string()),
+        });
+
+        let token = client.signin().await.unwrap();
+        assert_eq!(token, "direct-root-jwt");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_http_db_client_auto_auth_falls_back_on_plain_text_http_403() {
+        let (addr, server) = spawn_sequence_http_server(3, |idx, _req| match idx {
+            0 => (403, "There was a problem with authentication".to_string()),
+            1 => (401, "Unauthorized namespace credentials".to_string()),
+            2 => (200, r#"{"result":"fallback-root-jwt"}"#.to_string()),
+            _ => unreachable!(),
+        })
+        .await;
+
+        let client = HttpDbClient::new(&DatabaseConfig {
+            endpoint: format!("http://{addr}"),
+            namespace: "solidflow".to_string(),
+            database: "research".to_string(),
+            username: Some("root".to_string()),
+            password: Some("rootpass".to_string()),
+            auth_level: Some("auto".to_string()),
+        });
+
+        let token = client.signin().await.unwrap();
+        assert_eq!(token, "fallback-root-jwt");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
     }
 }

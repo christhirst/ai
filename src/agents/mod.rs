@@ -41,7 +41,7 @@ pub use runtime::{
     build_gemini_client, build_llm_http_client, build_local_client, build_qwen_additional_params,
     build_qwen_client, dispatch_agent_prompt, execute_agent_prompt,
     execute_agent_prompt_with_fallbacks, execute_typed_agent_prompt, is_quota_or_rate_limit_error,
-    normalize_thinking_level, parse_json_response, resolve_local_endpoint_and_key,
+    is_qwen_model, normalize_thinking_level, parse_json_response, resolve_local_endpoint_and_key,
     resolve_provider_and_model,
 };
 pub use schema::{

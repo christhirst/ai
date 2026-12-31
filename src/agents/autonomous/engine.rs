@@ -297,6 +297,30 @@ struct PromoteTaskResult {
     error: Option<String>,
 }
 
+/// Metadata and merged configuration produced when initializing an autonomous research goal
+/// checkpoint prior to spawning background execution.
+#[derive(Debug, Clone)]
+pub struct InitializedAutonomousGoal {
+    pub goal_id: String,
+    pub status: String,
+    pub result_table: String,
+    pub candidates_table: String,
+    pub state_table: String,
+    pub merged_cfg: AutonomousGoalConfig,
+}
+
+struct ResolvedGoalInputs {
+    topics_table: String,
+    normalized_topic_slug: Option<String>,
+    stored_topic: Option<ResearchTopicRecord>,
+    merged_cfg: AutonomousGoalConfig,
+    goal: String,
+    result_table: String,
+    candidates_table: String,
+    state_table: String,
+    topic: TopicProfile,
+}
+
 /// Closed-loop Qoder-style autonomous research engine coordinating planning, parallel discovery,
 /// deduplication, credibility evaluation, deep enrichment, independent verification, promotion,
 /// and fresh-eyes convergence judging with persistent SurrealDB checkpointing.
@@ -344,57 +368,10 @@ impl AutonomousResearchEngine {
             .map_err(db_err_to_agent)
     }
 
-    /// Executes a closed-loop autonomous goal-driven research run.
-    pub async fn run(
+    async fn resolve_goal_inputs(
         &self,
         goal_cfg: &AutonomousGoalConfig,
-        options: &AgentRunOptions,
-        event_tx: Option<mpsc::Sender<AutonomousProgressEvent>>,
-    ) -> Result<AutonomousGoalReport, AgentError> {
-        let timeout_secs = goal_cfg
-            .timeout_secs
-            .or(self.config.research.default_timeout_secs)
-            .filter(|&s| s > 0);
-        let active_state: Arc<Mutex<Option<(String, GoalStateRecord)>>> =
-            Arc::new(Mutex::new(None));
-
-        let fut = self.run_inner(goal_cfg, options, event_tx, Arc::clone(&active_state));
-
-        if let Some(secs) = timeout_secs {
-            let duration = Duration::from_secs(secs);
-            match tokio::time::timeout(duration, fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    let checkpoint = active_state.lock().await.clone();
-                    if let Some((state_table, mut state)) = checkpoint {
-                        state.status = GoalStatus::StoppedTimeout;
-                        state.stop_reason = format!("Timed out after {secs}s");
-                        state.updated_at = now_rfc3339();
-                        if let Err(err) = save_goal_state(&self.db, &state_table, &state).await {
-                            tracing::warn!(
-                                goal_id = %state.goal_id,
-                                error = %err,
-                                "Failed to checkpoint timed-out goal state"
-                            );
-                        }
-                    }
-                    Err(AgentError::Timeout(duration))
-                }
-            }
-        } else {
-            fut.await
-        }
-    }
-
-    async fn run_inner(
-        &self,
-        goal_cfg: &AutonomousGoalConfig,
-        options: &AgentRunOptions,
-        event_tx: Option<mpsc::Sender<AutonomousProgressEvent>>,
-        active_state: Arc<Mutex<Option<(String, GoalStateRecord)>>>,
-    ) -> Result<AutonomousGoalReport, AgentError> {
-        let started_at = Instant::now();
-
+    ) -> Result<ResolvedGoalInputs, AgentError> {
         let topics_table = non_empty_trimmed(goal_cfg.topics_table.as_deref())
             .unwrap_or_else(|| DEFAULT_TOPICS_TABLE.to_string());
         format_surreal_ident(&topics_table).map_err(AgentError::Config)?;
@@ -474,19 +451,18 @@ impl AutonomousResearchEngine {
                 merged_cfg.recommended_result_fields = stored.recommended_result_fields.clone();
             }
         }
-        let goal_cfg = &merged_cfg;
 
-        let goal = goal_cfg.goal.trim().to_string();
+        let goal = merged_cfg.goal.trim().to_string();
         if goal.is_empty() {
             return Err(AgentError::Config("goal must not be empty".into()));
         }
-        let result_table = goal_cfg.result_table.trim().to_string();
+        let result_table = merged_cfg.result_table.trim().to_string();
         if result_table.is_empty() {
             return Err(AgentError::Config("result_table must not be empty".into()));
         }
-        let candidates_table = non_empty_trimmed(goal_cfg.candidates_table.as_deref())
+        let candidates_table = non_empty_trimmed(merged_cfg.candidates_table.as_deref())
             .unwrap_or_else(|| default_candidates_table(&result_table));
-        let state_table = non_empty_trimmed(goal_cfg.state_table.as_deref())
+        let state_table = non_empty_trimmed(merged_cfg.state_table.as_deref())
             .unwrap_or_else(|| default_state_table(&result_table));
 
         format_surreal_ident(&result_table).map_err(AgentError::Config)?;
@@ -496,12 +472,170 @@ impl AutonomousResearchEngine {
         let topic = resolve_topic_profile_from_inputs(
             normalized_topic_slug.as_deref(),
             stored_topic.as_ref(),
-            goal_cfg.description.as_deref(),
-            goal_cfg.discovery_guidance.as_deref(),
-            &goal_cfg.evaluation_criteria,
-            &goal_cfg.enrichment_objectives,
-            &goal_cfg.recommended_result_fields,
+            merged_cfg.description.as_deref(),
+            merged_cfg.discovery_guidance.as_deref(),
+            &merged_cfg.evaluation_criteria,
+            &merged_cfg.enrichment_objectives,
+            &merged_cfg.recommended_result_fields,
         );
+
+        Ok(ResolvedGoalInputs {
+            topics_table,
+            normalized_topic_slug,
+            stored_topic,
+            merged_cfg,
+            goal,
+            result_table,
+            candidates_table,
+            state_table,
+            topic,
+        })
+    }
+
+    /// Validates goal inputs, ensures staging tables exist, and persists an initial `"running"`
+    /// checkpoint in `state_table` so non-blocking callers can return `goal_id` immediately
+    /// before spawning [`Self::run`] in a detached background task.
+    pub async fn initialize_goal(
+        &self,
+        goal_cfg: &AutonomousGoalConfig,
+    ) -> Result<InitializedAutonomousGoal, AgentError> {
+        let mut resolved = self.resolve_goal_inputs(goal_cfg).await?;
+
+        ensure_staging_tables(
+            &self.db,
+            &resolved.candidates_table,
+            resolved.merged_cfg.candidates_table_ddl.as_deref(),
+            &resolved.state_table,
+            resolved.merged_cfg.state_table_ddl.as_deref(),
+        )
+        .await
+        .map_err(db_err_to_agent)?;
+
+        let max_rounds = resolved.merged_cfg.max_rounds.max(1);
+        let state = self
+            .init_or_resume_state(
+                &resolved.merged_cfg,
+                &resolved.goal,
+                &resolved.topic.canonical_name,
+                &resolved.result_table,
+                &resolved.candidates_table,
+                &resolved.state_table,
+                max_rounds,
+            )
+            .await?;
+
+        save_goal_state(&self.db, &resolved.state_table, &state)
+            .await
+            .map_err(db_err_to_agent)?;
+
+        let goal_id = state.goal_id;
+        let status = state.status.as_str().to_string();
+        resolved.merged_cfg.resume_goal_id = Some(goal_id.clone());
+
+        Ok(InitializedAutonomousGoal {
+            goal_id,
+            status,
+            result_table: resolved.result_table,
+            candidates_table: resolved.candidates_table,
+            state_table: resolved.state_table,
+            merged_cfg: resolved.merged_cfg,
+        })
+    }
+
+    /// Marks a persisted goal checkpoint as `failed` if it is still `running`.
+    /// Used by detached background runners so polling clients observe terminal errors.
+    pub async fn mark_goal_failed_if_running(
+        &self,
+        state_table: &str,
+        goal_id: &str,
+        reason: &str,
+    ) {
+        match load_goal_state(&self.db, state_table, goal_id).await {
+            Ok(Some(mut state)) if state.status == GoalStatus::Running => {
+                state.status = GoalStatus::Failed;
+                state.stop_reason = reason.to_string();
+                state.updated_at = now_rfc3339();
+                if let Err(err) = save_goal_state(&self.db, state_table, &state).await {
+                    tracing::warn!(
+                        goal_id = %goal_id,
+                        state_table = %state_table,
+                        error = %err,
+                        "Failed to checkpoint failed goal state"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    goal_id = %goal_id,
+                    state_table = %state_table,
+                    error = %err,
+                    "Failed to reload goal state when marking background failure"
+                );
+            }
+        }
+    }
+
+    /// Executes a closed-loop autonomous goal-driven research run.
+    pub async fn run(
+        &self,
+        goal_cfg: &AutonomousGoalConfig,
+        options: &AgentRunOptions,
+        event_tx: Option<mpsc::Sender<AutonomousProgressEvent>>,
+    ) -> Result<AutonomousGoalReport, AgentError> {
+        let timeout_secs = goal_cfg
+            .timeout_secs
+            .or(self.config.research.default_timeout_secs)
+            .filter(|&s| s > 0);
+        let active_state: Arc<Mutex<Option<(String, GoalStateRecord)>>> =
+            Arc::new(Mutex::new(None));
+
+        let fut = self.run_inner(goal_cfg, options, event_tx, Arc::clone(&active_state));
+
+        if let Some(secs) = timeout_secs {
+            let duration = Duration::from_secs(secs);
+            match tokio::time::timeout(duration, fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let checkpoint = active_state.lock().await.clone();
+                    if let Some((state_table, mut state)) = checkpoint {
+                        state.status = GoalStatus::StoppedTimeout;
+                        state.stop_reason = format!("Timed out after {secs}s");
+                        state.updated_at = now_rfc3339();
+                        if let Err(err) = save_goal_state(&self.db, &state_table, &state).await {
+                            tracing::warn!(
+                                goal_id = %state.goal_id,
+                                error = %err,
+                                "Failed to checkpoint timed-out goal state"
+                            );
+                        }
+                    }
+                    Err(AgentError::Timeout(duration))
+                }
+            }
+        } else {
+            fut.await
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        goal_cfg: &AutonomousGoalConfig,
+        options: &AgentRunOptions,
+        event_tx: Option<mpsc::Sender<AutonomousProgressEvent>>,
+        active_state: Arc<Mutex<Option<(String, GoalStateRecord)>>>,
+    ) -> Result<AutonomousGoalReport, AgentError> {
+        let started_at = Instant::now();
+        let resolved = self.resolve_goal_inputs(goal_cfg).await?;
+        let topics_table = resolved.topics_table;
+        let normalized_topic_slug = resolved.normalized_topic_slug;
+        let stored_topic = resolved.stored_topic;
+        let goal_cfg = &resolved.merged_cfg;
+        let goal = resolved.goal;
+        let result_table = resolved.result_table;
+        let candidates_table = resolved.candidates_table;
+        let state_table = resolved.state_table;
+        let topic = resolved.topic;
 
         if goal_cfg.save_topic
             && let Some(ref topic_slug) = normalized_topic_slug

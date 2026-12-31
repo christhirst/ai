@@ -23,6 +23,7 @@ async fn test_db_initialization() {
         database: "test_custom_db".to_string(),
         username: None,
         password: None,
+        auth_level: None,
     };
 
     let config_db: AppDb = init_db_from_config(&config)
@@ -350,6 +351,7 @@ async fn test_db_check_auth_local() {
         database: "ai".to_string(),
         username: None,
         password: None,
+        auth_level: None,
     };
     let db = init_db_from_config(&mem_config)
         .await

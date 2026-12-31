@@ -304,6 +304,7 @@ mod tests {
             database: "ai".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         }))
     }
 
@@ -315,6 +316,7 @@ mod tests {
             database: "ai".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         }));
         let res = create_gdp_records(&db, &[]).await.unwrap();
         assert!(res.is_empty());
@@ -329,6 +331,7 @@ mod tests {
             database: "ai".to_string(),
             username: None,
             password: None,
+            auth_level: None,
         }));
 
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

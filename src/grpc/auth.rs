@@ -310,21 +310,43 @@ impl AuthValidator {
     }
 }
 
+/// Returns `true` when `path` belongs to the gRPC Server Reflection v1 or v1alpha service.
+pub fn is_reflection_path(path: &str) -> bool {
+    path.starts_with("/grpc.reflection.v1.") || path.starts_with("/grpc.reflection.v1alpha.")
+}
+
 /// Request interceptor for tonic-middleware to authenticate all incoming gRPC calls.
 #[derive(Clone)]
 pub struct GrpcAuthInterceptor {
     pub validator: Arc<AuthValidator>,
+    pub allow_unauthenticated_reflection: bool,
 }
 
 impl GrpcAuthInterceptor {
     pub fn new(validator: Arc<AuthValidator>) -> Self {
-        Self { validator }
+        Self {
+            validator,
+            allow_unauthenticated_reflection: true,
+        }
+    }
+
+    pub fn with_allow_unauthenticated_reflection(
+        validator: Arc<AuthValidator>,
+        allow_unauthenticated_reflection: bool,
+    ) -> Self {
+        Self {
+            validator,
+            allow_unauthenticated_reflection,
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl RequestInterceptor for GrpcAuthInterceptor {
     async fn intercept(&self, mut req: Request<Body>) -> Result<Request<Body>, Status> {
+        if self.allow_unauthenticated_reflection && is_reflection_path(req.uri().path()) {
+            return Ok(req);
+        }
         let identity = self.validator.validate_headers(req.headers()).await?;
         req.extensions_mut().insert(identity);
         Ok(req)
@@ -336,7 +358,10 @@ pub fn create_auth_layer(
     auth_config: &GrpcAuthConfig,
 ) -> Result<RequestInterceptorLayer<GrpcAuthInterceptor>, Box<dyn std::error::Error>> {
     let validator = Arc::new(AuthValidator::new(auth_config));
-    let interceptor = GrpcAuthInterceptor::new(validator);
+    let interceptor = GrpcAuthInterceptor::with_allow_unauthenticated_reflection(
+        validator,
+        auth_config.allow_unauthenticated_reflection,
+    );
     Ok(RequestInterceptorLayer::new(interceptor))
 }
 
@@ -522,6 +547,7 @@ mod tests {
             admin_user: "admin".to_string(),
             admin_password: Some("secret123".to_string()),
             oauth: Default::default(),
+            ..Default::default()
         };
         let validator = AuthValidator::new(&config);
 
@@ -539,6 +565,7 @@ mod tests {
             admin_user: "admin".to_string(),
             admin_password: Some("secret123".to_string()),
             oauth: Default::default(),
+            ..Default::default()
         };
         let validator = AuthValidator::new(&config);
 
@@ -560,6 +587,7 @@ mod tests {
             admin_user: "admin".to_string(),
             admin_password: Some("secret123".to_string()),
             oauth: Default::default(),
+            ..Default::default()
         };
         let validator = AuthValidator::new(&config);
 
@@ -587,6 +615,7 @@ mod tests {
                 audience: Some("test-aud".to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let validator = AuthValidator::new(&config);
 
@@ -629,6 +658,7 @@ mod tests {
                 jwt_secret: Some(secret.to_string()),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let validator = AuthValidator::new(&config);
 
@@ -665,6 +695,7 @@ mod tests {
                 static_tokens: vec!["static_dev_token_xyz".to_string()],
                 ..Default::default()
             },
+            ..Default::default()
         };
         let validator = AuthValidator::new(&config);
 
@@ -746,5 +777,82 @@ mod tests {
 
         let report = check_oauth_at_startup(&mut config).await.unwrap();
         assert!(report.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_reflection_bypass_vs_rpc_enforcement() {
+        assert!(is_reflection_path(
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
+        ));
+        assert!(is_reflection_path(
+            "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"
+        ));
+        assert!(!is_reflection_path(
+            "/table_populator.TablePopulatorService/ResearchDataset"
+        ));
+        assert!(!is_reflection_path("/grpc.health.v1.Health/Check"));
+
+        let config = GrpcAuthConfig {
+            enabled: Some(true),
+            admin_user: "admin".to_string(),
+            admin_password: Some("secret123".to_string()),
+            oauth: Default::default(),
+            allow_unauthenticated_reflection: true,
+        };
+        let validator = Arc::new(AuthValidator::new(&config));
+
+        // 1. Default allow_unauthenticated_reflection = true: reflection bypasses auth, service RPC fails
+        let interceptor_allow = GrpcAuthInterceptor::with_allow_unauthenticated_reflection(
+            Arc::clone(&validator),
+            true,
+        );
+
+        let refl_v1_req = Request::builder()
+            .uri("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo")
+            .body(Body::empty())
+            .unwrap();
+        assert!(interceptor_allow.intercept(refl_v1_req).await.is_ok());
+
+        let refl_v1alpha_req = Request::builder()
+            .uri("/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo")
+            .body(Body::empty())
+            .unwrap();
+        assert!(interceptor_allow.intercept(refl_v1alpha_req).await.is_ok());
+
+        let rpc_unauth_req = Request::builder()
+            .uri("/table_populator.TablePopulatorService/ResearchDataset")
+            .body(Body::empty())
+            .unwrap();
+        let err = interceptor_allow
+            .intercept(rpc_unauth_req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Authenticated service RPC still succeeds
+        let encoded = base64::engine::general_purpose::STANDARD.encode("admin:secret123");
+        let rpc_auth_req = Request::builder()
+            .uri("/table_populator.TablePopulatorService/ResearchDataset")
+            .header("authorization", format!("Basic {encoded}"))
+            .body(Body::empty())
+            .unwrap();
+        let authed = interceptor_allow.intercept(rpc_auth_req).await.unwrap();
+        assert_eq!(
+            authed.extensions().get::<AuthIdentity>(),
+            Some(&AuthIdentity::Admin("admin".to_string()))
+        );
+
+        // 2. allow_unauthenticated_reflection = false: reflection also requires auth
+        let interceptor_deny =
+            GrpcAuthInterceptor::with_allow_unauthenticated_reflection(validator, false);
+        let refl_denied_req = Request::builder()
+            .uri("/grpc.reflection.v1.ServerReflection/ServerReflectionInfo")
+            .body(Body::empty())
+            .unwrap();
+        let err = interceptor_deny
+            .intercept(refl_denied_req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 }
