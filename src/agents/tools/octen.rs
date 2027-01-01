@@ -263,12 +263,25 @@ pub struct OctenSearchTool {
 
 impl OctenSearchTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+        Self::new_with_client(api_key, base_url, build_tool_http_client("Octen"))
+    }
+
+    pub fn new_with_client(
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
-            client: build_tool_http_client("Octen"),
+            client,
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
             evidence_ledger: None,
         }
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
@@ -468,12 +481,25 @@ pub struct OctenExtractTool {
 
 impl OctenExtractTool {
     pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+        Self::new_with_client(api_key, base_url, build_tool_http_client("Octen"))
+    }
+
+    pub fn new_with_client(
+        api_key: impl Into<String>,
+        base_url: impl Into<String>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
-            client: build_tool_http_client("Octen"),
+            client,
             api_key: api_key.into().trim().to_string(),
             base_url: normalize_base_url(base_url),
             evidence_ledger: None,
         }
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {

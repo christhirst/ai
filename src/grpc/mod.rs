@@ -45,10 +45,28 @@ use crate::config::AppConfig;
 use crate::db::AppDb;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tonic::transport::Server;
 
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     tonic::include_file_descriptor_set!("table_populator_descriptor");
+
+fn configure_grpc_server_builder(config: &AppConfig) -> Server {
+    Server::builder()
+        .tcp_keepalive(
+            (config.grpc.tcp_keepalive_secs > 0)
+                .then(|| Duration::from_secs(config.grpc.tcp_keepalive_secs)),
+        )
+        .http2_keepalive_interval(
+            (config.grpc.http2_keepalive_interval_secs > 0)
+                .then(|| Duration::from_secs(config.grpc.http2_keepalive_interval_secs)),
+        )
+        .http2_keepalive_timeout(
+            (config.grpc.http2_keepalive_timeout_secs > 0)
+                .then(|| Duration::from_secs(config.grpc.http2_keepalive_timeout_secs)),
+        )
+        .http2_adaptive_window(Some(true))
+}
 
 /// Starts the Tonic gRPC server on the configured address and port.
 pub async fn start_grpc_server(
@@ -68,7 +86,14 @@ pub async fn start_grpc_server(
         .build_v1alpha()?;
 
     println!("Starting Tonic gRPC TablePopulator server on {addr}...");
-    tracing::info!(host = %config.grpc.host, port = %config.grpc.port, "Tonic gRPC server listening");
+    tracing::info!(
+        host = %config.grpc.host,
+        port = %config.grpc.port,
+        http2_keepalive_interval_secs = config.grpc.http2_keepalive_interval_secs,
+        http2_keepalive_timeout_secs = config.grpc.http2_keepalive_timeout_secs,
+        tcp_keepalive_secs = config.grpc.tcp_keepalive_secs,
+        "Tonic gRPC server listening"
+    );
 
     if config.grpc.auth.is_active() {
         println!("gRPC Authentication: ACTIVE");
@@ -90,7 +115,7 @@ pub async fn start_grpc_server(
             }
         );
         let auth_layer = create_auth_layer(&config.grpc.auth)?;
-        Server::builder()
+        configure_grpc_server_builder(&config)
             .layer(auth_layer)
             .add_service(reflection_v1)
             .add_service(reflection_v1alpha)
@@ -99,7 +124,7 @@ pub async fn start_grpc_server(
             .await?;
     } else {
         println!("gRPC Authentication: DISABLED (public access)");
-        Server::builder()
+        configure_grpc_server_builder(&config)
             .add_service(reflection_v1)
             .add_service(reflection_v1alpha)
             .add_service(svc)

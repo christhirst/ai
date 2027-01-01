@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
@@ -447,16 +448,22 @@ impl McpTransportClient for StreamableHttpMcpClient {
     }
 }
 
-struct StdioInner {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, McpToolError>>>;
+
+/// MCP client communicating over newline-delimited JSON-RPC 2.0 on child process stdin/stdout,
+/// multiplexing concurrent in-flight requests by JSON-RPC `id` via a dedicated stdout reader task.
+pub struct StdioMcpClient {
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    pending: Arc<Mutex<PendingMap>>,
+    reader_task: JoinHandle<()>,
+    next_id: AtomicU64,
 }
 
-/// MCP client communicating over newline-delimited JSON-RPC 2.0 on child process stdin/stdout.
-pub struct StdioMcpClient {
-    inner: Mutex<StdioInner>,
-    next_id: AtomicU64,
+impl Drop for StdioMcpClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 impl StdioMcpClient {
@@ -488,27 +495,71 @@ impl StdioMcpClient {
             McpToolError::Transport("Failed to open stdout pipe for MCP stdio process".to_string())
         })?;
 
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let reader_pending = Arc::clone(&pending);
+        let reader_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let disconnect_reason = loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => {
+                        break "MCP stdio process closed stdout unexpectedly".to_string();
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let msg: Value = match serde_json::from_str(trimmed) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                tracing::debug!(
+                                    line = %trimmed,
+                                    error = %err,
+                                    "Ignoring non-JSON line on MCP stdout"
+                                );
+                                continue;
+                            }
+                        };
+                        let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+                            continue;
+                        };
+                        let sender = reader_pending.lock().await.remove(&id);
+                        if let Some(tx) = sender {
+                            let _ = tx.send(extract_json_rpc_result(msg));
+                        }
+                    }
+                    Err(e) => {
+                        break format!("Failed reading from MCP stdout: {e}");
+                    }
+                }
+            };
+
+            let mut remaining = reader_pending.lock().await;
+            for (_, tx) in remaining.drain() {
+                let _ = tx.send(Err(McpToolError::Transport(disconnect_reason.clone())));
+            }
+        });
+
         Ok(Self {
-            inner: Mutex::new(StdioInner {
-                child,
-                stdin,
-                stdout: BufReader::new(stdout),
-            }),
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            pending,
+            reader_task,
             next_id: AtomicU64::new(1),
         })
     }
 
-    async fn write_message(inner: &mut StdioInner, payload: &Value) -> Result<(), McpToolError> {
+    async fn write_message(stdin: &mut ChildStdin, payload: &Value) -> Result<(), McpToolError> {
         let mut line = serde_json::to_string(payload)
             .map_err(|e| McpToolError::Protocol(format!("Failed to encode JSON-RPC: {e}")))?;
         line.push('\n');
-        inner
-            .stdin
+        stdin
             .write_all(line.as_bytes())
             .await
             .map_err(|e| McpToolError::Transport(format!("Failed writing to MCP stdin: {e}")))?;
-        inner
-            .stdin
+        stdin
             .flush()
             .await
             .map_err(|e| McpToolError::Transport(format!("Failed flushing MCP stdin: {e}")))?;
@@ -529,46 +580,28 @@ impl StdioMcpClient {
             "params": params,
         });
 
-        let mut inner = self.inner.lock().await;
-        Self::write_message(&mut inner, &payload).await?;
+        let (tx, rx) = oneshot::channel();
+        {
+            self.pending.lock().await.insert(id, tx);
+        }
 
-        let mut line = String::new();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            line.clear();
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(McpToolError::Timeout(timeout));
-            }
-            let read_bytes = tokio::time::timeout(remaining, inner.stdout.read_line(&mut line))
-                .await
-                .map_err(|_| McpToolError::Timeout(timeout))?
-                .map_err(|e| {
-                    McpToolError::Transport(format!("Failed reading from MCP stdout: {e}"))
-                })?;
+        let write_res = {
+            let mut stdin = self.stdin.lock().await;
+            Self::write_message(&mut stdin, &payload).await
+        };
+        if let Err(err) = write_res {
+            self.pending.lock().await.remove(&id);
+            return Err(err);
+        }
 
-            if read_bytes == 0 {
-                return Err(McpToolError::Transport(
-                    "MCP stdio process closed stdout unexpectedly".to_string(),
-                ));
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let msg: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(err) => {
-                    tracing::debug!(line = %trimmed, error = %err, "Ignoring non-JSON line on MCP stdout");
-                    continue;
-                }
-            };
-
-            // Skip unsolicited notifications or unrelated messages.
-            if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                return extract_json_rpc_result(msg);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(McpToolError::Transport(
+                "MCP stdio reader closed before delivering response".to_string(),
+            )),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(McpToolError::Timeout(timeout))
             }
         }
     }
@@ -584,8 +617,8 @@ impl StdioMcpClient {
         if let Some(p) = params {
             payload.insert("params".to_string(), p);
         }
-        let mut inner = self.inner.lock().await;
-        Self::write_message(&mut inner, &Value::Object(payload)).await
+        let mut stdin = self.stdin.lock().await;
+        Self::write_message(&mut stdin, &Value::Object(payload)).await
     }
 }
 
@@ -671,8 +704,16 @@ impl McpTransportClient for StdioMcpClient {
     }
 
     async fn close(&self) {
-        let mut inner = self.inner.lock().await;
-        let _ = inner.child.start_kill();
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+        drop(child);
+        self.reader_task.abort();
+        let mut remaining = self.pending.lock().await;
+        for (_, tx) in remaining.drain() {
+            let _ = tx.send(Err(McpToolError::Transport(
+                "MCP stdio client closed".to_string(),
+            )));
+        }
     }
 }
 
@@ -1136,20 +1177,77 @@ pub async fn resolve_mcp_tools(
     let mut all_clients: Vec<Arc<dyn McpTransportClient>> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
-    for (server_name, cfg) in &server_entries {
-        let (mut tools, client) =
-            connect_mcp_server(server_name, cfg, default_timeout, &selection.allowed_tools).await?;
+    if server_entries.len() <= 1 {
+        for (server_name, cfg) in &server_entries {
+            let (mut tools, client) =
+                connect_mcp_server(server_name, cfg, default_timeout, &selection.allowed_tools)
+                    .await?;
 
-        for tool in &mut tools {
-            if !seen_names.insert(tool.exposed_name.clone()) {
-                let prefixed = format!("{server_name}__{}", tool.remote_name);
-                seen_names.insert(prefixed.clone());
-                tool.exposed_name = prefixed;
+            for tool in &mut tools {
+                if !seen_names.insert(tool.exposed_name.clone()) {
+                    let prefixed = format!("{server_name}__{}", tool.remote_name);
+                    seen_names.insert(prefixed.clone());
+                    tool.exposed_name = prefixed;
+                }
             }
+
+            all_tools.extend(tools);
+            all_clients.push(client);
+        }
+    } else {
+        let mut join_set = JoinSet::new();
+        for (idx, (server_name, cfg)) in server_entries.into_iter().enumerate() {
+            let allowlist = selection.allowed_tools.clone();
+            join_set.spawn(async move {
+                let (tools, client) =
+                    connect_mcp_server(&server_name, &cfg, default_timeout, &allowlist).await?;
+                Ok::<
+                    (
+                        usize,
+                        String,
+                        Vec<ResolvedMcpTool>,
+                        Arc<dyn McpTransportClient>,
+                    ),
+                    AgentError,
+                >((idx, server_name, tools, client))
+            });
         }
 
-        all_tools.extend(tools);
-        all_clients.push(client);
+        let mut connected = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(entry)) => connected.push(entry),
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    for (_, _, _, client) in connected {
+                        client.close().await;
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    join_set.abort_all();
+                    for (_, _, _, client) in connected {
+                        client.close().await;
+                    }
+                    return Err(AgentError::Tool(format!(
+                        "MCP server connection task failed: {err}"
+                    )));
+                }
+            }
+        }
+        connected.sort_by_key(|(idx, _, _, _)| *idx);
+
+        for (_, server_name, mut tools, client) in connected {
+            for tool in &mut tools {
+                if !seen_names.insert(tool.exposed_name.clone()) {
+                    let prefixed = format!("{server_name}__{}", tool.remote_name);
+                    seen_names.insert(prefixed.clone());
+                    tool.exposed_name = prefixed;
+                }
+            }
+            all_tools.extend(tools);
+            all_clients.push(client);
+        }
     }
 
     Ok(ResolvedMcpTools::new(all_tools, all_clients))
@@ -1530,5 +1628,43 @@ done
         assert!(text.contains("create_database"));
         assert!(text.contains("climate_research"));
         assert!(text.contains("NEVER modify or target 'main'"));
+    }
+
+    #[tokio::test]
+    async fn test_stdio_mcp_client_concurrent_out_of_order_responses() {
+        let script = r#"
+slow_id=""
+while IFS= read -r line; do
+  case "$line" in
+    *'"slow"'*)
+      slow_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      ;;
+    *'"fast"'*)
+      fast_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\"which\":\"fast\"}"}]}}\n' "$fast_id"
+      if [ -n "$slow_id" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\"which\":\"slow\"}"}]}}\n' "$slow_id"
+      fi
+      ;;
+  esac
+done
+"#;
+
+        let cfg = McpServerConfig {
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), script.to_string()],
+            timeout_secs: Some(5),
+            ..Default::default()
+        };
+
+        let client = StdioMcpClient::spawn(&cfg).expect("stdio spawn should succeed");
+        let slow_fut = client.call_tool("slow", json!({}), Duration::from_secs(5));
+        let fast_fut = client.call_tool("fast", json!({}), Duration::from_secs(5));
+        let (slow_res, fast_res) = tokio::join!(slow_fut, fast_fut);
+        assert_eq!(slow_res.unwrap()["which"], "slow");
+        assert_eq!(fast_res.unwrap()["which"], "fast");
+        client.close().await;
     }
 }

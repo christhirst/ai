@@ -875,6 +875,7 @@ async fn test_grpc_middleware_authentication_full_suite() {
             host: addr.ip().to_string(),
             port: addr.port(),
             auth: auth_config.clone(),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -3553,6 +3554,7 @@ async fn test_populate_table_interval_qwen_quota_fallback_chain() {
             model: Some("qwen3.7-flash".to_string()),
             enable_grounding: Some(false),
             fallback_models: vec!["qwen3.5-flash".to_string(), "qwen-plus".to_string()],
+            max_parallel: Some(1),
             ..Default::default()
         }))
         .await
@@ -3971,6 +3973,7 @@ async fn test_run_manager_agent_end_to_end_live_grpc_with_local1_mock() {
             host: grpc_addr.ip().to_string(),
             port: grpc_addr.port(),
             auth: auth_config.clone(),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -6502,6 +6505,7 @@ async fn test_reflection_includes_source_info_and_bypasses_auth_while_rpcs_requi
             host: addr.ip().to_string(),
             port: addr.port(),
             auth: auth_config.clone(),
+            ..Default::default()
         },
         ..Default::default()
     });
@@ -6820,4 +6824,335 @@ async fn test_research_dataset_validation_and_thorough_depth() {
     server_handle.abort();
     let _ = shutdown_tx.send(());
     let _ = llm_handle.await;
+}
+
+#[tokio::test]
+async fn test_populate_table_interval_parallel_execution_and_ordering() {
+    use ai::db::{AppDb, init_memory_db};
+    use ai::grpc::{PopulateTableIntervalRequest, TablePopulatorServiceImpl};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tonic::Request;
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let srv_in_flight = Arc::clone(&in_flight);
+    let srv_peak = Arc::clone(&peak);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let llm_server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = llm_listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = accept_res.unwrap();
+            let cur_in_flight = Arc::clone(&srv_in_flight);
+            let cur_peak = Arc::clone(&srv_peak);
+            tokio::spawn(async move {
+                let req_str = read_full_http_request(&mut stream).await;
+                let now = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                cur_peak.fetch_max(now, Ordering::SeqCst);
+                let tf = ["2024-01", "2024-02", "2024-03", "2024-04"]
+                    .into_iter()
+                    .find(|m| req_str.contains(m))
+                    .unwrap_or("2024-00");
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                let content = serde_json::json!([{
+                    "title": format!("Event {tf}"),
+                    "incident_date": format!("{tf}-15")
+                }])
+                .to_string();
+                let body = mock_chat_completion_text(&format!("id-{tf}"), "local-int", &content);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let app_db = Arc::new(AppDb::Local(
+        init_memory_db("par_int_ns", "par_int_db").await.unwrap(),
+    ));
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(ai::config::LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("local-int".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "par_int_ns".to_string(),
+            database: "par_int_db".to_string(),
+            username: None,
+            password: None,
+            auth_level: None,
+        },
+        ..Default::default()
+    });
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+
+    // Validation: max_parallel == 0 rejected
+    let err = service
+        .populate_table_interval(Request::new(PopulateTableIntervalRequest {
+            prompt: "Events for {{timeframe}}".to_string(),
+            table_name: "par_events".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2024-01".to_string(),
+            end_date: "2024-04".to_string(),
+            max_parallel: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let ddl = "DEFINE TABLE par_events SCHEMAFULL; \
+               DEFINE FIELD title ON TABLE par_events TYPE string; \
+               DEFINE FIELD incident_date ON TABLE par_events TYPE string;";
+
+    // Unary call runs concurrently and preserves chronological order
+    let resp = service
+        .populate_table_interval(Request::new(PopulateTableIntervalRequest {
+            prompt: "Events for {{timeframe}}".to_string(),
+            table_name: "par_events".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2024-01".to_string(),
+            end_date: "2024-04".to_string(),
+            define_table_sql: Some(ddl.to_string()),
+            provider: Some("local1".to_string()),
+            enable_grounding: Some(false),
+            max_parallel: Some(4),
+            ..Default::default()
+        }))
+        .await
+        .expect("parallel populate_table_interval should succeed")
+        .into_inner();
+    assert!(resp.success);
+    assert_eq!(resp.completed_iterations, 4);
+    assert_eq!(resp.total_records_count, 4);
+    let timeframes: Vec<&str> = resp
+        .iterations
+        .iter()
+        .map(|i| i.timeframe.as_str())
+        .collect();
+    assert_eq!(timeframes, vec!["2024-01", "2024-02", "2024-03", "2024-04"]);
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "Expected concurrent interval steps (peak >= 2), got {}",
+        peak.load(Ordering::SeqCst)
+    );
+
+    // Streaming call also returns all 4 steps
+    use tokio_stream::StreamExt;
+    let mut stream = service
+        .populate_table_interval_stream(Request::new(PopulateTableIntervalRequest {
+            prompt: "Events for {{timeframe}}".to_string(),
+            table_name: "par_events".to_string(),
+            interval: "monthly".to_string(),
+            start_date: "2024-01".to_string(),
+            end_date: "2024-04".to_string(),
+            provider: Some("local1".to_string()),
+            enable_grounding: Some(false),
+            max_parallel: Some(4),
+            ..Default::default()
+        }))
+        .await
+        .expect("parallel populate_table_interval_stream should succeed")
+        .into_inner();
+    let mut streamed_tfs = std::collections::HashSet::new();
+    while let Some(item) = stream.next().await {
+        let iter_res = item.unwrap();
+        assert!(iter_res.success);
+        streamed_tfs.insert(iter_res.timeframe);
+    }
+    assert_eq!(streamed_tfs.len(), 4);
+
+    let _ = shutdown_tx.send(());
+    let _ = llm_server.await;
+}
+
+#[tokio::test]
+async fn test_fact_check_entries_parallel_execution_and_ordering() {
+    use ai::db::{AppDb, execute_surrealql, init_memory_db};
+    use ai::grpc::{FactCheckEntriesRequest, TablePopulatorServiceImpl};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tonic::Request;
+
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let srv_in_flight = Arc::clone(&in_flight);
+    let srv_peak = Arc::clone(&peak);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    let llm_server = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = llm_listener.accept() => res,
+                _ = &mut shutdown_rx => break,
+            };
+            let (mut stream, _) = accept_res.unwrap();
+            let cur_in_flight = Arc::clone(&srv_in_flight);
+            let cur_peak = Arc::clone(&srv_peak);
+            tokio::spawn(async move {
+                let _req = read_full_http_request(&mut stream).await;
+                let now = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                cur_peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+                let content = serde_json::json!({
+                    "verdict": "confirmed",
+                    "status": "Checked",
+                    "explanation": "Verified",
+                    "sources": ["https://example.org/fc"]
+                })
+                .to_string();
+                let body = mock_chat_completion_text("fc-par", "local-fc", &content);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let app_db = Arc::new(AppDb::Local(
+        init_memory_db("par_fc_ns", "par_fc_db").await.unwrap(),
+    ));
+    execute_surrealql(
+        &*app_db,
+        "CREATE fc_par:r1 SET title = 'R1', status = 'Pending'; \
+         CREATE fc_par:r2 SET title = 'R2', status = 'Pending'; \
+         CREATE fc_par:r3 SET title = 'R3', status = 'Pending'; \
+         CREATE fc_par:r4 SET title = 'R4', status = 'Pending';",
+    )
+    .await
+    .unwrap();
+
+    let config = Arc::new(AppConfig {
+        provider: ModelProvider::Local1,
+        local1: Some(ai::config::LocalLlmConfig {
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            api_key: Some("k".to_string()),
+            model: Some("local-fc".to_string()),
+            fallback_models: None,
+        }),
+        db: DatabaseConfig {
+            endpoint: "mem://".to_string(),
+            namespace: "par_fc_ns".to_string(),
+            database: "par_fc_db".to_string(),
+            username: None,
+            password: None,
+            auth_level: None,
+        },
+        ..Default::default()
+    });
+    let service = TablePopulatorServiceImpl::new(config, app_db);
+
+    // Validation: max_parallel == 0 rejected
+    let err = service
+        .fact_check_entries(Request::new(FactCheckEntriesRequest {
+            table_name: "fc_par".to_string(),
+            status_filter: Some("Pending".to_string()),
+            max_parallel: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+    let req_ids = vec![
+        "fc_par:r1".to_string(),
+        "fc_par:r2".to_string(),
+        "fc_par:r3".to_string(),
+        "fc_par:r4".to_string(),
+    ];
+    let resp = service
+        .fact_check_entries(Request::new(FactCheckEntriesRequest {
+            table_name: "fc_par".to_string(),
+            record_ids: req_ids.clone(),
+            provider: Some("local1".to_string()),
+            update_db_status: Some(true),
+            max_parallel: Some(4),
+            ..Default::default()
+        }))
+        .await
+        .expect("parallel fact_check_entries should succeed")
+        .into_inner();
+    assert!(resp.success);
+    assert_eq!(resp.total_checked, 4);
+    assert_eq!(resp.confirmed_count, 4);
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "Expected concurrent fact-check calls (peak >= 2), got {}",
+        peak.load(Ordering::SeqCst)
+    );
+    let got_ids: Vec<&str> = resp.results.iter().map(|r| r.record_id.as_str()).collect();
+    assert_eq!(
+        got_ids,
+        vec!["fc_par:r1", "fc_par:r2", "fc_par:r3", "fc_par:r4"]
+    );
+
+    use tokio_stream::StreamExt;
+    let mut stream = service
+        .fact_check_entries_stream(Request::new(FactCheckEntriesRequest {
+            table_name: "fc_par".to_string(),
+            record_ids: req_ids,
+            provider: Some("local1".to_string()),
+            update_db_status: Some(false),
+            max_parallel: Some(4),
+            ..Default::default()
+        }))
+        .await
+        .expect("parallel fact_check_entries_stream should succeed")
+        .into_inner();
+    let mut streamed = 0usize;
+    while let Some(item) = stream.next().await {
+        assert!(item.unwrap().success);
+        streamed += 1;
+    }
+    assert_eq!(streamed, 4);
+
+    let _ = shutdown_tx.send(());
+    let _ = llm_server.await;
+}
+
+#[tokio::test]
+async fn test_run_research_topic_update_max_parallel_topics_validation() {
+    use ai::db::{AppDb, init_memory_db};
+    use ai::grpc::{RunResearchTopicUpdateRequest, TablePopulatorServiceImpl};
+    use tonic::Request;
+
+    let app_db = Arc::new(AppDb::Local(
+        init_memory_db("val_mpt_ns", "val_mpt_db").await.unwrap(),
+    ));
+    let service = TablePopulatorServiceImpl::new(Arc::new(AppConfig::default()), app_db);
+    let err = service
+        .run_research_topic_update(Request::new(RunResearchTopicUpdateRequest {
+            run_all_enabled: Some(true),
+            max_parallel_topics: Some(0),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("max_parallel_topics"));
 }

@@ -2,7 +2,7 @@ use crate::agents::error::AgentError;
 use crate::agents::evidence::EvidenceLedger;
 use crate::agents::tools::{
     ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, build_agent_with_tools,
-    resolve_search_tool_instances_with_ledger,
+    resolve_search_tool_instances_with_options,
 };
 use crate::config::{AppConfig, ModelProvider};
 use crate::grpc::file_attachment::DocumentAttachment;
@@ -57,6 +57,9 @@ impl ExhaustedModelTracker {
     }
 }
 
+/// Default concurrency for executing multiple Rig tool calls emitted within a single LLM turn.
+pub const DEFAULT_TOOL_CONCURRENCY: usize = 4;
+
 /// Unified options controlling provider selection, model overrides, tools, attachments, and fallbacks.
 #[derive(Debug, Clone)]
 pub struct AgentRunOptions {
@@ -75,6 +78,9 @@ pub struct AgentRunOptions {
     pub max_turns: Option<usize>,
     pub evidence_ledger: Option<EvidenceLedger>,
     pub verify_citations: bool,
+    pub tool_concurrency: Option<usize>,
+    pub llm_http_client: Option<rig::http_client::ReqwestClient>,
+    pub tool_http_client: Option<reqwest::Client>,
 }
 
 impl Default for AgentRunOptions {
@@ -95,6 +101,9 @@ impl Default for AgentRunOptions {
             max_turns: None,
             evidence_ledger: None,
             verify_citations: true,
+            tool_concurrency: None,
+            llm_http_client: None,
+            tool_http_client: None,
         }
     }
 }
@@ -194,6 +203,24 @@ impl AgentRunOptions {
         self.verify_citations = verify_citations;
         self
     }
+
+    /// Sets the maximum number of tool calls executed concurrently within a single LLM turn.
+    pub fn with_tool_concurrency(mut self, tool_concurrency: usize) -> Self {
+        self.tool_concurrency = Some(tool_concurrency.max(1));
+        self
+    }
+
+    /// Supplies a reusable HTTP client for LLM provider requests (connection pool reuse).
+    pub fn with_llm_http_client(mut self, client: rig::http_client::ReqwestClient) -> Self {
+        self.llm_http_client = Some(client);
+        self
+    }
+
+    /// Supplies a reusable HTTP client for external search and literature tool requests.
+    pub fn with_tool_http_client(mut self, client: reqwest::Client) -> Self {
+        self.tool_http_client = Some(client);
+        self
+    }
 }
 
 /// Output and execution metadata returned from an agent prompt run.
@@ -251,13 +278,24 @@ pub fn build_llm_http_client() -> Result<rig::http_client::ReqwestClient, AgentE
 
 /// Builds a configured Gemini client using the shared HTTP client settings.
 pub fn build_gemini_client(api_key: &str) -> Result<gemini::Client, AgentError> {
+    build_gemini_client_with_http(api_key, None)
+}
+
+/// Builds a configured Gemini client, reusing `http_client` when supplied.
+pub fn build_gemini_client_with_http(
+    api_key: &str,
+    http_client: Option<rig::http_client::ReqwestClient>,
+) -> Result<gemini::Client, AgentError> {
     if api_key.trim().is_empty() {
         return Err(AgentError::Config(
             "Gemini API key is not configured. Please set GEMINI_API_KEY, gemini_api_key in config, or OpenBao/Vault".to_string(),
         ));
     }
 
-    let http_client = build_llm_http_client()?;
+    let http_client = match http_client {
+        Some(client) => client,
+        None => build_llm_http_client()?,
+    };
     let client = gemini::Client::builder()
         .api_key(api_key)
         .http_client(http_client)
@@ -268,8 +306,12 @@ pub fn build_gemini_client(api_key: &str) -> Result<gemini::Client, AgentError> 
 fn build_openai_completions_client(
     api_key: &str,
     base_url: &str,
+    http_client: Option<rig::http_client::ReqwestClient>,
 ) -> Result<openai::CompletionsClient, AgentError> {
-    let http_client = build_llm_http_client()?;
+    let http_client = match http_client {
+        Some(client) => client,
+        None => build_llm_http_client()?,
+    };
     let client = openai::CompletionsClient::builder()
         .api_key(api_key)
         .base_url(base_url)
@@ -283,6 +325,15 @@ pub fn build_qwen_client(
     config: &AppConfig,
     base_url_override: Option<&str>,
 ) -> Result<(openai::CompletionsClient, String), AgentError> {
+    build_qwen_client_with_http(config, base_url_override, None)
+}
+
+/// Builds an OpenAI-compatible [`openai::CompletionsClient`] for DashScope/Qwen, reusing `http_client` when supplied.
+pub fn build_qwen_client_with_http(
+    config: &AppConfig,
+    base_url_override: Option<&str>,
+    http_client: Option<rig::http_client::ReqwestClient>,
+) -> Result<(openai::CompletionsClient, String), AgentError> {
     if config.qwen_api_key.trim().is_empty() {
         return Err(AgentError::Config(
             "Qwen API key is not configured. Please set QWEN_API_KEY / DASHSCOPE_API_KEY, qwen_api_key in config, or OpenBao/Vault".to_string(),
@@ -295,7 +346,8 @@ pub fn build_qwen_client(
         .unwrap_or_else(|| config.qwen_base_url.trim_end_matches('/'))
         .to_string();
 
-    let client = build_openai_completions_client(&config.qwen_api_key, &effective_base_url)?;
+    let client =
+        build_openai_completions_client(&config.qwen_api_key, &effective_base_url, http_client)?;
     Ok((client, effective_base_url))
 }
 
@@ -305,9 +357,19 @@ pub fn build_local_client(
     provider: ModelProvider,
     base_url_override: Option<&str>,
 ) -> Result<(openai::CompletionsClient, String), AgentError> {
+    build_local_client_with_http(config, provider, base_url_override, None)
+}
+
+/// Builds an OpenAI-compatible [`openai::CompletionsClient`] for `Local1`/`Local2`, reusing `http_client` when supplied.
+pub fn build_local_client_with_http(
+    config: &AppConfig,
+    provider: ModelProvider,
+    base_url_override: Option<&str>,
+    http_client: Option<rig::http_client::ReqwestClient>,
+) -> Result<(openai::CompletionsClient, String), AgentError> {
     let (effective_base_url, api_key) =
         resolve_local_endpoint_and_key(config, provider, base_url_override)?;
-    let client = build_openai_completions_client(api_key, &effective_base_url)?;
+    let client = build_openai_completions_client(api_key, &effective_base_url, http_client)?;
     Ok((client, effective_base_url))
 }
 
@@ -473,7 +535,8 @@ pub fn build_gemini_additional_params(
     }
 }
 
-/// Dispatches an effective prompt (plus any multimodal PDF attachments) to a built Rig agent.
+/// Dispatches an effective prompt (plus any multimodal PDF attachments) to a built Rig agent
+/// using [`DEFAULT_TOOL_CONCURRENCY`].
 pub async fn dispatch_agent_prompt<M>(
     agent: &rig::agent::Agent<M>,
     effective_prompt: &str,
@@ -482,7 +545,28 @@ pub async fn dispatch_agent_prompt<M>(
 where
     M: rig::completion::CompletionModel + 'static,
 {
+    dispatch_agent_prompt_with_concurrency(
+        agent,
+        effective_prompt,
+        attachments,
+        DEFAULT_TOOL_CONCURRENCY,
+    )
+    .await
+}
+
+/// Dispatches an effective prompt (plus any multimodal PDF attachments) to a built Rig agent,
+/// executing up to `tool_concurrency` tool calls emitted within the same turn concurrently.
+pub async fn dispatch_agent_prompt_with_concurrency<M>(
+    agent: &rig::agent::Agent<M>,
+    effective_prompt: &str,
+    attachments: &[DocumentAttachment],
+    tool_concurrency: usize,
+) -> Result<String, AgentError>
+where
+    M: rig::completion::CompletionModel + 'static,
+{
     let started_at = std::time::Instant::now();
+    let effective_concurrency = tool_concurrency.max(1);
 
     // Collect any multimodal PDF documents (text attachments are already in `effective_prompt`)
     let pdf_docs: Vec<Document> = attachments
@@ -500,6 +584,7 @@ where
     let result: Result<String, AgentError> = if pdf_docs.is_empty() {
         agent
             .prompt(effective_prompt)
+            .tool_concurrency(effective_concurrency)
             .await
             .map_err(|err| AgentError::Provider(err.to_string()))
     } else {
@@ -516,6 +601,7 @@ where
         };
         agent
             .prompt(message)
+            .tool_concurrency(effective_concurrency)
             .await
             .map_err(|err| AgentError::Provider(err.to_string()))
     };
@@ -526,6 +612,7 @@ where
             tracing::info!(
                 duration_secs = duration_secs,
                 response_len = response.len(),
+                tool_concurrency = effective_concurrency,
                 "LLM agent prompt completed"
             );
             Ok(response)
@@ -533,6 +620,7 @@ where
         Err(error) => {
             tracing::error!(
                 duration_secs = duration_secs,
+                tool_concurrency = effective_concurrency,
                 error = %error,
                 "LLM agent prompt failed"
             );
@@ -735,7 +823,10 @@ fn build_provider_agent(
                 });
             }
 
-            let client = build_gemini_client(&config.gemini_api_key)?;
+            let client = build_gemini_client_with_http(
+                &config.gemini_api_key,
+                options.llm_http_client.clone(),
+            )?;
 
             // When external search tools are registered, disable native google_search tool to avoid Gemini API tool conflict
             let use_native_grounding = options.enable_grounding && !has_external_tools;
@@ -777,8 +868,11 @@ fn build_provider_agent(
             Ok(BuiltProviderAgent::Gemini(agent))
         }
         ModelProvider::Qwen => {
-            let (client, effective_base_url) =
-                build_qwen_client(config, options.base_url.as_deref())?;
+            let (client, effective_base_url) = build_qwen_client_with_http(
+                config,
+                options.base_url.as_deref(),
+                options.llm_http_client.clone(),
+            )?;
 
             let normalized_thinking_level =
                 normalize_thinking_level(options.thinking_level.as_deref())?;
@@ -816,8 +910,12 @@ fn build_provider_agent(
             Ok(BuiltProviderAgent::OpenAi(agent))
         }
         ModelProvider::Local1 | ModelProvider::Local2 => {
-            let (client, effective_base_url) =
-                build_local_client(config, provider, options.base_url.as_deref())?;
+            let (client, effective_base_url) = build_local_client_with_http(
+                config,
+                provider,
+                options.base_url.as_deref(),
+                options.llm_http_client.clone(),
+            )?;
 
             let agent = configure_agent_builder(
                 client.agent(model),
@@ -864,12 +962,28 @@ async fn execute_single_model_prompt(
         search_tools,
     )?;
 
+    let tool_concurrency = options
+        .tool_concurrency
+        .unwrap_or(config.research.tool_concurrency)
+        .max(1);
     let raw_result = match built {
         BuiltProviderAgent::Gemini(agent) => {
-            dispatch_agent_prompt(&agent, effective_prompt, &options.attachments).await
+            dispatch_agent_prompt_with_concurrency(
+                &agent,
+                effective_prompt,
+                &options.attachments,
+                tool_concurrency,
+            )
+            .await
         }
         BuiltProviderAgent::OpenAi(agent) => {
-            dispatch_agent_prompt(&agent, effective_prompt, &options.attachments).await
+            dispatch_agent_prompt_with_concurrency(
+                &agent,
+                effective_prompt,
+                &options.attachments,
+                tool_concurrency,
+            )
+            .await
         }
     };
 
@@ -916,10 +1030,11 @@ pub async fn execute_agent_prompt(
         options.provider.as_deref(),
         options.model.as_deref(),
     )?;
-    let search_tools = resolve_search_tool_instances_with_ledger(
+    let search_tools = resolve_search_tool_instances_with_options(
         config,
         &options.search_tools,
         options.evidence_ledger.clone(),
+        options.tool_http_client.clone(),
     )?;
     let effective_prompt =
         build_effective_prompt_with_text_attachments(prompt, &options.attachments);
@@ -950,10 +1065,11 @@ pub async fn execute_agent_prompt_with_fallbacks(
     )?;
     let candidate_models =
         config.resolve_model_chain(provider, &primary_model, &options.fallback_models);
-    let search_tools = resolve_search_tool_instances_with_ledger(
+    let search_tools = resolve_search_tool_instances_with_options(
         config,
         &options.search_tools,
         options.evidence_ledger.clone(),
+        options.tool_http_client.clone(),
     )?;
     let effective_prompt =
         build_effective_prompt_with_text_attachments(prompt, &options.attachments);
@@ -1050,10 +1166,11 @@ where
         options.provider.as_deref(),
         options.model.as_deref(),
     )?;
-    let search_tools = resolve_search_tool_instances_with_ledger(
+    let search_tools = resolve_search_tool_instances_with_options(
         config,
         &options.search_tools,
         options.evidence_ledger.clone(),
+        options.tool_http_client.clone(),
     )?;
     let effective_prompt =
         build_effective_prompt_with_text_attachments(prompt, &options.attachments);
@@ -1067,13 +1184,19 @@ where
         search_tools,
     )?;
 
+    let tool_concurrency = options
+        .tool_concurrency
+        .unwrap_or(config.research.tool_concurrency)
+        .max(1);
     match built {
         BuiltProviderAgent::Gemini(agent) => agent
             .prompt_typed::<T>(&effective_prompt)
+            .tool_concurrency(tool_concurrency)
             .await
             .map_err(|err| AgentError::Provider(err.to_string())),
         BuiltProviderAgent::OpenAi(agent) => agent
             .prompt_typed::<T>(&effective_prompt)
+            .tool_concurrency(tool_concurrency)
             .await
             .map_err(|err| AgentError::Provider(err.to_string())),
     }
@@ -1267,5 +1390,149 @@ mod tests {
         assert_eq!(deepseek_params, json!({ "enable_thinking": false }));
         assert!(deepseek_params.get("enable_search").is_none());
         assert!(deepseek_params.get("search_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_agent_prompt_respects_tool_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn run_case(concurrency: usize) -> usize {
+            let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let llm_addr = llm_listener.local_addr().unwrap();
+            let exa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let exa_addr = exa_listener.local_addr().unwrap();
+
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let exa_in_flight = Arc::clone(&in_flight);
+            let exa_peak = Arc::clone(&peak);
+            let (exa_shutdown_tx, mut exa_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let exa_server = tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        res = exa_listener.accept() => res,
+                        _ = &mut exa_shutdown_rx => break,
+                    };
+                    let (mut stream, _) = accepted.unwrap();
+                    let cur_in_flight = Arc::clone(&exa_in_flight);
+                    let cur_peak = Arc::clone(&exa_peak);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = stream.read(&mut buf).await.unwrap();
+                        let now = cur_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        cur_peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        cur_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let body = r#"{"results":[{"title":"Hit","url":"https://example.org/h"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let llm_server = tokio::spawn(async move {
+                for turn in 0..2 {
+                    let (mut stream, _) = llm_listener.accept().await.unwrap();
+                    let mut buf = vec![0u8; 16384];
+                    let _ = stream.read(&mut buf).await.unwrap();
+                    let body = if turn == 0 {
+                        json!({
+                            "id": "chatcmpl-1",
+                            "object": "chat.completion",
+                            "created": 1700000400,
+                            "model": "qwen-plus",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": serde_json::Value::Null,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": { "name": "exa_search", "arguments": r#"{"query":"q1"}"# }
+                                        },
+                                        {
+                                            "id": "call_2",
+                                            "type": "function",
+                                            "function": { "name": "exa_search", "arguments": r#"{"query":"q2"}"# }
+                                        },
+                                        {
+                                            "id": "call_3",
+                                            "type": "function",
+                                            "function": { "name": "exa_search", "arguments": r#"{"query":"q3"}"# }
+                                        }
+                                    ]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "id": "chatcmpl-2",
+                            "object": "chat.completion",
+                            "created": 1700000401,
+                            "model": "qwen-plus",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "done" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                }
+            });
+
+            let config = AppConfig {
+                provider: ModelProvider::Qwen,
+                qwen_api_key: "mock-key".to_string(),
+                qwen_base_url: format!("http://{llm_addr}/v1"),
+                exa_api_key: "mock-exa".to_string(),
+                exa_base_url: format!("http://{exa_addr}"),
+                ..Default::default()
+            };
+            let options = AgentRunOptions::new()
+                .with_provider("qwen")
+                .with_model("qwen-plus")
+                .with_enable_grounding(false)
+                .with_search_tools(SearchToolsSelection {
+                    enable_exa: true,
+                    exa_api_key: Some("mock-exa".to_string()),
+                    enable_octen: false,
+                    octen_api_key: None,
+                    enable_literature: false,
+                })
+                .with_tool_concurrency(concurrency);
+
+            let out = execute_agent_prompt(&config, "Use tools.", "Run 3 searches", &options)
+                .await
+                .expect("execute_agent_prompt should succeed");
+            assert_eq!(out.raw_response, "done");
+
+            let _ = exa_shutdown_tx.send(());
+            llm_server.await.unwrap();
+            let _ = exa_server.await;
+            peak.load(Ordering::SeqCst)
+        }
+
+        assert_eq!(run_case(1).await, 1);
+        assert!(run_case(3).await >= 2);
     }
 }

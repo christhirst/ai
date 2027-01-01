@@ -124,6 +124,14 @@ database = "ai"
 [grpc]
 host = "127.0.0.1"
 port = 50051
+# Tokio worker threads for grpc_server (env: GRPC_WORKER_THREADS / TOKIO_WORKER_THREADS).
+# Defaults to available_parallelism().max(4) so CPU-limited Docker/Kubernetes pods still
+# run at least 4 worker threads for concurrent async I/O.
+# worker_threads = 4
+# Keepalive settings for long-running RPCs and proxies in Docker/Kubernetes (0 disables interval/tcp keepalive).
+# http2_keepalive_interval_secs = 30
+# http2_keepalive_timeout_secs = 10
+# tcp_keepalive_secs = 60
 
 # gRPC Endpoint Authentication (OAuth 2.0 & Admin Basic Auth)
 # If enabled = false, unauthenticated calls are allowed.
@@ -261,4 +269,9 @@ kv_version = 2
 # autonomous_max_parallel = 4
 # autonomous_slices_per_round = 4
 # autonomous_min_credibility_score = 0.6
+# Bounded concurrency defaults (also overridable via env vars or per-request gRPC fields)
+# tool_concurrency = 4          # Parallel Rig tool calls within a single LLM turn (env: AGENT_TOOL_CONCURRENCY)
+# interval_max_parallel = 4     # Parallel steps in PopulateTableInterval* (env: INTERVAL_MAX_PARALLEL)
+# fact_check_max_parallel = 4   # Parallel records in FactCheckEntries* (env: FACT_CHECK_MAX_PARALLEL)
+# max_parallel_topics = 2       # Parallel independent topics in RunResearchTopicUpdate (env: MAX_PARALLEL_TOPICS)
 

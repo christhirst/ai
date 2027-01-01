@@ -263,6 +263,8 @@ message PopulateTableIntervalRequest {
   repeated string fallback_models = 26;
   // Enable keyless scientific literature tools (`paper_discover`, `paper_read`).
   optional bool enable_literature = 27;
+  // Maximum number of interval steps to execute concurrently (defaults to config `research.interval_max_parallel`, 4).
+  optional uint32 max_parallel = 28;
 }
 
 message IntervalIterationResult {
@@ -336,6 +338,8 @@ message FactCheckEntriesRequest {
   repeated string fallback_models = 23;
   // Enable keyless scientific literature tools (`paper_discover`, `paper_read`).
   optional bool enable_literature = 24;
+  // Maximum number of records to fact-check concurrently (defaults to config `research.fact_check_max_parallel`, 4).
+  optional uint32 max_parallel = 25;
 }
 
 message FactCheckResult {
@@ -973,6 +977,8 @@ message RunResearchTopicUpdateRequest {
   optional uint64 timeout_secs = 40;
   repeated string skills = 41;
   repeated AgentRoleSpec custom_roles = 42;
+  // Maximum number of independent topics (distinct result_table) to update concurrently (defaults to config `research.max_parallel_topics`, 2).
+  optional uint32 max_parallel_topics = 43;
 }
 
 message TopicUpdateEntryMsg {

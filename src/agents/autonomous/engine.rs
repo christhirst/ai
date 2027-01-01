@@ -277,13 +277,18 @@ struct DiscoveryTaskResult {
 }
 
 struct EvalTaskResult {
-    candidate: CandidateOccurrence,
-    outcome: Result<ParsedEvalOutput, AgentError>,
+    candidate_id: String,
+    evaluated: bool,
+    rejected: bool,
+    error: Option<AgentError>,
+    persistence_error: Option<AgentError>,
 }
 
 struct EnrichTaskResult {
-    candidate: CandidateOccurrence,
-    outcome: Result<(Map<String, Value>, Vec<String>), AgentError>,
+    candidate_id: String,
+    enriched: bool,
+    error: Option<AgentError>,
+    persistence_error: Option<AgentError>,
 }
 
 struct PromoteTaskResult {
@@ -1515,7 +1520,11 @@ impl AutonomousResearchEngine {
         })
     }
 
-    /// Runs incremental updates for one or more DB-backed research topics in sequence.
+    /// Runs incremental updates for one or more DB-backed research topics.
+    ///
+    /// Independent topics targeting distinct `result_table`s execute concurrently up to
+    /// `update_cfg.max_parallel_topics`, while topics sharing the same `result_table`
+    /// are serialized automatically to avoid write races. Output entries preserve input order.
     pub async fn run_topic_update(
         &self,
         update_cfg: &TopicUpdateConfig,
@@ -1537,25 +1546,26 @@ impl AutonomousResearchEngine {
                 .to_string(),
         };
 
-        let mut results = Vec::new();
+        let mut ordered_results: Vec<Option<TopicUpdateEntryReport>> = Vec::new();
+        let mut target_topics: Vec<(usize, ResearchTopicRecord)> = Vec::new();
         let mut topics_updated = 0u32;
         let mut topics_skipped = 0u32;
         let mut topics_failed = 0u32;
         let mut total_promoted = 0u64;
 
-        let target_topics: Vec<ResearchTopicRecord> = if !update_cfg.topics.is_empty() {
-            let mut found = Vec::with_capacity(update_cfg.topics.len());
-            for raw_name in &update_cfg.topics {
+        if !update_cfg.topics.is_empty() {
+            ordered_results.resize(update_cfg.topics.len(), None);
+            for (idx, raw_name) in update_cfg.topics.iter().enumerate() {
                 let slug =
                     normalize_and_validate_topic_name(raw_name).map_err(AgentError::Config)?;
                 match get_research_topic(&self.db, &topics_table, &slug)
                     .await
                     .map_err(db_err_to_agent)?
                 {
-                    Some(rec) => found.push(rec),
+                    Some(rec) => target_topics.push((idx, rec)),
                     None => {
                         topics_failed += 1;
-                        results.push(TopicUpdateEntryReport {
+                        ordered_results[idx] = Some(TopicUpdateEntryReport {
                             topic: slug.clone(),
                             result_table: String::new(),
                             window_start_date: None,
@@ -1576,26 +1586,40 @@ impl AutonomousResearchEngine {
                     }
                 }
             }
-            found
         } else if update_cfg.run_all_enabled {
-            list_research_topics(&self.db, &topics_table, true)
+            let found = list_research_topics(&self.db, &topics_table, true)
                 .await
-                .map_err(db_err_to_agent)?
+                .map_err(db_err_to_agent)?;
+            ordered_results.resize(found.len(), None);
+            target_topics = found.into_iter().enumerate().collect();
         } else {
             return Err(AgentError::Config(
                 "Provide at least one topic or set run_all_enabled = true".into(),
             ));
-        };
+        }
 
         let defaults = AutonomousGoalConfig::default();
+        struct RunnableTopicJob {
+            idx: usize,
+            topic: String,
+            result_table: String,
+            win_start: String,
+            win_end: String,
+            previous_covered_date: Option<String>,
+            goal_cfg: AutonomousGoalConfig,
+        }
 
-        for rec in target_topics {
+        let mut table_groups: std::collections::HashMap<String, Vec<RunnableTopicJob>> =
+            std::collections::HashMap::new();
+        let mut group_order: Vec<String> = Vec::new();
+
+        for (idx, rec) in target_topics {
             let entry_started = Instant::now();
             let previous_covered_date = rec.last_covered_date.clone();
 
             if !rec.enabled && !update_cfg.force_rerun {
                 topics_skipped += 1;
-                results.push(TopicUpdateEntryReport {
+                ordered_results[idx] = Some(TopicUpdateEntryReport {
                     topic: rec.topic.clone(),
                     result_table: rec.result_table,
                     window_start_date: None,
@@ -1627,7 +1651,7 @@ impl AutonomousResearchEngine {
                 Ok(w) => w,
                 Err(err) => {
                     topics_failed += 1;
-                    results.push(TopicUpdateEntryReport {
+                    ordered_results[idx] = Some(TopicUpdateEntryReport {
                         topic: rec.topic,
                         result_table: rec.result_table,
                         window_start_date: None,
@@ -1649,7 +1673,7 @@ impl AutonomousResearchEngine {
 
             let Some((win_start, win_end)) = window else {
                 topics_skipped += 1;
-                results.push(TopicUpdateEntryReport {
+                ordered_results[idx] = Some(TopicUpdateEntryReport {
                     topic: rec.topic,
                     result_table: rec.result_table,
                     window_start_date: None,
@@ -1730,61 +1754,150 @@ impl AutonomousResearchEngine {
                 custom_roles: update_cfg.custom_roles.clone(),
             };
 
-            match self.run(&goal_cfg, options, None).await {
-                Ok(report) => {
-                    let refreshed = get_research_topic(&self.db, &topics_table, &rec.topic)
-                        .await
-                        .ok()
-                        .flatten();
-                    let new_covered_date = refreshed
-                        .and_then(|r| r.last_covered_date)
-                        .or_else(|| previous_covered_date.clone());
-                    let converged = report.status == "converged";
-                    if converged {
-                        topics_updated += 1;
-                    } else {
-                        topics_failed += 1;
+            let table_key = rec.result_table.trim().to_ascii_lowercase();
+            if !table_groups.contains_key(&table_key) {
+                group_order.push(table_key.clone());
+            }
+            table_groups
+                .entry(table_key)
+                .or_default()
+                .push(RunnableTopicJob {
+                    idx,
+                    topic: rec.topic,
+                    result_table: rec.result_table,
+                    win_start,
+                    win_end,
+                    previous_covered_date,
+                    goal_cfg,
+                });
+        }
+
+        let topic_semaphore = Arc::new(Semaphore::new(
+            update_cfg.max_parallel_topics.max(1) as usize
+        ));
+        let mut join_set = JoinSet::new();
+
+        for table_key in group_order {
+            let Some(jobs) = table_groups.remove(&table_key) else {
+                continue;
+            };
+            let engine = self.clone();
+            let options = options.clone();
+            let topics_table = topics_table.clone();
+            let semaphore = Arc::clone(&topic_semaphore);
+
+            join_set.spawn(async move {
+                let mut group_outcomes = Vec::with_capacity(jobs.len());
+                for job in jobs {
+                    let entry_started = Instant::now();
+                    let permit = Arc::clone(&semaphore).acquire_owned().await;
+                    if permit.is_err() {
+                        group_outcomes.push((
+                            job.idx,
+                            TopicUpdateEntryReport {
+                                topic: job.topic,
+                                result_table: job.result_table,
+                                window_start_date: Some(job.win_start),
+                                window_end_date: Some(job.win_end),
+                                previous_covered_date: job.previous_covered_date.clone(),
+                                new_covered_date: job.previous_covered_date,
+                                skipped: false,
+                                success: false,
+                                goal_id: None,
+                                status: "failed".to_string(),
+                                records_promoted: 0,
+                                records_rejected: 0,
+                                duration_ms: entry_started.elapsed().as_millis() as u64,
+                                message: "Topic update semaphore closed".to_string(),
+                            },
+                            false,
+                            false,
+                            0u64,
+                        ));
+                        continue;
                     }
-                    total_promoted = total_promoted.saturating_add(report.total_promoted);
-                    results.push(TopicUpdateEntryReport {
-                        topic: rec.topic,
-                        result_table: rec.result_table,
-                        window_start_date: Some(win_start),
-                        window_end_date: Some(win_end),
-                        previous_covered_date,
-                        new_covered_date,
-                        skipped: false,
-                        success: converged,
-                        goal_id: Some(report.goal_id),
-                        status: report.status,
-                        records_promoted: report.total_promoted,
-                        records_rejected: report.total_rejected,
-                        duration_ms: entry_started.elapsed().as_millis() as u64,
-                        message: report.stop_reason,
-                    });
+                    let _permit = permit.unwrap();
+
+                    match engine.run(&job.goal_cfg, &options, None).await {
+                        Ok(report) => {
+                            let refreshed =
+                                get_research_topic(&engine.db, &topics_table, &job.topic)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                            let new_covered_date = refreshed
+                                .and_then(|r| r.last_covered_date)
+                                .or_else(|| job.previous_covered_date.clone());
+                            let converged = report.status == "converged";
+                            group_outcomes.push((
+                                job.idx,
+                                TopicUpdateEntryReport {
+                                    topic: job.topic,
+                                    result_table: job.result_table,
+                                    window_start_date: Some(job.win_start),
+                                    window_end_date: Some(job.win_end),
+                                    previous_covered_date: job.previous_covered_date,
+                                    new_covered_date,
+                                    skipped: false,
+                                    success: converged,
+                                    goal_id: Some(report.goal_id),
+                                    status: report.status,
+                                    records_promoted: report.total_promoted,
+                                    records_rejected: report.total_rejected,
+                                    duration_ms: entry_started.elapsed().as_millis() as u64,
+                                    message: report.stop_reason,
+                                },
+                                converged,
+                                !converged,
+                                report.total_promoted,
+                            ));
+                        }
+                        Err(err) => {
+                            group_outcomes.push((
+                                job.idx,
+                                TopicUpdateEntryReport {
+                                    topic: job.topic,
+                                    result_table: job.result_table,
+                                    window_start_date: Some(job.win_start),
+                                    window_end_date: Some(job.win_end),
+                                    previous_covered_date: job.previous_covered_date.clone(),
+                                    new_covered_date: job.previous_covered_date,
+                                    skipped: false,
+                                    success: false,
+                                    goal_id: None,
+                                    status: "failed".to_string(),
+                                    records_promoted: 0,
+                                    records_rejected: 0,
+                                    duration_ms: entry_started.elapsed().as_millis() as u64,
+                                    message: err.to_string(),
+                                },
+                                false,
+                                true,
+                                0u64,
+                            ));
+                        }
+                    }
                 }
-                Err(err) => {
+                group_outcomes
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let group_outcomes = joined
+                .map_err(|e| AgentError::Execution(format!("Topic update task failed: {e}")))?;
+            for (idx, entry, is_updated, is_failed, promoted) in group_outcomes {
+                if is_updated {
+                    topics_updated += 1;
+                }
+                if is_failed {
                     topics_failed += 1;
-                    results.push(TopicUpdateEntryReport {
-                        topic: rec.topic,
-                        result_table: rec.result_table,
-                        window_start_date: Some(win_start),
-                        window_end_date: Some(win_end),
-                        previous_covered_date: previous_covered_date.clone(),
-                        new_covered_date: previous_covered_date,
-                        skipped: false,
-                        success: false,
-                        goal_id: None,
-                        status: "failed".to_string(),
-                        records_promoted: 0,
-                        records_rejected: 0,
-                        duration_ms: entry_started.elapsed().as_millis() as u64,
-                        message: err.to_string(),
-                    });
                 }
+                total_promoted = total_promoted.saturating_add(promoted);
+                ordered_results[idx] = Some(entry);
             }
         }
 
+        let results: Vec<TopicUpdateEntryReport> = ordered_results.into_iter().flatten().collect();
         let topics_processed = results.len() as u32;
         Ok(TopicUpdateReport {
             topics_table,
@@ -2336,10 +2449,15 @@ impl AutonomousResearchEngine {
         }
 
         let mut join_set = JoinSet::new();
-        for cand in discovered {
+        for mut cand in discovered {
             if !budget.try_consume() {
                 break;
             }
+            let db = Arc::clone(&self.db);
+            let candidates_table = candidates_table.to_string();
+            let evidence_ledger = evidence_ledger.clone();
+            let verify_citations = base_options.verify_citations;
+            let min_credibility_score = goal_cfg.min_credibility_score;
             let executor = Arc::clone(&self.executor);
             let semaphore = Arc::clone(semaphore);
             let spec = eval_spec.clone();
@@ -2382,10 +2500,52 @@ impl AutonomousResearchEngine {
                     .await
                     .and_then(|out| parse_eval_output(&out.output));
 
-                Ok::<EvalTaskResult, AgentError>(EvalTaskResult {
-                    candidate: cand,
-                    outcome,
-                })
+                match outcome {
+                    Ok(parsed) => {
+                        let (verified_urls, dropped_urls) =
+                            check_urls(&evidence_ledger, parsed.sources, verify_citations);
+                        merge_unique_strings(&mut cand.source_urls, &verified_urls);
+                        merge_unique_strings(&mut cand.unverified_source_urls, &dropped_urls);
+
+                        cand.credibility_score = Some(parsed.credibility_score);
+                        cand.credibility_verdict = Some(parsed.verdict.clone());
+                        cand.credibility_notes = Some(parsed.notes);
+                        cand.follow_up_needed = parsed.follow_up_needed;
+                        cand.follow_up_questions = parsed.follow_up_questions;
+                        cand.updated_at = now_rfc3339();
+
+                        let rejected = !parsed.is_relevant
+                            || parsed.verdict == "disputed"
+                            || parsed.credibility_score < min_credibility_score;
+
+                        if rejected {
+                            cand.stage_status = CandidateStageStatus::Rejected;
+                        } else {
+                            cand.stage_status = CandidateStageStatus::Evaluated;
+                        }
+
+                        let persistence_error =
+                            update_candidate(&db, &candidates_table, &cand)
+                                .await
+                                .err()
+                                .map(db_err_to_agent);
+
+                        Ok::<EvalTaskResult, AgentError>(EvalTaskResult {
+                            candidate_id: cand.candidate_id,
+                            evaluated: true,
+                            rejected,
+                            error: None,
+                            persistence_error,
+                        })
+                    }
+                    Err(err) => Ok::<EvalTaskResult, AgentError>(EvalTaskResult {
+                        candidate_id: cand.candidate_id,
+                        evaluated: false,
+                        rejected: false,
+                        error: Some(err),
+                        persistence_error: None,
+                    }),
+                }
             });
         }
 
@@ -2395,48 +2555,23 @@ impl AutonomousResearchEngine {
         while let Some(joined) = join_set.join_next().await {
             let task_res = joined
                 .map_err(|e| AgentError::Execution(format!("Evaluation task panicked: {e}")))??;
-            let mut cand = task_res.candidate;
 
-            match task_res.outcome {
-                Ok(parsed) => {
-                    evaluated_count += 1;
-                    let (verified_urls, dropped_urls) = check_urls(
-                        evidence_ledger,
-                        parsed.sources,
-                        base_options.verify_citations,
-                    );
-                    merge_unique_strings(&mut cand.source_urls, &verified_urls);
-                    merge_unique_strings(&mut cand.unverified_source_urls, &dropped_urls);
-
-                    cand.credibility_score = Some(parsed.credibility_score);
-                    cand.credibility_verdict = Some(parsed.verdict.clone());
-                    cand.credibility_notes = Some(parsed.notes);
-                    cand.follow_up_needed = parsed.follow_up_needed;
-                    cand.follow_up_questions = parsed.follow_up_questions;
-                    cand.updated_at = now_rfc3339();
-
-                    let rejected = !parsed.is_relevant
-                        || parsed.verdict == "disputed"
-                        || parsed.credibility_score < goal_cfg.min_credibility_score;
-
-                    if rejected {
-                        cand.stage_status = CandidateStageStatus::Rejected;
-                        rejected_count += 1;
-                    } else {
-                        cand.stage_status = CandidateStageStatus::Evaluated;
-                    }
-
-                    update_candidate(&self.db, candidates_table, &cand)
-                        .await
-                        .map_err(db_err_to_agent)?;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        candidate_id = %cand.candidate_id,
-                        error = %err,
-                        "Credibility evaluation failed; leaving candidate in Discovered state"
-                    );
-                }
+            if let Some(err) = task_res.persistence_error {
+                return Err(err);
+            }
+            if let Some(err) = task_res.error {
+                tracing::warn!(
+                    candidate_id = %task_res.candidate_id,
+                    error = %err,
+                    "Credibility evaluation failed; leaving candidate in Discovered state"
+                );
+                continue;
+            }
+            if task_res.evaluated {
+                evaluated_count += 1;
+            }
+            if task_res.rejected {
+                rejected_count += 1;
             }
         }
 
@@ -2508,10 +2643,14 @@ impl AutonomousResearchEngine {
         }
 
         let mut join_set = JoinSet::new();
-        for cand in to_enrich {
+        for mut cand in to_enrich {
             if !budget.try_consume() {
                 break;
             }
+            let db = Arc::clone(&self.db);
+            let candidates_table = candidates_table.to_string();
+            let evidence_ledger = evidence_ledger.clone();
+            let verify_citations = base_options.verify_citations;
             let executor = Arc::clone(&self.executor);
             let semaphore = Arc::clone(semaphore);
             let spec = enrich_spec.clone();
@@ -2559,10 +2698,48 @@ impl AutonomousResearchEngine {
                     .await
                     .and_then(|out| parse_enrichment_output(&out.output));
 
-                Ok::<EnrichTaskResult, AgentError>(EnrichTaskResult {
-                    candidate: cand,
-                    outcome,
-                })
+                match outcome {
+                    Ok((enriched_fields, raw_sources)) => {
+                        let (verified_urls, dropped_urls) =
+                            check_urls(&evidence_ledger, raw_sources, verify_citations);
+                        merge_unique_strings(&mut cand.source_urls, &verified_urls);
+                        merge_unique_strings(&mut cand.unverified_source_urls, &dropped_urls);
+
+                        let mut merged_obj = cand
+                            .enrichment_data
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default();
+                        for (k, v) in enriched_fields {
+                            if is_non_empty_value(&v) {
+                                merged_obj.insert(k, v);
+                            }
+                        }
+                        cand.enrichment_data = Value::Object(merged_obj);
+                        cand.follow_up_needed = false;
+                        cand.stage_status = CandidateStageStatus::Enriched;
+                        cand.updated_at = now_rfc3339();
+
+                        let persistence_error =
+                            update_candidate(&db, &candidates_table, &cand)
+                                .await
+                                .err()
+                                .map(db_err_to_agent);
+
+                        Ok::<EnrichTaskResult, AgentError>(EnrichTaskResult {
+                            candidate_id: cand.candidate_id,
+                            enriched: true,
+                            error: None,
+                            persistence_error,
+                        })
+                    }
+                    Err(err) => Ok::<EnrichTaskResult, AgentError>(EnrichTaskResult {
+                        candidate_id: cand.candidate_id,
+                        enriched: false,
+                        error: Some(err),
+                        persistence_error: None,
+                    }),
+                }
             });
         }
 
@@ -2570,42 +2747,20 @@ impl AutonomousResearchEngine {
         while let Some(joined) = join_set.join_next().await {
             let task_res = joined
                 .map_err(|e| AgentError::Execution(format!("Enrichment task panicked: {e}")))??;
-            let mut cand = task_res.candidate;
 
-            match task_res.outcome {
-                Ok((enriched_fields, raw_sources)) => {
-                    let (verified_urls, dropped_urls) =
-                        check_urls(evidence_ledger, raw_sources, base_options.verify_citations);
-                    merge_unique_strings(&mut cand.source_urls, &verified_urls);
-                    merge_unique_strings(&mut cand.unverified_source_urls, &dropped_urls);
-
-                    let mut merged_obj = cand
-                        .enrichment_data
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                    for (k, v) in enriched_fields {
-                        if is_non_empty_value(&v) {
-                            merged_obj.insert(k, v);
-                        }
-                    }
-                    cand.enrichment_data = Value::Object(merged_obj);
-                    cand.follow_up_needed = false;
-                    cand.stage_status = CandidateStageStatus::Enriched;
-                    cand.updated_at = now_rfc3339();
-
-                    update_candidate(&self.db, candidates_table, &cand)
-                        .await
-                        .map_err(db_err_to_agent)?;
-                    enriched_count += 1;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        candidate_id = %cand.candidate_id,
-                        error = %err,
-                        "Enrichment failed; leaving candidate in Evaluated state"
-                    );
-                }
+            if let Some(err) = task_res.persistence_error {
+                return Err(err);
+            }
+            if let Some(err) = task_res.error {
+                tracing::warn!(
+                    candidate_id = %task_res.candidate_id,
+                    error = %err,
+                    "Enrichment failed; leaving candidate in Evaluated state"
+                );
+                continue;
+            }
+            if task_res.enriched {
+                enriched_count += 1;
             }
         }
 

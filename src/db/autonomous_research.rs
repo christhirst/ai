@@ -1186,51 +1186,111 @@ async fn update_record_by_id(
     }
 }
 
-async fn find_candidate_by_dedup_key(
+fn merge_candidate_fields(target: &mut CandidateOccurrence, incoming: &CandidateOccurrence) {
+    merge_unique_strings(&mut target.source_urls, &incoming.source_urls);
+    merge_unique_strings(
+        &mut target.unverified_source_urls,
+        &incoming.unverified_source_urls,
+    );
+    merge_unique_strings(&mut target.entities, &incoming.entities);
+    if !incoming.updated_at.trim().is_empty() {
+        target.updated_at = incoming.updated_at.clone();
+    }
+}
+
+async fn find_candidates_by_dedup_keys(
     db: &AppDb,
     safe_table: &str,
     goal_id: &str,
-    dedup_key: &str,
-) -> DbResult<Option<(Option<String>, CandidateOccurrence)>> {
-    if dedup_key.trim().is_empty() {
-        return Ok(None);
+    dedup_keys: &[String],
+) -> DbResult<std::collections::HashMap<String, (Option<String>, CandidateOccurrence)>> {
+    let mut found = std::collections::HashMap::new();
+    if dedup_keys.is_empty() {
+        return Ok(found);
     }
+
     let rows = match db {
-        AppDb::Local(_) => {
-            run_select_json(
-                db,
-                &format!(
-                    "SELECT * FROM {safe_table} WHERE goal_id = $goal_id AND dedup_key = $dedup_key LIMIT 1"
-                ),
-                vec![
-                    ("goal_id", goal_id.to_string()),
-                    ("dedup_key", dedup_key.to_string()),
-                ],
-            )
-            .await?
+        AppDb::Local(local) => {
+            let mut resp = match local
+                .query(format!(
+                    "SELECT * FROM {safe_table} WHERE goal_id = $goal_id AND dedup_key IN $dedup_keys"
+                ))
+                .bind(("goal_id", goal_id.to_string()))
+                .bind(("dedup_keys", dedup_keys.to_vec()))
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.to_string().contains("does not exist") => return Ok(found),
+                Err(e) => return Err(Box::new(e)),
+            };
+            match resp.take::<Vec<serde_json::Value>>(0) {
+                Ok(rows) => rows,
+                Err(e) if e.to_string().contains("does not exist") => Vec::new(),
+                Err(_) => match resp.take::<Option<serde_json::Value>>(0) {
+                    Ok(Some(serde_json::Value::Array(arr))) => arr,
+                    Ok(Some(serde_json::Value::Null)) | Ok(None) => Vec::new(),
+                    Ok(Some(other)) => vec![other],
+                    Err(e2) if e2.to_string().contains("does not exist") => Vec::new(),
+                    Err(e2) => return Err(Box::new(e2)),
+                },
+            }
         }
         AppDb::Remote(_) => {
             let esc_goal = escape_surreal_str(goal_id);
-            let esc_key = escape_surreal_str(dedup_key);
+            let list_sql = dedup_keys
+                .iter()
+                .map(|k| format!("'{}'", escape_surreal_str(k)))
+                .collect::<Vec<_>>()
+                .join(", ");
             run_select_json(
                 db,
                 &format!(
-                    "SELECT * FROM {safe_table} WHERE goal_id = '{esc_goal}' AND dedup_key = '{esc_key}' LIMIT 1;"
+                    "SELECT * FROM {safe_table} WHERE goal_id = '{esc_goal}' AND dedup_key IN [{list_sql}];"
                 ),
                 vec![],
             )
             .await?
         }
     };
-    let Some(first) = rows.into_iter().next() else {
-        return Ok(None);
-    };
-    let rid = first.get("id").and_then(extract_record_id_string);
-    let cand: CandidateOccurrence = serde_json::from_value(first)?;
-    Ok(Some((rid, cand)))
+
+    for row in rows {
+        let rid = row.get("id").and_then(extract_record_id_string);
+        let cand: CandidateOccurrence = serde_json::from_value(row)?;
+        if !cand.dedup_key.trim().is_empty() {
+            found.entry(cand.dedup_key.clone()).or_insert((rid, cand));
+        }
+    }
+
+    Ok(found)
 }
 
-/// Inserts candidates into `candidates_table`, merging duplicates sharing `(goal_id, dedup_key)`.
+async fn insert_batch_json(
+    db: &AppDb,
+    table: &str,
+    safe_table: &str,
+    payloads: Vec<serde_json::Value>,
+) -> DbResult<()> {
+    if payloads.is_empty() {
+        return Ok(());
+    }
+    let cleaned: Vec<serde_json::Value> = payloads.iter().map(strip_null_fields).collect();
+    match db {
+        AppDb::Local(local) => {
+            let _: Vec<serde_json::Value> = local.insert(table).content(cleaned).await?;
+            Ok(())
+        }
+        AppDb::Remote(remote) => {
+            let json = serde_json::to_string(&cleaned)?;
+            let sql = format!("INSERT INTO {safe_table} {json};");
+            let _ = remote.query_raw(&sql).await.map_err(to_send_err)?;
+            Ok(())
+        }
+    }
+}
+
+/// Inserts candidates into `candidates_table`, deduplicating within the incoming batch and
+/// merging duplicates sharing `(goal_id, dedup_key)` against existing rows using batched reads
+/// and bulk inserts plus bounded concurrent updates.
 ///
 /// Returns `(inserted_count, merged_duplicate_count)`.
 pub async fn upsert_candidates(
@@ -1239,36 +1299,101 @@ pub async fn upsert_candidates(
     candidates: &[CandidateOccurrence],
 ) -> DbResult<(usize, usize)> {
     let safe_table = format_surreal_ident(candidates_table)?;
-    let mut inserted = 0usize;
+    if candidates.is_empty() {
+        return Ok((0, 0));
+    }
+
+    // 1. In-memory intra-slice deduplication by (goal_id, dedup_key) for non-empty dedup_keys.
+    let mut unique_candidates: Vec<CandidateOccurrence> = Vec::with_capacity(candidates.len());
+    let mut dedup_positions: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
     let mut merged = 0usize;
 
     for candidate in candidates {
-        if let Some((existing_rid, mut existing)) =
-            find_candidate_by_dedup_key(db, &safe_table, &candidate.goal_id, &candidate.dedup_key)
-                .await?
-        {
-            merge_unique_strings(&mut existing.source_urls, &candidate.source_urls);
-            merge_unique_strings(
-                &mut existing.unverified_source_urls,
-                &candidate.unverified_source_urls,
-            );
-            merge_unique_strings(&mut existing.entities, &candidate.entities);
-            if !candidate.updated_at.trim().is_empty() {
-                existing.updated_at = candidate.updated_at.clone();
+        if !candidate.dedup_key.trim().is_empty() {
+            let key = (candidate.goal_id.clone(), candidate.dedup_key.clone());
+            if let Some(&pos) = dedup_positions.get(&key) {
+                merge_candidate_fields(&mut unique_candidates[pos], candidate);
+                merged += 1;
+                continue;
             }
+            let pos = unique_candidates.len();
+            dedup_positions.insert(key, pos);
+        }
+        unique_candidates.push(candidate.clone());
+    }
 
-            if let Some(rid) = existing_rid {
-                let payload = serde_json::to_value(&existing)?;
-                let _ =
-                    update_record_by_id(db, candidates_table, &rid, payload, false, false).await?;
-            } else {
-                update_candidate(db, candidates_table, &existing).await?;
+    // 2. Collect unique non-empty dedup keys grouped by goal_id and batch-fetch existing rows.
+    let mut keys_by_goal: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for candidate in &unique_candidates {
+        if !candidate.dedup_key.trim().is_empty() {
+            keys_by_goal
+                .entry(candidate.goal_id.clone())
+                .or_default()
+                .push(candidate.dedup_key.clone());
+        }
+    }
+
+    let mut existing_map: std::collections::HashMap<
+        (String, String),
+        (Option<String>, CandidateOccurrence),
+    > = std::collections::HashMap::new();
+    for (goal_id, keys) in keys_by_goal {
+        let fetched = find_candidates_by_dedup_keys(db, &safe_table, &goal_id, &keys).await?;
+        for (dedup_key, entry) in fetched {
+            existing_map.insert((goal_id.clone(), dedup_key), entry);
+        }
+    }
+
+    // 3. Partition into bulk inserts and bounded concurrent updates.
+    let mut to_insert: Vec<serde_json::Value> = Vec::new();
+    let mut to_update: Vec<(Option<String>, CandidateOccurrence)> = Vec::new();
+
+    for candidate in unique_candidates {
+        if !candidate.dedup_key.trim().is_empty() {
+            let key = (candidate.goal_id.clone(), candidate.dedup_key.clone());
+            if let Some((existing_rid, mut existing)) = existing_map.remove(&key) {
+                merge_candidate_fields(&mut existing, &candidate);
+                to_update.push((existing_rid, existing));
+                merged += 1;
+                continue;
             }
-            merged += 1;
-        } else {
-            let payload = serde_json::to_value(candidate)?;
-            let _ = insert_single_json(db, candidates_table, &safe_table, payload, false).await?;
-            inserted += 1;
+        }
+        to_insert.push(serde_json::to_value(candidate)?);
+    }
+
+    let inserted = to_insert.len();
+    insert_batch_json(db, candidates_table, &safe_table, to_insert).await?;
+
+    if !to_update.is_empty() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (existing_rid, existing) in to_update {
+            let db = db.clone();
+            let candidates_table = candidates_table.to_string();
+            let semaphore = std::sync::Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = semaphore.acquire_owned().await.map_err(
+                    |e| -> Box<dyn std::error::Error + Send + Sync> {
+                        format!("Candidate update semaphore closed: {e}").into()
+                    },
+                )?;
+                if let Some(rid) = existing_rid {
+                    let payload = serde_json::to_value(&existing)?;
+                    let _ =
+                        update_record_by_id(&db, &candidates_table, &rid, payload, false, false)
+                            .await?;
+                } else {
+                    update_candidate(&db, &candidates_table, &existing).await?;
+                }
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            joined.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                format!("Candidate update task failed: {e}").into()
+            })??;
         }
     }
 
@@ -2244,5 +2369,123 @@ mod tests {
         assert!(reqs[6].contains(
             "DELETE FROM _autonomous_research_topics WHERE topic = 'grid_outages' RETURN BEFORE;"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_upsert_candidates_batches_local_and_remote_dedup() {
+        use crate::db::init_memory_db;
+
+        let sample = |cid: &str, key: &str, url: &str, entity: &str| CandidateOccurrence {
+            candidate_id: cid.to_string(),
+            goal_id: "goal_batch".to_string(),
+            dedup_key: key.to_string(),
+            topic: "batch_topic".to_string(),
+            title: format!("Title {key}"),
+            summary: "Summary".to_string(),
+            occurrence_date: Some("2026-01-10".to_string()),
+            location: Some("Berlin".to_string()),
+            entities: vec![entity.to_string()],
+            raw_data: serde_json::json!({}),
+            enrichment_data: serde_json::json!({}),
+            source_urls: vec![url.to_string()],
+            unverified_source_urls: vec![],
+            discovery_query: "q".to_string(),
+            slice_id: "s1".to_string(),
+            stage_status: CandidateStageStatus::Discovered,
+            credibility_score: None,
+            credibility_verdict: None,
+            credibility_notes: None,
+            follow_up_needed: false,
+            follow_up_questions: vec![],
+            promoted_record_id: None,
+            created_at: "2026-01-10T00:00:00Z".to_string(),
+            updated_at: "2026-01-10T00:00:00Z".to_string(),
+        };
+
+        // 1. Local in-memory DB: intra-slice dedup + existing row merge
+        let local_db = AppDb::Local(init_memory_db("batch_ns", "batch_db").await.unwrap());
+        ensure_staging_tables(&local_db, "batch_cands", None, "batch_state", None)
+            .await
+            .unwrap();
+        let batch1 = vec![
+            sample("c1", "k1", "https://a.example/1", "Alice"),
+            sample("c2", "k1", "https://a.example/2", "Bob"),
+            sample("c3", "k2", "https://b.example/1", "Carol"),
+        ];
+        let (ins1, mrg1) = upsert_candidates(&local_db, "batch_cands", &batch1)
+            .await
+            .unwrap();
+        assert_eq!((ins1, mrg1), (2, 1));
+
+        let batch2 = vec![
+            sample("c4", "k1", "https://a.example/3", "Dave"),
+            sample("c5", "k3", "https://c.example/1", "Eve"),
+        ];
+        let (ins2, mrg2) = upsert_candidates(&local_db, "batch_cands", &batch2)
+            .await
+            .unwrap();
+        assert_eq!((ins2, mrg2), (1, 1));
+
+        let stored = list_candidates_for_goal(&local_db, "batch_cands", "goal_batch", None)
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+        let k1 = stored.iter().find(|c| c.dedup_key == "k1").unwrap();
+        assert_eq!(k1.source_urls.len(), 3);
+        assert_eq!(k1.entities.len(), 3);
+
+        // 2. Mocked remote SurrealDB HTTP: single batch lookup + single bulk insert + update
+        let existing_json = serde_json::to_value(sample(
+            "existing_1",
+            "k1",
+            "https://existing.example/1",
+            "Existing",
+        ))
+        .unwrap();
+        let mut existing_with_id = existing_json.as_object().unwrap().clone();
+        existing_with_id.insert(
+            "id".to_string(),
+            serde_json::json!("batch_cands:existing_1"),
+        );
+        let existing_resp = serde_json::json!([{
+            "status": "OK",
+            "result": [existing_with_id]
+        }])
+        .to_string();
+
+        let (addr, server) =
+            crate::db::test_support::spawn_sequence_http_server(3, move |idx, _| match idx {
+                0 => (200, existing_resp.clone()),
+                1 => (200, r#"[{"status":"OK","result":[]}]"#.to_string()),
+                2 => (
+                    200,
+                    r#"[{"status":"OK","result":[{"id":"batch_cands:existing_1"}]}]"#.to_string(),
+                ),
+                _ => unreachable!(),
+            })
+            .await;
+        let remote_db = AppDb::Remote(crate::db::HttpDbClient::new(
+            &crate::config::DatabaseConfig {
+                endpoint: format!("http://{addr}"),
+                namespace: "ns".to_string(),
+                database: "db".to_string(),
+                username: None,
+                password: None,
+                auth_level: None,
+            },
+        ));
+        let remote_batch = vec![
+            sample("r1", "k1", "https://new.example/1", "New1"),
+            sample("r2", "k2", "https://new.example/2", "New2"),
+            sample("r3", "k3", "https://new.example/3", "New3"),
+        ];
+        let (r_ins, r_mrg) = upsert_candidates(&remote_db, "batch_cands", &remote_batch)
+            .await
+            .unwrap();
+        assert_eq!((r_ins, r_mrg), (2, 1));
+        let reqs = server.await.unwrap();
+        assert!(reqs[0].contains("dedup_key IN ['k1', 'k2', 'k3']"));
+        assert!(reqs[1].contains("INSERT INTO batch_cands ["));
+        assert!(reqs[2].contains("UPDATE batch_cands:existing_1 CONTENT"));
     }
 }

@@ -234,6 +234,9 @@ impl LlmRoleExecutor {
             max_turns: spec.max_turns.or(base_options.max_turns),
             evidence_ledger: base_options.evidence_ledger.clone(),
             verify_citations: base_options.verify_citations,
+            tool_concurrency: base_options.tool_concurrency,
+            llm_http_client: base_options.llm_http_client.clone(),
+            tool_http_client: base_options.tool_http_client.clone(),
         }
     }
 }

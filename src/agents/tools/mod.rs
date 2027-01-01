@@ -28,6 +28,11 @@ use crate::agents::evidence::EvidenceLedger;
 use crate::config::AppConfig;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Builds a shared HTTP client with standard timeouts for external search and literature tools.
+pub fn build_shared_tool_http_client() -> reqwest::Client {
+    build_tool_http_client("SharedTools")
+}
+
 pub(super) fn build_tool_http_client(tool_name: &str) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -130,7 +135,7 @@ pub fn resolve_search_tool_instances(
     config: &AppConfig,
     selection: &SearchToolsSelection,
 ) -> Result<ResolvedSearchTools, AgentError> {
-    resolve_search_tool_instances_with_ledger(config, selection, None)
+    resolve_search_tool_instances_with_options(config, selection, None, None)
 }
 
 /// Resolves enabled external search & literature tool instances, optionally wiring a shared [`EvidenceLedger`].
@@ -139,6 +144,21 @@ pub fn resolve_search_tool_instances_with_ledger(
     selection: &SearchToolsSelection,
     evidence_ledger: Option<EvidenceLedger>,
 ) -> Result<ResolvedSearchTools, AgentError> {
+    resolve_search_tool_instances_with_options(config, selection, evidence_ledger, None)
+}
+
+/// Resolves enabled external search & literature tool instances, reusing a single shared
+/// `reqwest::Client` across all tool instances and optionally wiring a shared [`EvidenceLedger`].
+pub fn resolve_search_tool_instances_with_options(
+    config: &AppConfig,
+    selection: &SearchToolsSelection,
+    evidence_ledger: Option<EvidenceLedger>,
+    http_client: Option<reqwest::Client>,
+) -> Result<ResolvedSearchTools, AgentError> {
+    let any_enabled = selection.enable_exa || selection.enable_octen || selection.enable_literature;
+    let shared_client =
+        any_enabled.then(|| http_client.unwrap_or_else(build_shared_tool_http_client));
+
     let exa = if selection.enable_exa {
         let exa_key = config
             .resolve_exa_api_key(selection.exa_api_key.as_deref())
@@ -148,8 +168,13 @@ pub fn resolve_search_tool_instances_with_ledger(
                 )
             })?;
         let exa_base_url = config.resolve_exa_base_url();
-        let mut search = ExaSearchTool::new(exa_key.clone(), exa_base_url.clone());
-        let mut contents = ExaContentsTool::new(exa_key, exa_base_url);
+        let client = shared_client
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(build_shared_tool_http_client);
+        let mut search =
+            ExaSearchTool::new_with_client(exa_key.clone(), exa_base_url.clone(), client.clone());
+        let mut contents = ExaContentsTool::new_with_client(exa_key, exa_base_url, client);
         if let Some(ref ledger) = evidence_ledger {
             search = search.with_evidence_ledger(ledger.clone());
             contents = contents.with_evidence_ledger(ledger.clone());
@@ -168,8 +193,16 @@ pub fn resolve_search_tool_instances_with_ledger(
                 )
             })?;
         let octen_base_url = config.resolve_octen_base_url();
-        let mut search = OctenSearchTool::new(octen_key.clone(), octen_base_url.clone());
-        let mut extract = OctenExtractTool::new(octen_key, octen_base_url);
+        let client = shared_client
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(build_shared_tool_http_client);
+        let mut search = OctenSearchTool::new_with_client(
+            octen_key.clone(),
+            octen_base_url.clone(),
+            client.clone(),
+        );
+        let mut extract = OctenExtractTool::new_with_client(octen_key, octen_base_url, client);
         if let Some(ref ledger) = evidence_ledger {
             search = search.with_evidence_ledger(ledger.clone());
             extract = extract.with_evidence_ledger(ledger.clone());
@@ -181,8 +214,12 @@ pub fn resolve_search_tool_instances_with_ledger(
 
     let literature = if selection.enable_literature {
         let lit_cfg = LiteratureClientConfig::from(&config.research);
-        let mut discover = PaperDiscoverTool::new(lit_cfg.clone());
-        let mut read = PaperReadTool::new(lit_cfg);
+        let client = shared_client
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(build_shared_tool_http_client);
+        let mut discover = PaperDiscoverTool::new_with_client(lit_cfg.clone(), client.clone());
+        let mut read = PaperReadTool::new_with_client(lit_cfg, client);
         if let Some(ref ledger) = evidence_ledger {
             discover = discover.with_evidence_ledger(ledger.clone());
             read = read.with_evidence_ledger(ledger.clone());

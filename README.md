@@ -138,7 +138,7 @@ All LLM prompt execution, structured extraction, investigative fact-checking, ev
     - `"none"` (default; aliases: `""`, `"off"`, `"false"`, `"disabled"`): disables external search tools and falls back to native provider search (`google_search` / `enable_search`) when `enable_grounding` is enabled.
   - **Exa.ai Tools**: `exa_search` (`POST /search` with date/domain filtering, category filter, text excerpts, and highlights) and `exa_get_contents` (`POST /contents` for full article text retrieval). Convenience RPCs: `PopulateTableExa`, `PopulateTableIntervalExa`, and `PopulateTableIntervalExaStream`.
   - **Octen.ai Tools**: `octen_search` (`POST /search` with `count` 1–25, `start_time`, `end_time`, `time_range`, `include_domains`, `exclude_domains`, highlights, and full content) and `octen_extract` (`POST /extract` with `urls`, `mode`, `format`, and optional `query`). Convenience RPCs: `PopulateTableOcten`, `PopulateTableIntervalOcten`, and `PopulateTableIntervalOctenStream`.
-  - Multi-turn agent budget (`default_max_turns = 10`) across Gemini, Qwen, `local1`, and `local2`; whenever Exa or Octen tools are enabled, native `google_search` / `enable_search` is automatically disabled to avoid provider tool conflicts.
+  - **Multi-turn agent budget & concurrent tool execution**: `default_max_turns = 10` across Gemini, Qwen, `local1`, and `local2`; Rig executes multiple tool calls emitted within the same LLM turn concurrently up to `research.tool_concurrency` (default `4`, overridable via `AGENT_TOOL_CONCURRENCY`); whenever Exa or Octen tools are enabled, native `google_search` / `enable_search` is automatically disabled to avoid provider tool conflicts.
   - Flexible API key & base URL resolution: `config.toml` (`exa_api_key` / `[exa]`, `octen_api_key` / `[octen]`), environment variables (`EXA_API_KEY`, `OCTEN_API_KEY`, `OCTEN_BASE_URL`), OpenBao/Vault (`exa_api_key`, `octen_api_key`), or per-request gRPC overrides (`tool_search`, `tool_search_api_key`, `exa_api_key`, `enable_exa`, `octen_api_key`, `enable_octen`).
 - **Hierarchical Multi-Agent Orchestration (`ManagerAgent` & Role-Spawning Sub-Agents)**:
   - `ManagerAgent` decomposes complex objectives across specialized sub-agents using Rig `PortableTool`s (`list_available_roles`, `spawn_role_agent`, `spawn_role_agents_parallel`) via the `RunManagerAgent` gRPC RPC or `grpc_client --manager`.
@@ -152,7 +152,7 @@ All LLM prompt execution, structured extraction, investigative fact-checking, ev
     - `data_architect`: Connects to `solid-api`'s MCP server (`allow_mcp_tools: true`, `allow_search_tools: false`, `enable_grounding: false`, `max_turns: 15`) to create dedicated SurrealDB databases, define `SCHEMAFULL` tables/fields/indexes, persist researched records, and verify row counts.
   - **MCP Client Integration (`streamable_http` & `stdio`)**: Connects to external MCP tool servers such as `solid-api` (`[mcp.servers.solid_api]`, `SOLID_API_MCP_*` env vars, or `RunManagerAgentRequest` flags `--enable-mcp`, `--mcp-url`, `--target-database`), keeping sessions alive across sub-agent spawns and gating MCP tools exclusively to roles with `allow_mcp_tools: true`.
   - **Custom Roles & Role Filtering**: Register custom `AgentRoleSpec` definitions (per-role `provider`, `model`, `temperature`, `thinking_level`, `enable_grounding`, `allow_search_tools`, `max_turns`) and restrict the active role set via `enabled_roles` (`--roles`).
-  - **Parallel Execution, Spawn Budgets & Concurrency Controls**: `SpawnCoordinator` enforces an atomic `max_spawns` budget (default `8`), bounds concurrent sub-agents with a Tokio `Semaphore` (`max_parallel`, default `4`), caps orchestrator turns (`max_manager_turns`, default `12`, clamped `>= 2`), prevents recursive sub-agent spawning, and shares one `ExhaustedModelTracker` across the manager and all spawned sub-agents.
+  - **Parallel Execution, Spawn Budgets & Concurrency Controls**: `SpawnCoordinator` enforces an atomic `max_spawns` budget (default `8`), bounds concurrent sub-agents with a Tokio `Semaphore` (`max_parallel`, default `4`), configures Rig's `tool_concurrency` to `max_parallel` so multiple `spawn_role_agent` calls emitted in one turn execute concurrently, caps orchestrator turns (`max_manager_turns`, default `12`, clamped `>= 2`), prevents recursive sub-agent spawning, and shares one `ExhaustedModelTracker` across the manager and all spawned sub-agents.
   - **Dual Execution Modes**: Run free-form analytical/research objectives, or pass `table_name` (with optional `define_table_sql` and `omit_fields`) to extract, sanitize, and persist structured records directly into SurrealDB via `ManagerAgent::run_for_table_extraction`.
 - **Autonomous Goal-Driven Multi-Round Research, DB Topic Registry & Incremental Updates**:
   - Qoder-style closed-loop engine (`plan -> parallel discover -> deduplicate -> evaluate -> enrich -> verify -> promote -> fresh-eyes judge / expand_slices`) exposed via `RunAutonomousResearch`, streaming `RunAutonomousResearchStream`, `GetAutonomousResearchStatus`, and standalone/periodic `VerifyResearchEntries`.
@@ -166,8 +166,13 @@ All LLM prompt execution, structured extraction, investigative fact-checking, ev
 - **S3 Document Attachments & Multimodal Extraction**:
   - Ingests documents by S3 URI (e.g. `s3://my-bucket/reports/2026.csv`) or bare object keys using named connection profiles (`[s3.<name>]`, e.g. AWS S3, MinIO, Ceph, Wasabi).
   - Handles multimodal PDFs (base64 document blocks) and UTF-8 text documents without hallucinating external facts.
-- **Time-Series Interval Stepping (Batch & Streaming)**:
-  - Iteratively executes extraction queries over date ranges with `daily`, `weekly`, `monthly`, or `yearly` granularity via `PopulateTableInterval` or real-time `PopulateTableIntervalStream`.
+- **Bounded Multi-Threaded Execution, Connection Pooling & Kubernetes Keepalives**:
+  - Explicit multi-thread Tokio runtime in `grpc_server` (`[grpc].worker_threads` / `GRPC_WORKER_THREADS` / `TOKIO_WORKER_THREADS`), defaulting to `available_parallelism().max(4)` so CPU-limited Docker/Kubernetes pods still schedule concurrent async I/O across at least 4 worker threads, and logging active worker threads & concurrency defaults at startup.
+  - Configurable HTTP/2 & TCP keepalives on both Tonic server and `grpc_client` (`http2_keepalive_interval_secs`, `http2_keepalive_timeout_secs`, `tcp_keepalive_secs`, adaptive HTTP/2 flow-control windows) for reliable long-running RPCs behind Kubernetes services/proxies.
+  - Shared per-server `reqwest::Client` pools for LLM calls and external search/literature tools, cached authenticated `AppDb` connections per `(namespace, database)` override, concurrent S3 downloads (`fetch_s3_documents`, up to 4 in flight), concurrent multi-server MCP connections, and multiplexed `StdioMcpClient` JSON-RPC framing by request `id`.
+- **Time-Series Interval Stepping & Fact-Checking (Bounded Parallel, Batch & Streaming)**:
+  - Executes date-range extraction queries (`daily`, `weekly`, `monthly`, or `yearly`) concurrently up to `max_parallel` (default `research.interval_max_parallel = 4`; set `1` for strict sequential stepping) via `PopulateTableInterval` (ordered response) or live `PopulateTableIntervalStream` (emits steps as they complete and aborts remaining tasks on disconnect).
+  - Executes `FactCheckEntries` (ordered response) and `FactCheckEntriesStream` concurrently up to `max_parallel` (default `research.fact_check_max_parallel = 4`).
 - **SurrealDB Schema Introspection & Strict Field Conformance**:
   - Introspects table column definitions (`SCHEMAFULL` / `SCHEMALESS`) to sanitize and map LLM JSON outputs directly to database fields, storing the initiating prompt as the table's `COMMENT` for data provenance.
 - **Omit Fields Support**:
@@ -330,12 +335,13 @@ cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
 Populate time-series tables step-by-step (`daily`, `weekly`, `monthly`, or `yearly`):
 
 ```bash
-# Monthly interval stepping with field omissions (status handled by DB defaults)
+# Monthly interval stepping with bounded parallelism (defaults to config research.interval_max_parallel = 4; set 1 for sequential)
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --table "incident_source" \
   -I monthly \
   --start-date "2001-01" \
   --end-date "2001-06" \
+  --max-parallel 4 \
   -O status -O crime_id \
   --prompt "Reported homicides in Germany for {{timeframe}}"
 
@@ -558,6 +564,12 @@ database = "ai"
 [grpc]
 host = "127.0.0.1"
 port = 50051
+# Tokio worker threads (defaults to available_parallelism().max(4) for CPU-limited pods)
+# worker_threads = 4
+# HTTP/2 & TCP keepalives (0 disables interval / tcp keepalive)
+# http2_keepalive_interval_secs = 30
+# http2_keepalive_timeout_secs = 10
+# tcp_keepalive_secs = 60
 
 # Authentication Middleware (tonic-middleware)
 [grpc.auth]
@@ -615,6 +627,10 @@ skills_enabled = true                # Load progressive-disclosure skills from S
 # autonomous_max_parallel = 4
 # autonomous_slices_per_round = 4
 # autonomous_min_credibility_score = 0.6
+# tool_concurrency = 4          # Concurrent Rig tool calls per LLM turn (env: AGENT_TOOL_CONCURRENCY)
+# interval_max_parallel = 4     # Concurrent steps in PopulateTableInterval* (env: INTERVAL_MAX_PARALLEL)
+# fact_check_max_parallel = 4   # Concurrent records in FactCheckEntries* (env: FACT_CHECK_MAX_PARALLEL)
+# max_parallel_topics = 2       # Concurrent independent topics in RunResearchTopicUpdate (env: MAX_PARALLEL_TOPICS)
 
 # Optional MCP client configuration (see `config.toml.example` for full streamable_http & stdio options)
 # [mcp]
@@ -673,6 +689,10 @@ skills_enabled = true                # Load progressive-disclosure skills from S
 | `AWS_SECRET_ACCESS_KEY` | S3 secret key | `minioadmin` |
 | `GRPC_HOST` | gRPC server bind address | `127.0.0.1` or `0.0.0.0` |
 | `GRPC_PORT` | gRPC server listening port | `50051` |
+| `GRPC_WORKER_THREADS` / `TOKIO_WORKER_THREADS` | Tokio worker thread count for `grpc_server` | `available_parallelism().max(4)` |
+| `GRPC_HTTP2_KEEPALIVE_INTERVAL_SECS` | HTTP/2 ping interval for gRPC server (`0` disables) | `30` |
+| `GRPC_HTTP2_KEEPALIVE_TIMEOUT_SECS` | HTTP/2 ping timeout for gRPC server | `10` |
+| `GRPC_TCP_KEEPALIVE_SECS` | TCP keepalive idle time for gRPC server (`0` disables) | `60` |
 | `VAULT_ENABLED` / `OPENBAO_ENABLED` / `APP_VAULT_ENABLED` | Enable OpenBao / Vault secret resolution | `true` / `false` |
 | `VAULT_ADDR` / `OPENBAO_ADDR` / `APP_VAULT_ADDR` | OpenBao / Vault server address | `https://vault.internal:8200` |
 | `VAULT_ROLE_ID` / `OPENBAO_ROLE_ID` / `APP_VAULT_ROLE_ID` *(aliases: `VAULT_APPROLE_ROLE_ID`, `OPENBAO_APPROLE_ROLE_ID`)* | **Primary auth**: AppRole Role ID (must be set together with `*_SECRET_ID`) | `a1b2c3d4-...` |
@@ -697,6 +717,11 @@ skills_enabled = true                # Load progressive-disclosure skills from S
 | `RESEARCH_MAX_SPAWN_OUTPUT_BYTES` / `MAX_SPAWN_OUTPUT_BYTES` | Inline head+tail compaction byte budget per spawned sub-agent output | `8192` |
 | `RESEARCH_TIMEOUT_SECS` / `MANAGER_TIMEOUT_SECS` | Optional default run-level timeout (seconds) for `ManagerAgent` | `300` |
 | `RESEARCH_SKILLS_ENABLED` / `SKILLS_ENABLED` | Enable database-backed skills (`_agent_skills`) for `ManagerAgent` | `true` |
+| `AGENT_TOOL_CONCURRENCY` / `RESEARCH_TOOL_CONCURRENCY` | Max parallel Rig tool calls within a single LLM turn | `4` |
+| `INTERVAL_MAX_PARALLEL` / `RESEARCH_INTERVAL_MAX_PARALLEL` | Max parallel steps in `PopulateTableInterval*` | `4` |
+| `FACT_CHECK_MAX_PARALLEL` / `RESEARCH_FACT_CHECK_MAX_PARALLEL` | Max parallel records in `FactCheckEntries*` | `4` |
+| `AUTONOMOUS_MAX_PARALLEL` / `RESEARCH_AUTONOMOUS_MAX_PARALLEL` | Max parallel workers per autonomous research stage & `VerifyResearchEntries` | `4` |
+| `MAX_PARALLEL_TOPICS` / `RESEARCH_MAX_PARALLEL_TOPICS` | Max parallel independent topics in `RunResearchTopicUpdate` | `2` |
 
 > [!NOTE]
 > OpenBao / Vault authentication follows strict fail-fast rules:
@@ -878,7 +903,7 @@ Autonomous research topics are **request-driven and persisted in SurrealDB** —
 - `ListResearchTopics`: Lists stored topics (optionally filtered with `enabled_only`).
 - `GetResearchTopic` / `DeleteResearchTopic`: Fetches or deletes a topic definition by normalized slug.
 - **Re-running a saved topic**: Once persisted, `RunAutonomousResearch` allows omitting `result_table` and `goal` when `topic` is set — missing fields (including `goal` before appending `target_database` instructions) and topic settings are loaded from `_autonomous_research_topics`.
-- **Incremental update jobs (`RunResearchTopicUpdate`)**: Runs sequential incremental updates for specific `topics` or all enabled topics (`run_all_enabled = true`):
+- **Incremental update jobs (`RunResearchTopicUpdate`)**: Runs incremental updates for specific `topics` or all enabled topics (`run_all_enabled = true`) with bounded parallelism (`max_parallel_topics`, default `2`). Independent topics targeting distinct `result_table`s execute concurrently, while topics sharing the same `result_table` are serialized automatically to avoid write races, and output entries always preserve input order:
   - `last_covered_date` advances **monotonically** and **only** when a run finishes with `status = "converged"`; non-converged runs (`stopped_budget`, `stopped_max_rounds`, `stopped_timeout`, `failed`) still record `last_run_at`, `last_goal_id`, and `last_run_status` without poisoning `last_covered_date`.
   - Computes `[start_date, target_end_date]` strictly from `last_covered_date` (never `last_run_at`). When a topic has never converged, falls back to `initial_start_date` → `fallback_start_date` → `target_end_date - 30 days`.
   - Supports `overlap_days` and `force_rerun`, skips already up-to-date (`status = "up_to_date"`) or disabled (`status = "disabled"`, unless `force_rerun = true`) topics, isolates missing (`status = "not_found"`) or failed topics per entry, and reports non-converged updates as `success = false` under `topics_failed`.
@@ -930,11 +955,11 @@ cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --list-topics
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --get-topic energy_grants
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" --delete-topic energy_grants
 
-# Run incremental updates for all enabled topics (or pass --topic <slug> for one topic)
+# Run incremental updates for all enabled topics concurrently (or pass --topic <slug> for one topic)
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
   --run-topic-update --all-topics \
   --target-end-date 2026-12-31 --overlap-days 7 \
-  --max-rounds 4 --tool-search both
+  --max-rounds 4 --max-parallel-topics 2 --tool-search both
 
 # Re-run a saved topic without repeating --table / --prompt
 cargo run --bin grpc_client -- -P "$ADMIN_PASSWORD" \
@@ -1099,7 +1124,7 @@ cargo clippy --all-targets -- -D warnings
 
 ---
 
-## Docker Deployment
+## Docker & Kubernetes Deployment
 
 Build the container image:
 ```bash
@@ -1117,8 +1142,14 @@ docker run -d \
   -e TOOL_SEARCH="both" \
   -e ADMIN_PASSWORD="your_admin_password" \
   -e SURREAL_URL="ws://host.docker.internal:8000" \
+  -e GRPC_WORKER_THREADS="4" \
+  -e INTERVAL_MAX_PARALLEL="4" \
+  -e FACT_CHECK_MAX_PARALLEL="4" \
   ai-grpc-service
 ```
+
+> [!TIP]
+> **CPU-limited Docker/Kubernetes pods**: Even when a pod has a `<= 1 vCPU` cgroup quota (where `available_parallelism()` reports `1`), `grpc_server` starts at least **4 Tokio worker threads** by default for concurrent async I/O and enables HTTP/2 (`30s` interval / `10s` timeout) and TCP (`60s`) keepalives to prevent proxies or load balancers from silently dropping idle/long-running `PopulateTableInterval*` streams. Override worker count and concurrency defaults via `[grpc]` / `[research]` in `config.toml` or the environment variables above.
 
 ---
 

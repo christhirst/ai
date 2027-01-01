@@ -63,7 +63,12 @@ pub async fn connect_client_with_auth(
         format!("http://{addr}")
     };
     let uri: tonic::codegen::http::Uri = endpoint.parse()?;
-    let mut channel_endpoint = tonic::transport::Endpoint::from_shared(endpoint.clone())?;
+    let mut channel_endpoint = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+        .tcp_keepalive(Some(std::time::Duration::from_secs(60)))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(30))
+        .keep_alive_timeout(std::time::Duration::from_secs(10))
+        .keep_alive_while_idle(true)
+        .http2_adaptive_window(true);
     if endpoint.starts_with("https://") {
         let tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
         channel_endpoint = channel_endpoint.tls_config(tls)?;

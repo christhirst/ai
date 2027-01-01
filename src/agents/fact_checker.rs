@@ -552,6 +552,9 @@ pub async fn fact_check_record_with_search_tools_and_fallback(
         max_turns: None,
         evidence_ledger: None,
         verify_citations: config.research.verify_citations,
+        tool_concurrency: Some(config.research.tool_concurrency.max(1)),
+        llm_http_client: None,
+        tool_http_client: None,
     };
 
     let result = FactCheckerAgent::new(config)

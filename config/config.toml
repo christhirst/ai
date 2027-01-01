@@ -113,6 +113,11 @@ username = "ai"
 [grpc]
 host = "127.0.0.1"
 port = 50051
+# Optional runtime & Kubernetes keepalive tuning:
+# worker_threads = 4
+# http2_keepalive_interval_secs = 30
+# http2_keepalive_timeout_secs = 10
+# tcp_keepalive_secs = 60
 
 # gRPC Endpoint Authentication (OAuth 2.0 & Admin Basic Auth)
 [grpc.auth]
@@ -171,3 +176,8 @@ qwen_base_url = ["qwen_base_url", "qwen_url", "dashscope_base_url", "dashscope_u
 # skills_enabled = true
 # openalex_mailto = "you@example.com"
 # ncbi_email = "you@example.com"
+# tool_concurrency = 4
+# interval_max_parallel = 4
+# fact_check_max_parallel = 4
+# autonomous_max_parallel = 4
+# max_parallel_topics = 2

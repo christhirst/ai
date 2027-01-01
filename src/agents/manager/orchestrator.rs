@@ -10,10 +10,10 @@ use crate::agents::manager::spawn_tool::{
 };
 use crate::agents::runtime::{
     AgentRunOptions, ExhaustedModelTracker, build_effective_prompt_with_text_attachments,
-    build_gemini_additional_params, build_gemini_client, build_local_client,
-    build_qwen_additional_params, build_qwen_client, dispatch_agent_prompt,
-    is_quota_or_rate_limit_error, normalize_thinking_level, parse_json_response,
-    resolve_provider_and_model,
+    build_gemini_additional_params, build_gemini_client_with_http, build_local_client_with_http,
+    build_qwen_additional_params, build_qwen_client_with_http,
+    dispatch_agent_prompt_with_concurrency, is_quota_or_rate_limit_error, normalize_thinking_level,
+    parse_json_response, resolve_provider_and_model,
 };
 use crate::agents::schema::build_schema_prompt_section;
 use crate::config::{AppConfig, ModelProvider};
@@ -476,12 +476,25 @@ impl ManagerAgent {
                 run_id,
             )?;
 
+            let manager_tool_concurrency = self.manager_config.max_parallel.max(1);
             let attempt_res = match built {
                 BuiltManagerAgent::Gemini(agent) => {
-                    dispatch_agent_prompt(&agent, effective_prompt, &options.attachments).await
+                    dispatch_agent_prompt_with_concurrency(
+                        &agent,
+                        effective_prompt,
+                        &options.attachments,
+                        manager_tool_concurrency,
+                    )
+                    .await
                 }
                 BuiltManagerAgent::OpenAi(agent) => {
-                    dispatch_agent_prompt(&agent, effective_prompt, &options.attachments).await
+                    dispatch_agent_prompt_with_concurrency(
+                        &agent,
+                        effective_prompt,
+                        &options.attachments,
+                        manager_tool_concurrency,
+                    )
+                    .await
                 }
             };
 
@@ -880,7 +893,10 @@ impl ManagerAgent {
                     });
                 }
 
-                let client = build_gemini_client(&self.config.gemini_api_key)?;
+                let client = build_gemini_client_with_http(
+                    &self.config.gemini_api_key,
+                    options.llm_http_client.clone(),
+                )?;
                 let normalized_thinking_level =
                     normalize_thinking_level(options.thinking_level.as_deref())?;
                 let effective_thinking_level = normalized_thinking_level.as_deref().or(Some("low"));
@@ -902,8 +918,11 @@ impl ManagerAgent {
                 Ok(BuiltManagerAgent::Gemini(agent))
             }
             ModelProvider::Qwen => {
-                let (client, _effective_base_url) =
-                    build_qwen_client(&self.config, options.base_url.as_deref())?;
+                let (client, _effective_base_url) = build_qwen_client_with_http(
+                    &self.config,
+                    options.base_url.as_deref(),
+                    options.llm_http_client.clone(),
+                )?;
                 let normalized_thinking_level =
                     normalize_thinking_level(options.thinking_level.as_deref())?;
                 let params = build_qwen_additional_params(
@@ -927,8 +946,12 @@ impl ManagerAgent {
                 Ok(BuiltManagerAgent::OpenAi(agent))
             }
             ModelProvider::Local1 | ModelProvider::Local2 => {
-                let (client, _effective_base_url) =
-                    build_local_client(&self.config, provider, options.base_url.as_deref())?;
+                let (client, _effective_base_url) = build_local_client_with_http(
+                    &self.config,
+                    provider,
+                    options.base_url.as_deref(),
+                    options.llm_http_client.clone(),
+                )?;
                 let agent = attach_manager_tools(
                     client.agent(model),
                     preamble,

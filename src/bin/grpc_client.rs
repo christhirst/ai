@@ -145,9 +145,13 @@ struct Cli {
     #[arg(long = "max-spawns")]
     max_spawns: Option<u32>,
 
-    /// Maximum parallel sub-agents executed concurrently by ManagerAgent
+    /// Maximum parallel sub-agents executed concurrently by ManagerAgent (or steps in interval runs)
     #[arg(long = "max-parallel")]
     max_parallel: Option<u32>,
+
+    /// Maximum independent topics executed concurrently by --run-topic-update
+    #[arg(long = "max-parallel-topics")]
+    max_parallel_topics: Option<u32>,
 
     /// Maximum tool-calling turns allowed for the ManagerAgent orchestrator
     #[arg(long = "max-manager-turns")]
@@ -879,6 +883,7 @@ fn build_topic_update_request(
         timeout_secs: cli.timeout_secs,
         skills: parse_role_list(&cli.skills),
         custom_roles: Vec::new(),
+        max_parallel_topics: cli.max_parallel_topics,
     })
 }
 
@@ -1734,6 +1739,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             enable_octen: search_flags.enable_octen,
             fallback_models,
             enable_literature: cli.literature.then_some(true),
+            max_parallel: cli.max_parallel,
         };
 
         let resp = dispatch_populate_table_interval(&mut client, req, &search_flags).await?;

@@ -21,6 +21,10 @@ fn default_max_parallel() -> u32 {
     4
 }
 
+fn default_max_parallel_topics() -> u32 {
+    2
+}
+
 fn default_slices_per_round() -> u32 {
     4
 }
@@ -455,6 +459,8 @@ pub struct TopicUpdateConfig {
     pub max_total_spawns: u32,
     #[serde(default = "default_max_parallel")]
     pub max_parallel: u32,
+    #[serde(default = "default_max_parallel_topics")]
+    pub max_parallel_topics: u32,
     #[serde(default = "default_slices_per_round")]
     pub slices_per_round: u32,
     #[serde(default = "default_max_zero_yield_rounds")]
@@ -498,6 +504,7 @@ impl Default for TopicUpdateConfig {
             max_spawns_per_round: default_max_spawns_per_round(),
             max_total_spawns: default_max_total_spawns(),
             max_parallel: default_max_parallel(),
+            max_parallel_topics: default_max_parallel_topics(),
             slices_per_round: default_slices_per_round(),
             max_zero_yield_rounds: default_max_zero_yield_rounds(),
             min_credibility_score: None,

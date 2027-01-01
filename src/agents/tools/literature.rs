@@ -1200,11 +1200,20 @@ pub struct PaperDiscoverTool {
 
 impl PaperDiscoverTool {
     pub fn new(config: LiteratureClientConfig) -> Self {
+        Self::new_with_client(config, build_tool_http_client("Literature"))
+    }
+
+    pub fn new_with_client(config: LiteratureClientConfig, client: reqwest::Client) -> Self {
         Self {
-            client: build_tool_http_client("Literature"),
+            client,
             config,
             evidence_ledger: None,
         }
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {
@@ -1494,11 +1503,20 @@ pub struct PaperReadTool {
 
 impl PaperReadTool {
     pub fn new(config: LiteratureClientConfig) -> Self {
+        Self::new_with_client(config, build_tool_http_client("Literature"))
+    }
+
+    pub fn new_with_client(config: LiteratureClientConfig, client: reqwest::Client) -> Self {
         Self {
-            client: build_tool_http_client("Literature"),
+            client,
             config,
             evidence_ledger: None,
         }
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_evidence_ledger(mut self, ledger: EvidenceLedger) -> Self {

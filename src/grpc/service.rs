@@ -4,8 +4,8 @@ use crate::agents::{
     EvidenceLedger, ExhaustedModelTracker, FactCheckerAgent, ManagerAgent, ManagerConfig,
     McpSelection, ResolvedMcpTools, RoleExecutionRecord, RoleRegistry, RoleSpec,
     SearchToolsSelection, TableExtractorAgent, TopicUpdateConfig, TopicUpdateReport,
-    VerifyEntriesConfig, VerifyEntriesReport, normalize_thinking_level, resolve_mcp_tools,
-    resolve_provider_and_model,
+    VerifyEntriesConfig, VerifyEntriesReport, build_llm_http_client, build_shared_tool_http_client,
+    normalize_thinking_level, resolve_mcp_tools, resolve_provider_and_model,
 };
 use crate::config::{AppConfig, DatabaseConfig, ModelProvider};
 use crate::db::{
@@ -41,9 +41,11 @@ use crate::grpc::pb::{
     UpsertResearchTopicRequest, UpsertResearchTopicResponse, VerifiedEntryResult,
     VerifyResearchEntriesRequest, VerifyResearchEntriesResponse, WorkSliceStatusMsg,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+use tokio::sync::{RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -349,11 +351,60 @@ fn map_spawned_runs(records: Vec<RoleExecutionRecord>) -> Vec<SpawnedRoleRun> {
 pub struct TablePopulatorServiceImpl {
     pub config: Arc<AppConfig>,
     pub db: Arc<AppDb>,
+    llm_http_client: rig::http_client::ReqwestClient,
+    tool_http_client: reqwest::Client,
+    db_cache: Arc<RwLock<HashMap<(String, String), AppDb>>>,
 }
 
 impl TablePopulatorServiceImpl {
     pub fn new(config: Arc<AppConfig>, db: Arc<AppDb>) -> Self {
-        Self { config, db }
+        let llm_http_client = build_llm_http_client().unwrap_or_else(|err| {
+            tracing::warn!(
+                error = %err,
+                "Failed to build shared LLM HTTP client; falling back to default reqwest client"
+            );
+            rig::http_client::ReqwestClient::new()
+        });
+        let tool_http_client = build_shared_tool_http_client();
+        Self {
+            config,
+            db,
+            llm_http_client,
+            tool_http_client,
+            db_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn default_tool_concurrency(&self) -> usize {
+        self.config.research.tool_concurrency.max(1)
+    }
+
+    fn resolve_interval_max_parallel(
+        &self,
+        req_max_parallel: Option<u32>,
+    ) -> Result<usize, Status> {
+        if req_max_parallel == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_parallel must be greater than 0",
+            ));
+        }
+        Ok(req_max_parallel
+            .unwrap_or(self.config.research.interval_max_parallel)
+            .max(1) as usize)
+    }
+
+    fn resolve_fact_check_max_parallel(
+        &self,
+        req_max_parallel: Option<u32>,
+    ) -> Result<usize, Status> {
+        if req_max_parallel == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_parallel must be greater than 0",
+            ));
+        }
+        Ok(req_max_parallel
+            .unwrap_or(self.config.research.fact_check_max_parallel)
+            .max(1) as usize)
     }
 
     fn build_interval_run_options(
@@ -377,6 +428,9 @@ impl TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations: self.config.research.verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         }
     }
 
@@ -401,6 +455,9 @@ impl TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations: self.config.research.verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         }
     }
 
@@ -572,6 +629,8 @@ impl TablePopulatorServiceImpl {
     }
 
     /// Resolves the database instance to use based on optional request overrides for namespace/database.
+    /// Caches authenticated connections per `(namespace, database)` pair so concurrent requests reuse
+    /// the same HTTP client pool and auth token without re-running startup `signin()`.
     async fn get_db_for_request(
         &self,
         ns_override: Option<&str>,
@@ -587,22 +646,30 @@ impl TablePopulatorServiceImpl {
             .unwrap_or(&self.config.db.database);
 
         if ns == self.config.db.namespace && db == self.config.db.database {
-            Ok((*self.db).clone())
-        } else {
-            let custom_cfg = DatabaseConfig {
-                endpoint: self.config.db.endpoint.clone(),
-                namespace: ns.to_string(),
-                database: db.to_string(),
-                username: self.config.db.username.clone(),
-                password: self.config.db.password.clone(),
-                auth_level: self.config.db.auth_level.clone(),
-            };
-            init_db_from_config(&custom_cfg).await.map_err(|e| {
-                Status::internal(format!(
-                    "Failed to connect to target SurrealDB {ns}/{db}: {e}"
-                ))
-            })
+            return Ok((*self.db).clone());
         }
+
+        let cache_key = (ns.to_string(), db.to_string());
+        if let Some(cached) = self.db_cache.read().await.get(&cache_key).cloned() {
+            return Ok(cached);
+        }
+
+        let custom_cfg = DatabaseConfig {
+            endpoint: self.config.db.endpoint.clone(),
+            namespace: ns.to_string(),
+            database: db.to_string(),
+            username: self.config.db.username.clone(),
+            password: self.config.db.password.clone(),
+            auth_level: self.config.db.auth_level.clone(),
+        };
+        let connected = init_db_from_config(&custom_cfg).await.map_err(|e| {
+            Status::internal(format!(
+                "Failed to connect to target SurrealDB {ns}/{db}: {e}"
+            ))
+        })?;
+        let mut cache = self.db_cache.write().await;
+        let entry = cache.entry(cache_key).or_insert_with(|| connected);
+        Ok(entry.clone())
     }
 
     /// Prepares database, interval date steps, and filtered schema for an interval run.
@@ -1011,49 +1078,157 @@ impl TablePopulatorServiceImpl {
 
     async fn run_interval_iterations<F, Fut>(
         &self,
-        prepared: &PreparedIntervalRun,
+        prepared: Arc<PreparedIntervalRun>,
         prompt: &str,
         table_name: &str,
         options: &AgentRunOptions,
+        max_parallel: usize,
         mut on_result: F,
     ) where
-        F: FnMut(usize, &DateIntervalStep, IntervalIterationResult) -> Fut,
+        F: FnMut(usize, DateIntervalStep, IntervalIterationResult) -> Fut,
         Fut: Future<Output = bool>,
     {
-        for (i, step) in prepared.steps.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let concurrency = max_parallel.max(1);
+        if concurrency <= 1 || prepared.steps.len() <= 1 {
+            for (i, step) in prepared.steps.iter().enumerate() {
+                let res = self
+                    .execute_single_interval_step(step, prompt, table_name, &prepared, options)
+                    .await;
+                if !on_result(i, step.clone(), res).await {
+                    break;
+                }
             }
-            let res = self
-                .execute_single_interval_step(step, prompt, table_name, prepared, options)
-                .await;
-            if !on_result(i, step, res).await {
-                break;
+            return;
+        }
+
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set = JoinSet::new();
+        for (idx, step) in prepared.steps.iter().cloned().enumerate() {
+            let this = self.clone();
+            let prepared = Arc::clone(&prepared);
+            let prompt = prompt.to_string();
+            let table_name = table_name.to_string();
+            let options = options.clone();
+            let semaphore = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    let failed = IntervalIterationResult {
+                        timeframe: step.timeframe_label.clone(),
+                        start_date: step.start_date.clone(),
+                        end_date: step.end_date.clone(),
+                        success: false,
+                        records_count: 0,
+                        message: "Interval semaphore closed".to_string(),
+                        data_json: "[]".to_string(),
+                    };
+                    return (idx, step, failed);
+                };
+                let res = this
+                    .execute_single_interval_step(&step, &prompt, &table_name, &prepared, &options)
+                    .await;
+                (idx, step, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, step, res)) => {
+                    if !on_result(idx, step, res).await {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        table = %table_name,
+                        error = %err,
+                        "PopulateTableInterval worker task failed"
+                    );
+                }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_fact_check_iterations<F, Fut>(
         &self,
-        db: &AppDb,
+        db: AppDb,
         table_name: &str,
-        records: &[serde_json::Value],
+        records: Arc<Vec<serde_json::Value>>,
         update_db_status: bool,
         options: &AgentRunOptions,
+        max_parallel: usize,
         mut on_result: F,
     ) where
-        F: FnMut(FactCheckResult) -> Fut,
+        F: FnMut(usize, FactCheckResult) -> Fut,
         Fut: Future<Output = bool>,
     {
-        for (i, record) in records.iter().enumerate() {
-            if i > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let concurrency = max_parallel.max(1);
+        if concurrency <= 1 || records.len() <= 1 {
+            for (i, record) in records.iter().enumerate() {
+                let res = self
+                    .execute_single_fact_check(&db, table_name, record, update_db_status, options)
+                    .await;
+                if !on_result(i, res).await {
+                    break;
+                }
             }
-            let res = self
-                .execute_single_fact_check(db, table_name, record, update_db_status, options)
-                .await;
-            if !on_result(res).await {
-                break;
+            return;
+        }
+
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut join_set = JoinSet::new();
+        for (idx, record) in records.iter().cloned().enumerate() {
+            let this = self.clone();
+            let db = db.clone();
+            let table_name = table_name.to_string();
+            let options = options.clone();
+            let semaphore = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    let failed = FactCheckResult {
+                        record_id: String::new(),
+                        record_json: serde_json::to_string_pretty(&record)
+                            .unwrap_or_else(|_| record.to_string()),
+                        verdict: "unverifiable".to_string(),
+                        status: "Discarded_Irrelevant".to_string(),
+                        explanation: "Fact check semaphore closed".to_string(),
+                        sources: Vec::new(),
+                        success: false,
+                        message: "Fact check semaphore closed".to_string(),
+                        db_updated: false,
+                        unverified_sources: Vec::new(),
+                    };
+                    return (idx, failed);
+                };
+                let res = this
+                    .execute_single_fact_check(
+                        &db,
+                        &table_name,
+                        &record,
+                        update_db_status,
+                        &options,
+                    )
+                    .await;
+                (idx, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, res)) => {
+                    if !on_result(idx, res).await {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        table = %table_name,
+                        error = %err,
+                        "FactCheckEntries worker task failed"
+                    );
+                }
             }
         }
     }
@@ -1159,6 +1334,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations: self.config.research.verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         };
 
         let handle = tokio::spawn(async move {
@@ -1381,12 +1559,33 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let req = request.into_inner();
         let prompt = req.prompt.trim().to_string();
         let table_name = req.table_name.trim().to_string();
+        let max_parallel = self.resolve_interval_max_parallel(req.max_parallel)?;
+
+        tracing::info!(
+            table = %table_name,
+            interval = %req.interval,
+            start_date = %req.start_date,
+            end_date = %req.end_date,
+            max_parallel = max_parallel,
+            provider = ?req.provider,
+            model = ?req.model,
+            namespace = ?req.namespace,
+            database = ?req.database,
+            "Received request on server: PopulateTableInterval"
+        );
 
         let search_tools = self.resolve_request_search_tools(&req)?;
 
-        let prepared = self
-            .prepare_interval_run(&req, &prompt, &table_name)
-            .await?;
+        let prepared = Arc::new(
+            self.prepare_interval_run(&req, &prompt, &table_name)
+                .await?,
+        );
+        tracing::info!(
+            table = %table_name,
+            total_steps = prepared.steps.len(),
+            max_parallel = max_parallel,
+            "PopulateTableInterval prepared steps; starting execution"
+        );
 
         let mut disconnect_guard =
             CallerDisconnectGuard::new("PopulateTableInterval", table_name.clone());
@@ -1396,16 +1595,17 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let handle = tokio::spawn(async move {
             let total_steps = prepared.steps.len();
-            let mut iterations = Vec::with_capacity(total_steps);
+            let mut ordered_slots: Vec<Option<IntervalIterationResult>> = vec![None; total_steps];
             let mut total_records_count = 0u64;
             let mut completed_iterations = 0u32;
             let mut failed_iterations = 0u32;
 
             this.run_interval_iterations(
-                &prepared,
+                Arc::clone(&prepared),
                 &prompt,
                 &table_name,
                 &options,
+                max_parallel,
                 |i, step, res| {
                     if res.success {
                         completed_iterations += 1;
@@ -1425,12 +1625,16 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
                         "PopulateTableInterval step iteration finished"
                     );
 
-                    iterations.push(res);
+                    if let Some(slot) = ordered_slots.get_mut(i) {
+                        *slot = Some(res);
+                    }
                     std::future::ready(true)
                 },
             )
             .await;
 
+            let iterations: Vec<IntervalIterationResult> =
+                ordered_slots.into_iter().flatten().collect();
             let effective_ns = &prepared.effective_ns;
             let effective_db = &prepared.effective_db;
             let reply = PopulateTableIntervalResponse {
@@ -1465,22 +1669,50 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         let req = request.into_inner();
         let prompt = req.prompt.trim().to_string();
         let table_name = req.table_name.trim().to_string();
+        let max_parallel = self.resolve_interval_max_parallel(req.max_parallel)?;
+
+        tracing::info!(
+            table = %table_name,
+            interval = %req.interval,
+            start_date = %req.start_date,
+            end_date = %req.end_date,
+            max_parallel = max_parallel,
+            provider = ?req.provider,
+            model = ?req.model,
+            namespace = ?req.namespace,
+            database = ?req.database,
+            "Received request on server: PopulateTableIntervalStream"
+        );
 
         let search_tools = self.resolve_request_search_tools(&req)?;
 
-        let prepared = self
-            .prepare_interval_run(&req, &prompt, &table_name)
-            .await?;
+        let prepared = Arc::new(
+            self.prepare_interval_run(&req, &prompt, &table_name)
+                .await?,
+        );
+        tracing::info!(
+            table = %table_name,
+            total_steps = prepared.steps.len(),
+            max_parallel = max_parallel,
+            "PopulateTableIntervalStream prepared steps; starting streaming execution"
+        );
 
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (tx, rx) = tokio::sync::mpsc::channel(16.max(max_parallel * 2));
         let this = self.clone();
         let options = self.build_interval_run_options(&req, search_tools);
 
         tokio::spawn(async move {
-            this.run_interval_iterations(&prepared, &prompt, &table_name, &options, |_, _, res| {
-                let tx = tx.clone();
-                async move { tx.send(Ok(res)).await.is_ok() }
-            })
+            this.run_interval_iterations(
+                prepared,
+                &prompt,
+                &table_name,
+                &options,
+                max_parallel,
+                |_, _, res| {
+                    let tx = tx.clone();
+                    async move { tx.send(Ok(res)).await.is_ok() }
+                },
+            )
             .await;
         });
 
@@ -1493,6 +1725,17 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
     ) -> Result<Response<FactCheckEntriesResponse>, Status> {
         let req = request.into_inner();
         let table_name = req.table_name.trim().to_string();
+        let max_parallel = self.resolve_fact_check_max_parallel(req.max_parallel)?;
+
+        tracing::info!(
+            table = %table_name,
+            max_parallel = max_parallel,
+            provider = ?req.provider,
+            model = ?req.model,
+            namespace = ?req.namespace,
+            database = ?req.database,
+            "Received request on server: FactCheckEntries"
+        );
 
         let search_tools = self.resolve_request_search_tools(&req)?;
 
@@ -1501,6 +1744,7 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
         tracing::info!(
             table = %table_name,
             count = total_found,
+            max_parallel = max_parallel,
             exa = search_tools.enable_exa,
             octen = search_tools.enable_octen,
             "Starting batch fact-check"
@@ -1508,60 +1752,76 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
 
         let update_db_status = req.update_db_status.unwrap_or(true);
         let options = self.build_fact_check_run_options(&req, search_tools);
+        let records = Arc::new(records);
+        let mut disconnect_guard =
+            CallerDisconnectGuard::new("FactCheckEntries", table_name.clone());
+        let this = self.clone();
 
-        let mut results = Vec::with_capacity(total_found);
-        let mut confirmed_count = 0u64;
-        let mut disputed_count = 0u64;
-        let mut unverifiable_count = 0u64;
-        let mut failed_count = 0u64;
-        let mut checked_status_count = 0u64;
-        let mut discarded_status_count = 0u64;
+        let handle = tokio::spawn(async move {
+            let mut ordered_slots: Vec<Option<FactCheckResult>> = vec![None; total_found];
+            let mut confirmed_count = 0u64;
+            let mut disputed_count = 0u64;
+            let mut unverifiable_count = 0u64;
+            let mut failed_count = 0u64;
+            let mut checked_status_count = 0u64;
+            let mut discarded_status_count = 0u64;
 
-        self.run_fact_check_iterations(
-            &db,
-            &table_name,
-            &records,
-            update_db_status,
-            &options,
-            |res| {
-                if res.success {
-                    match res.verdict.as_str() {
-                        "confirmed" => confirmed_count += 1,
-                        "disputed" => disputed_count += 1,
-                        _ => unverifiable_count += 1,
+            this.run_fact_check_iterations(
+                db,
+                &table_name,
+                records,
+                update_db_status,
+                &options,
+                max_parallel,
+                |idx, res| {
+                    if res.success {
+                        match res.verdict.as_str() {
+                            "confirmed" => confirmed_count += 1,
+                            "disputed" => disputed_count += 1,
+                            _ => unverifiable_count += 1,
+                        }
+                        match res.status.as_str() {
+                            "Checked" => checked_status_count += 1,
+                            _ => discarded_status_count += 1,
+                        }
+                    } else {
+                        failed_count += 1;
                     }
-                    match res.status.as_str() {
-                        "Checked" => checked_status_count += 1,
-                        _ => discarded_status_count += 1,
+
+                    if let Some(slot) = ordered_slots.get_mut(idx) {
+                        *slot = Some(res);
                     }
-                } else {
-                    failed_count += 1;
-                }
+                    std::future::ready(true)
+                },
+            )
+            .await;
 
-                results.push(res);
-                std::future::ready(true)
-            },
-        )
-        .await;
+            let results: Vec<FactCheckResult> = ordered_slots.into_iter().flatten().collect();
+            let total_checked = results.len() as u64;
+            let response = FactCheckEntriesResponse {
+                success: failed_count == 0,
+                table_name: table_name.clone(),
+                total_checked,
+                confirmed_count,
+                disputed_count,
+                unverifiable_count,
+                failed_count,
+                checked_status_count,
+                discarded_status_count,
+                results,
+                message: format!(
+                    "Fact-checked {total_checked} records from table '{table_name}': {confirmed_count} confirmed (status: Checked), {disputed_count} disputed, {unverifiable_count} unverifiable (status: Discarded_Irrelevant), {failed_count} failed."
+                ),
+            };
 
-        let total_checked = results.len() as u64;
-        let response = FactCheckEntriesResponse {
-            success: failed_count == 0,
-            table_name: table_name.clone(),
-            total_checked,
-            confirmed_count,
-            disputed_count,
-            unverifiable_count,
-            failed_count,
-            checked_status_count,
-            discarded_status_count,
-            results,
-            message: format!(
-                "Fact-checked {total_checked} records from table '{table_name}': {confirmed_count} confirmed (status: Checked), {disputed_count} disputed, {unverifiable_count} unverifiable (status: Discarded_Irrelevant), {failed_count} failed."
-            ),
-        };
+            Ok::<Response<FactCheckEntriesResponse>, Status>(Response::new(response))
+        });
 
-        Ok(Response::new(response))
+        let result = handle.await.map_err(|e| {
+            Status::internal(format!("FactCheckEntries background task failed: {e}"))
+        })?;
+        disconnect_guard.mark_completed();
+        result
     }
 
     type FactCheckEntriesStreamStream = ReceiverStream<Result<FactCheckResult, Status>>;
@@ -1572,24 +1832,44 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
     ) -> Result<Response<Self::FactCheckEntriesStreamStream>, Status> {
         let req = request.into_inner();
         let table_name = req.table_name.trim().to_string();
+        let max_parallel = self.resolve_fact_check_max_parallel(req.max_parallel)?;
+
+        tracing::info!(
+            table = %table_name,
+            max_parallel = max_parallel,
+            provider = ?req.provider,
+            model = ?req.model,
+            namespace = ?req.namespace,
+            database = ?req.database,
+            "Received request on server: FactCheckEntriesStream"
+        );
 
         let search_tools = self.resolve_request_search_tools(&req)?;
 
         let (db, records) = self.fetch_records_for_fact_check(&req).await?;
-        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tracing::info!(
+            table = %table_name,
+            count = records.len(),
+            max_parallel = max_parallel,
+            "FactCheckEntriesStream starting streaming execution"
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel(16.max(max_parallel * 2));
 
         let this = self.clone();
         let update_db_status = req.update_db_status.unwrap_or(true);
         let options = self.build_fact_check_run_options(&req, search_tools);
+        let records = Arc::new(records);
 
         tokio::spawn(async move {
             this.run_fact_check_iterations(
-                &db,
+                db,
                 &table_name,
-                &records,
+                records,
                 update_db_status,
                 &options,
-                |res| {
+                max_parallel,
+                |_, res| {
                     let tx = tx.clone();
                     async move { tx.send(Ok(res)).await.is_ok() }
                 },
@@ -1866,6 +2146,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         };
 
         let handle = tokio::spawn(async move {
@@ -2391,6 +2674,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         };
 
         let mut disconnect_guard =
@@ -2594,6 +2880,11 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             req.max_parallel,
             req.slices_per_round,
         )?;
+        if req.max_parallel_topics == Some(0) {
+            return Err(Status::invalid_argument(
+                "max_parallel_topics must be greater than 0",
+            ));
+        }
         validate_min_credibility_score(req.min_credibility_score)?;
 
         if let Some(raw_end) = non_empty_trimmed(req.target_end_date.as_deref()) {
@@ -2655,6 +2946,10 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             max_parallel: req
                 .max_parallel
                 .unwrap_or(self.config.research.autonomous_max_parallel),
+            max_parallel_topics: req
+                .max_parallel_topics
+                .unwrap_or(self.config.research.max_parallel_topics)
+                .max(1),
             slices_per_round: req
                 .slices_per_round
                 .unwrap_or(self.config.research.autonomous_slices_per_round),
@@ -2702,6 +2997,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         };
 
         let guard_label = if !topics.is_empty() {
@@ -2905,6 +3203,9 @@ impl TablePopulatorService for TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: Some(ledger.clone()),
             verify_citations: self.config.research.verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         };
 
         let mut disconnect_guard =
@@ -3498,6 +3799,9 @@ impl TablePopulatorServiceImpl {
             max_turns: None,
             evidence_ledger: None,
             verify_citations,
+            tool_concurrency: Some(self.default_tool_concurrency()),
+            llm_http_client: Some(self.llm_http_client.clone()),
+            tool_http_client: Some(self.tool_http_client.clone()),
         };
 
         let engine = AutonomousResearchEngine::new(Arc::clone(&self.config), Arc::new(db));

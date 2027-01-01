@@ -36,13 +36,14 @@ pub use manager::{
 };
 pub use prompt_typed::{GdpRecord, Homecides};
 pub use runtime::{
-    AgentRunOptions, AgentRunOutcome, ExhaustedModelTracker,
+    AgentRunOptions, AgentRunOutcome, DEFAULT_TOOL_CONCURRENCY, ExhaustedModelTracker,
     build_effective_prompt_with_text_attachments, build_gemini_additional_params,
-    build_gemini_client, build_llm_http_client, build_local_client, build_qwen_additional_params,
-    build_qwen_client, dispatch_agent_prompt, execute_agent_prompt,
-    execute_agent_prompt_with_fallbacks, execute_typed_agent_prompt, is_quota_or_rate_limit_error,
-    is_qwen_model, normalize_thinking_level, parse_json_response, resolve_local_endpoint_and_key,
-    resolve_provider_and_model,
+    build_gemini_client, build_gemini_client_with_http, build_llm_http_client, build_local_client,
+    build_local_client_with_http, build_qwen_additional_params, build_qwen_client,
+    build_qwen_client_with_http, dispatch_agent_prompt, dispatch_agent_prompt_with_concurrency,
+    execute_agent_prompt, execute_agent_prompt_with_fallbacks, execute_typed_agent_prompt,
+    is_quota_or_rate_limit_error, is_qwen_model, normalize_thinking_level, parse_json_response,
+    resolve_local_endpoint_and_key, resolve_provider_and_model,
 };
 pub use schema::{
     build_schema_prompt_section, example_value_for_field, parse_field_info, semantic_hint_for_field,
@@ -57,8 +58,9 @@ pub use tools::{
     ResolvedMcpTool, ResolvedMcpTools, ResolvedSearchTools, SearchToolsSelection, StdioMcpClient,
     StreamableHttpMcpClient, build_agent_with_search_tools, build_agent_with_tools,
     build_mcp_tool_instructions, build_search_tool_instructions,
-    build_search_tool_instructions_with_literature, connect_mcp_server,
-    deduplicate_literature_hits, extract_acronym_query, normalize_exa_date, parse_octen_results,
-    parse_pubmed_xml, parse_retry_after_secs, reconstruct_openalex_abstract, resolve_mcp_tools,
-    resolve_search_tool_instances, resolve_search_tool_instances_with_ledger, versionless_paper_id,
+    build_search_tool_instructions_with_literature, build_shared_tool_http_client,
+    connect_mcp_server, deduplicate_literature_hits, extract_acronym_query, normalize_exa_date,
+    parse_octen_results, parse_pubmed_xml, parse_retry_after_secs, reconstruct_openalex_abstract,
+    resolve_mcp_tools, resolve_search_tool_instances, resolve_search_tool_instances_with_ledger,
+    resolve_search_tool_instances_with_options, versionless_paper_id,
 };

@@ -6,7 +6,7 @@ use ai::agents::{
 use ai::config::AppConfig;
 use ai::db::{
     AppDb, CandidateStageStatus, DEFAULT_TOPICS_TABLE, GoalStatus, ResearchTopicRecord,
-    WorkSliceStatus, execute_surrealql, get_research_topic, init_memory_db,
+    WorkSliceStatus, ensure_topics_table, execute_surrealql, get_research_topic, init_memory_db,
     list_candidates_for_goal, load_goal_state, query_dead_ends, query_recent_runs,
     upsert_research_topic,
 };
@@ -1863,5 +1863,173 @@ async fn test_topic_update_skips_explicit_disabled_isolates_missing_and_fails_no
     assert_eq!(
         r2.results[0].new_covered_date.as_deref(),
         Some("2026-01-31")
+    );
+}
+
+struct DelayingTopicExecutor {
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl RoleExecutor for DelayingTopicExecutor {
+    async fn execute_role(
+        &self,
+        spec: &RoleSpec,
+        _request: &RoleTaskRequest,
+        _base_options: &AgentRunOptions,
+    ) -> Result<RoleExecutionOutput, AgentError> {
+        let output = match spec.role.as_str() {
+            "occurrence_discoverer" => {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                "[]".to_string()
+            }
+            "goal_judge" => json!({
+                "verdict": "converged",
+                "summary": "Done",
+                "coverage_notes": [],
+                "new_slices": []
+            })
+            .to_string(),
+            _ => "[]".to_string(),
+        };
+        Ok(RoleExecutionOutput {
+            output,
+            model_used: "mock".to_string(),
+            provider: "mock".to_string(),
+            duration_ms: 120,
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_run_topic_update_parallel_independent_and_serializes_shared_table() {
+    let db = Arc::new(AppDb::Local(
+        init_memory_db("par_topic_ns", "par_topic_db")
+            .await
+            .unwrap(),
+    ));
+    ensure_topics_table(&db, DEFAULT_TOPICS_TABLE)
+        .await
+        .unwrap();
+
+    let mk_topic = |topic: &str, result_table: &str| ResearchTopicRecord {
+        topic: topic.to_string(),
+        goal: format!("Track {topic}"),
+        description: String::new(),
+        result_table: result_table.to_string(),
+        candidates_table: format!("{result_table}_candidates"),
+        state_table: format!("{result_table}_goal_state"),
+        result_table_ddl: None,
+        candidates_table_ddl: None,
+        state_table_ddl: None,
+        omit_fields: vec![],
+        discovery_guidance: None,
+        evaluation_criteria: vec![],
+        enrichment_objectives: vec![],
+        recommended_result_fields: vec![],
+        region: None,
+        default_interval: Some("monthly".to_string()),
+        min_credibility_score: Some(0.6),
+        require_verification: Some(true),
+        enable_enrichment: Some(false),
+        auto_define_verification_fields: Some(false),
+        enabled: true,
+        initial_start_date: Some("2026-01-01".to_string()),
+        last_covered_date: None,
+        last_run_at: None,
+        last_goal_id: None,
+        last_run_status: None,
+        total_runs: 0,
+        total_promoted_records: 0,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &mk_topic("ind_a", "table_a"))
+        .await
+        .unwrap();
+    upsert_research_topic(&db, DEFAULT_TOPICS_TABLE, &mk_topic("ind_b", "table_b"))
+        .await
+        .unwrap();
+    upsert_research_topic(
+        &db,
+        DEFAULT_TOPICS_TABLE,
+        &mk_topic("shared_1", "table_shared"),
+    )
+    .await
+    .unwrap();
+    upsert_research_topic(
+        &db,
+        DEFAULT_TOPICS_TABLE,
+        &mk_topic("shared_2", "table_shared"),
+    )
+    .await
+    .unwrap();
+
+    // 1. Independent topics with distinct result_table execute concurrently and preserve order
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let engine = AutonomousResearchEngine::new(Arc::new(AppConfig::default()), Arc::clone(&db))
+        .with_executor(Arc::new(DelayingTopicExecutor {
+            in_flight: Arc::clone(&in_flight),
+            peak: Arc::clone(&peak),
+        }));
+
+    let rep = engine
+        .run_topic_update(
+            &TopicUpdateConfig {
+                topics: vec!["ind_b".to_string(), "ind_a".to_string()],
+                target_end_date: Some("2026-01-31".to_string()),
+                max_rounds: 2,
+                max_parallel_topics: 2,
+                ..Default::default()
+            },
+            &AgentRunOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep.topics_updated, 2);
+    assert_eq!(rep.topics_failed, 0);
+    let ordered_names: Vec<&str> = rep.results.iter().map(|r| r.topic.as_str()).collect();
+    assert_eq!(ordered_names, vec!["ind_b", "ind_a"]);
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "Expected independent topics to overlap (peak >= 2), got {}",
+        peak.load(Ordering::SeqCst)
+    );
+
+    // 2. Topics sharing the same result_table are serialized automatically
+    let shared_in_flight = Arc::new(AtomicUsize::new(0));
+    let shared_peak = Arc::new(AtomicUsize::new(0));
+    let shared_engine =
+        AutonomousResearchEngine::new(Arc::new(AppConfig::default()), Arc::clone(&db))
+            .with_executor(Arc::new(DelayingTopicExecutor {
+                in_flight: Arc::clone(&shared_in_flight),
+                peak: Arc::clone(&shared_peak),
+            }));
+
+    let shared_rep = shared_engine
+        .run_topic_update(
+            &TopicUpdateConfig {
+                topics: vec!["shared_1".to_string(), "shared_2".to_string()],
+                target_end_date: Some("2026-01-31".to_string()),
+                max_rounds: 2,
+                max_parallel_topics: 2,
+                ..Default::default()
+            },
+            &AgentRunOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shared_rep.topics_updated, 2);
+    assert_eq!(shared_rep.topics_failed, 0);
+    assert_eq!(
+        shared_peak.load(Ordering::SeqCst),
+        1,
+        "Topics sharing a result_table must NOT overlap"
     );
 }

@@ -165,6 +165,14 @@ pub struct ResearchConfig {
     pub autonomous_slices_per_round: u32,
     #[serde(default = "default_autonomous_min_credibility_score")]
     pub autonomous_min_credibility_score: f64,
+    #[serde(default = "default_tool_concurrency")]
+    pub tool_concurrency: usize,
+    #[serde(default = "default_interval_max_parallel")]
+    pub interval_max_parallel: u32,
+    #[serde(default = "default_fact_check_max_parallel")]
+    pub fact_check_max_parallel: u32,
+    #[serde(default = "default_max_parallel_topics")]
+    pub max_parallel_topics: u32,
 }
 
 impl Default for ResearchConfig {
@@ -193,6 +201,10 @@ impl Default for ResearchConfig {
             autonomous_max_parallel: default_autonomous_max_parallel(),
             autonomous_slices_per_round: default_autonomous_slices_per_round(),
             autonomous_min_credibility_score: default_autonomous_min_credibility_score(),
+            tool_concurrency: default_tool_concurrency(),
+            interval_max_parallel: default_interval_max_parallel(),
+            fact_check_max_parallel: default_fact_check_max_parallel(),
+            max_parallel_topics: default_max_parallel_topics(),
         }
     }
 }
@@ -255,6 +267,22 @@ pub fn default_autonomous_slices_per_round() -> u32 {
 
 pub fn default_autonomous_min_credibility_score() -> f64 {
     0.6
+}
+
+pub fn default_tool_concurrency() -> usize {
+    4
+}
+
+pub fn default_interval_max_parallel() -> u32 {
+    4
+}
+
+pub fn default_fact_check_max_parallel() -> u32 {
+    4
+}
+
+pub fn default_max_parallel_topics() -> u32 {
+    2
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -437,6 +465,14 @@ pub struct GrpcConfig {
     #[serde(default = "default_grpc_port")]
     pub port: u16,
     #[serde(default)]
+    pub worker_threads: Option<usize>,
+    #[serde(default = "default_grpc_http2_keepalive_interval_secs")]
+    pub http2_keepalive_interval_secs: u64,
+    #[serde(default = "default_grpc_http2_keepalive_timeout_secs")]
+    pub http2_keepalive_timeout_secs: u64,
+    #[serde(default = "default_grpc_tcp_keepalive_secs")]
+    pub tcp_keepalive_secs: u64,
+    #[serde(default)]
     pub auth: GrpcAuthConfig,
 }
 
@@ -445,6 +481,10 @@ impl Default for GrpcConfig {
         Self {
             host: default_grpc_host(),
             port: default_grpc_port(),
+            worker_threads: None,
+            http2_keepalive_interval_secs: default_grpc_http2_keepalive_interval_secs(),
+            http2_keepalive_timeout_secs: default_grpc_http2_keepalive_timeout_secs(),
+            tcp_keepalive_secs: default_grpc_tcp_keepalive_secs(),
             auth: GrpcAuthConfig::default(),
         }
     }
@@ -456,6 +496,18 @@ fn default_grpc_host() -> String {
 
 fn default_grpc_port() -> u16 {
     50051
+}
+
+pub fn default_grpc_http2_keepalive_interval_secs() -> u64 {
+    30
+}
+
+pub fn default_grpc_http2_keepalive_timeout_secs() -> u64 {
+    10
+}
+
+pub fn default_grpc_tcp_keepalive_secs() -> u64 {
+    60
 }
 
 pub use crate::vault::{
@@ -1318,6 +1370,38 @@ impl AppConfig {
         Ok((use_exa, exa_key, use_octen, octen_key, use_literature))
     }
 
+    /// Resolves the Tokio worker thread count for `grpc_server` before the runtime is started.
+    ///
+    /// Precedence:
+    /// 1. `GRPC_WORKER_THREADS` / `TOKIO_WORKER_THREADS` / `APP_GRPC_WORKER_THREADS` env vars (`> 0`).
+    /// 2. `[grpc].worker_threads` from config file (`> 0`).
+    /// 3. `std::thread::available_parallelism().max(4)` (so CPU-limited Docker/Kubernetes pods
+    ///    still run at least 4 worker threads for concurrent async I/O).
+    pub fn resolve_grpc_worker_threads() -> usize {
+        if let Some(workers) = first_trimmed_env(&[
+            "GRPC_WORKER_THREADS",
+            "TOKIO_WORKER_THREADS",
+            "APP_GRPC_WORKER_THREADS",
+        ])
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        {
+            return workers;
+        }
+
+        if let Some(workers) = Self::load_from_config()
+            .ok()
+            .and_then(|c| c.grpc.worker_threads)
+            .filter(|&n| n > 0)
+        {
+            return workers;
+        }
+
+        std::thread::available_parallelism()
+            .map(|n| n.get().max(4))
+            .unwrap_or(4)
+    }
+
     pub fn load_from_config() -> Result<Self, ConfigError> {
         let env_map: config::Map<String, String> = std::env::vars()
             .filter(|(k, _)| {
@@ -1350,6 +1434,34 @@ impl AppConfig {
             .set_default("db.auth_level", "auto")?
             .set_default("grpc.host", default_grpc_host())?
             .set_default("grpc.port", default_grpc_port() as i64)?
+            .set_default(
+                "grpc.http2_keepalive_interval_secs",
+                default_grpc_http2_keepalive_interval_secs() as i64,
+            )?
+            .set_default(
+                "grpc.http2_keepalive_timeout_secs",
+                default_grpc_http2_keepalive_timeout_secs() as i64,
+            )?
+            .set_default(
+                "grpc.tcp_keepalive_secs",
+                default_grpc_tcp_keepalive_secs() as i64,
+            )?
+            .set_default(
+                "research.tool_concurrency",
+                default_tool_concurrency() as i64,
+            )?
+            .set_default(
+                "research.interval_max_parallel",
+                default_interval_max_parallel() as i64,
+            )?
+            .set_default(
+                "research.fact_check_max_parallel",
+                default_fact_check_max_parallel() as i64,
+            )?
+            .set_default(
+                "research.max_parallel_topics",
+                default_max_parallel_topics() as i64,
+            )?
             .set_default(
                 "grpc.auth.allow_unauthenticated_reflection",
                 default_allow_unauthenticated_reflection(),
@@ -1609,6 +1721,39 @@ impl AppConfig {
             config.grpc.port = port;
         }
 
+        if let Some(workers_str) = first_trimmed_env(&[
+            "GRPC_WORKER_THREADS",
+            "TOKIO_WORKER_THREADS",
+            "APP_GRPC_WORKER_THREADS",
+        ]) && let Ok(workers) = workers_str.parse::<usize>()
+            && workers > 0
+        {
+            config.grpc.worker_threads = Some(workers);
+        }
+
+        if let Some(v) = first_trimmed_env(&[
+            "GRPC_HTTP2_KEEPALIVE_INTERVAL_SECS",
+            "APP_GRPC_HTTP2_KEEPALIVE_INTERVAL_SECS",
+        ]) && let Ok(secs) = v.parse::<u64>()
+        {
+            config.grpc.http2_keepalive_interval_secs = secs;
+        }
+
+        if let Some(v) = first_trimmed_env(&[
+            "GRPC_HTTP2_KEEPALIVE_TIMEOUT_SECS",
+            "APP_GRPC_HTTP2_KEEPALIVE_TIMEOUT_SECS",
+        ]) && let Ok(secs) = v.parse::<u64>()
+        {
+            config.grpc.http2_keepalive_timeout_secs = secs;
+        }
+
+        if let Some(v) =
+            first_trimmed_env(&["GRPC_TCP_KEEPALIVE_SECS", "APP_GRPC_TCP_KEEPALIVE_SECS"])
+            && let Ok(secs) = v.parse::<u64>()
+        {
+            config.grpc.tcp_keepalive_secs = secs;
+        }
+
         if let Some(admin_pw) = first_trimmed_env(&[
             "ADMIN_PASSWORD",
             "GRPC_ADMIN_PASSWORD",
@@ -1846,6 +1991,51 @@ impl AppConfig {
         }
         if let Some(v) = first_raw_env(&["RESEARCH_SKILLS_ENABLED", "SKILLS_ENABLED"]) {
             config.research.skills_enabled = parse_bool_flag(&v);
+        }
+        if let Some(v) = first_trimmed_env(&[
+            "AGENT_TOOL_CONCURRENCY",
+            "RESEARCH_TOOL_CONCURRENCY",
+            "APP_RESEARCH_TOOL_CONCURRENCY",
+        ]) && let Ok(parsed) = v.parse::<usize>()
+            && parsed > 0
+        {
+            config.research.tool_concurrency = parsed;
+        }
+        if let Some(v) = first_trimmed_env(&[
+            "INTERVAL_MAX_PARALLEL",
+            "RESEARCH_INTERVAL_MAX_PARALLEL",
+            "APP_RESEARCH_INTERVAL_MAX_PARALLEL",
+        ]) && let Ok(parsed) = v.parse::<u32>()
+            && parsed > 0
+        {
+            config.research.interval_max_parallel = parsed;
+        }
+        if let Some(v) = first_trimmed_env(&[
+            "FACT_CHECK_MAX_PARALLEL",
+            "RESEARCH_FACT_CHECK_MAX_PARALLEL",
+            "APP_RESEARCH_FACT_CHECK_MAX_PARALLEL",
+        ]) && let Ok(parsed) = v.parse::<u32>()
+            && parsed > 0
+        {
+            config.research.fact_check_max_parallel = parsed;
+        }
+        if let Some(v) = first_trimmed_env(&[
+            "AUTONOMOUS_MAX_PARALLEL",
+            "RESEARCH_AUTONOMOUS_MAX_PARALLEL",
+            "APP_RESEARCH_AUTONOMOUS_MAX_PARALLEL",
+        ]) && let Ok(parsed) = v.parse::<u32>()
+            && parsed > 0
+        {
+            config.research.autonomous_max_parallel = parsed;
+        }
+        if let Some(v) = first_trimmed_env(&[
+            "MAX_PARALLEL_TOPICS",
+            "RESEARCH_MAX_PARALLEL_TOPICS",
+            "APP_RESEARCH_MAX_PARALLEL_TOPICS",
+        ]) && let Ok(parsed) = v.parse::<u32>()
+            && parsed > 0
+        {
+            config.research.max_parallel_topics = parsed;
         }
 
         // Standard AWS / S3 environment variables populating or overriding s3["default"]
@@ -3745,5 +3935,89 @@ allow_unauthenticated_reflection = false
         assert_eq!(cfg.db.auth_level.as_deref(), Some("root"));
         assert!(!cfg.grpc.auth.allow_unauthenticated_reflection);
         assert!(cfg.grpc.auth.is_active());
+    }
+
+    #[test]
+    fn test_concurrency_and_keepalive_config_defaults_toml_and_env() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let default_cfg = AppConfig::default();
+        assert_eq!(default_cfg.grpc.worker_threads, None);
+        assert_eq!(default_cfg.grpc.http2_keepalive_interval_secs, 30);
+        assert_eq!(default_cfg.grpc.http2_keepalive_timeout_secs, 10);
+        assert_eq!(default_cfg.grpc.tcp_keepalive_secs, 60);
+        assert_eq!(default_cfg.research.tool_concurrency, 4);
+        assert_eq!(default_cfg.research.interval_max_parallel, 4);
+        assert_eq!(default_cfg.research.fact_check_max_parallel, 4);
+        assert_eq!(default_cfg.research.autonomous_max_parallel, 4);
+        assert_eq!(default_cfg.research.max_parallel_topics, 2);
+
+        let toml_str = r#"
+[grpc]
+worker_threads = 6
+http2_keepalive_interval_secs = 20
+http2_keepalive_timeout_secs = 5
+tcp_keepalive_secs = 45
+
+[research]
+tool_concurrency = 8
+interval_max_parallel = 3
+fact_check_max_parallel = 5
+autonomous_max_parallel = 6
+max_parallel_topics = 3
+"#;
+        let builder =
+            Config::builder().add_source(config::File::from_str(toml_str, FileFormat::Toml));
+        let cfg: AppConfig = builder.build().unwrap().try_deserialize().unwrap();
+        assert_eq!(cfg.grpc.worker_threads, Some(6));
+        assert_eq!(cfg.grpc.http2_keepalive_interval_secs, 20);
+        assert_eq!(cfg.grpc.http2_keepalive_timeout_secs, 5);
+        assert_eq!(cfg.grpc.tcp_keepalive_secs, 45);
+        assert_eq!(cfg.research.tool_concurrency, 8);
+        assert_eq!(cfg.research.interval_max_parallel, 3);
+        assert_eq!(cfg.research.fact_check_max_parallel, 5);
+        assert_eq!(cfg.research.autonomous_max_parallel, 6);
+        assert_eq!(cfg.research.max_parallel_topics, 3);
+
+        let env_vars = [
+            ("GRPC_WORKER_THREADS", "7"),
+            ("GRPC_HTTP2_KEEPALIVE_INTERVAL_SECS", "15"),
+            ("GRPC_HTTP2_KEEPALIVE_TIMEOUT_SECS", "4"),
+            ("GRPC_TCP_KEEPALIVE_SECS", "0"),
+            ("AGENT_TOOL_CONCURRENCY", "6"),
+            ("INTERVAL_MAX_PARALLEL", "5"),
+            ("FACT_CHECK_MAX_PARALLEL", "3"),
+            ("AUTONOMOUS_MAX_PARALLEL", "9"),
+            ("MAX_PARALLEL_TOPICS", "4"),
+        ];
+        let prev: Vec<(&str, Option<String>)> = env_vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var(k).ok()))
+            .collect();
+        unsafe {
+            for (k, v) in env_vars {
+                std::env::set_var(k, v);
+            }
+        }
+        let loaded = AppConfig::load_from_config().expect("load_from_config should succeed");
+        let resolved_workers = AppConfig::resolve_grpc_worker_threads();
+        unsafe {
+            for (k, v) in prev {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+
+        assert_eq!(resolved_workers, 7);
+        assert_eq!(loaded.grpc.worker_threads, Some(7));
+        assert_eq!(loaded.grpc.http2_keepalive_interval_secs, 15);
+        assert_eq!(loaded.grpc.http2_keepalive_timeout_secs, 4);
+        assert_eq!(loaded.grpc.tcp_keepalive_secs, 0);
+        assert_eq!(loaded.research.tool_concurrency, 6);
+        assert_eq!(loaded.research.interval_max_parallel, 5);
+        assert_eq!(loaded.research.fact_check_max_parallel, 3);
+        assert_eq!(loaded.research.autonomous_max_parallel, 9);
+        assert_eq!(loaded.research.max_parallel_topics, 4);
     }
 }
